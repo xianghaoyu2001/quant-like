@@ -25,3 +25,4 @@ htmlcov/
 
 # vendored 参考（无代码引用，不入库）
 vendor/
+build/
