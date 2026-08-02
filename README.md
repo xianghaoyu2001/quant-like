@@ -124,9 +124,13 @@ dist\aiq.exe run        # exe 同目录放 config/ 与 .env 即可
 
 ## 数据源
 
-- 首选：akshare 东方财富（全功能）——本机校园网暂被封锁，规则已备好，放开后自动生效
+- 首选：东财直连（push2delay / np-anotice / emweb / search-api-web 节点，个人网络实测可达）
+- akshare 东财节点（如 17.push2 / push2his）：在本机被 DNS fake-IP 劫持（198.18.x 保留段，
+  常见于代理软件 TUN 模式）时自动跳过（连接错误快速失败不重试），降级链路不受影响
 - 兜底：腾讯行情（实时 `qt.gtimg.cn` / 日线 `web.ifzq.gtimg.cn`）+ 新浪（`hq.sinajs.cn` 带 Referer、
-  代码表 `stock_info_a_code_name`）——均已实测可用，自动降级
+  `finance.sina.com.cn` 财务摘要）——均已实测可用，自动降级
+- 行业映射：push2delay 直连（496 个东财行业板块，5621 只成分股），行业内截面特征
+  f_cs_ind_* 依赖它；抓取失败时降级为空映射（特征列不生成）
 - 事件数据：业绩预告 / 限售解禁 / 股东减持（akshare，容错：网络受限时自动跳过）
 - 数据质量（P0-3）：增量写入统一推导停牌（无量同价）与涨跌停参考价（昨收×幅度）；
   `scripts/backfill_suspension.py` 可对历史库全量回填；标签生成带除权跳变守卫
