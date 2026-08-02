@@ -22,6 +22,22 @@ st.set_page_config(page_title="AI 量化交易工具", layout="wide")
 cfg = load_config()
 store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
 
+# schema 健康检查：旧进程（缓存旧模块）或旧库缺新表时，立即给出明确指引
+try:
+    _tabs = {r["name"] for r in store.query(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _need = ["llm_cost_daily", "alert_log", "snapshot_daily_agg", "forecast_event"]
+    _miss = [t for t in _need if t not in _tabs]
+    if _miss:
+        _nl = chr(10)
+        st.error("数据库缺少新功能所需表：" + ", ".join(_miss)
+                 + "。原因：面板进程使用了旧版代码（或数据库由旧版程序维护）。"
+                 + _nl + "修复：1) 完全关闭本面板窗口后重新启动（streamlit run dashboard/app.py）；"
+                 + _nl + "2) 若仍报错，运行 python scripts/migrate_schema.py 迁移数据库。")
+except Exception as _e:  # noqa: BLE001
+    st.warning("schema 检查跳过: %s" % _e)
+
+
 ACTION_CN = {"buy": "买入", "sell": "卖出", "hold": "观望"}
 ACTION_COLOR = {"buy": "🟢 买入", "sell": "🔴 卖出", "hold": "⚪ 观望"}
 
@@ -132,8 +148,8 @@ def _task_progress_ui(task: str, title: str, stale_s: int = 1200) -> None:
             st.warning(f"⚠ 进度已 {int(age // 60)} 分钟未更新，可能卡住（PID {prog.get('pid', '?')}）")
         elif age > 60:
             st.caption(f"最近更新 {int(age // 60)} 分钟前")
-        _time.sleep(3)
-        st.rerun()  # 轮询：每 3 秒刷新一次直到任务结束
+        _time.sleep(15)
+        st.rerun()  # 轮询：每 15 秒刷新一次直到任务结束
     elif status == "done":
         st.success(f"{title}完成：{prog.get('msg', '')}（{prog.get('ts_str', '')}）")
     elif status == "error":
