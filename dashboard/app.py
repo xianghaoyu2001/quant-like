@@ -889,7 +889,7 @@ with tab_cost:
     st.subheader("系统自检")
     if st.button("运行自检"):
         try:
-            from scripts.portable_check import check
+            from aiq.common.selfcheck import check
             res = check(cfg, store)
             for e in res.get("errors", []):
                 st.error(e)

@@ -26,9 +26,20 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
 
 
 def _dropna_cols(df: pd.DataFrame) -> list[str]:
-    """按样本量>阈值筛选特征列（避免全空列）。"""
+    """按样本量>阈值筛选特征列（避免全空列）。
+
+    情绪事件类列（f_zt_*/f_lhb_*，覆盖率天然低——只有涨停/龙虎榜股票有值）
+    放宽到 1%：缺失=无事件（fill 0），否则这些列永远进不了模型。
+    """
     cols = feature_columns(df)
-    keep = [c for c in cols if df[c].notna().mean() >= 0.5]
+    keep = []
+    for c in cols:
+        cov = df[c].notna().mean()
+        if c.startswith(("f_zt_", "f_lhb_")):
+            if cov >= 0.01:
+                keep.append(c)
+        elif cov >= 0.5:
+            keep.append(c)
     return keep
 
 
@@ -191,7 +202,14 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         y_train = train_df[target_col].astype(float)
         y_valid = valid_df[target_col].astype(float)
 
-    fillers = {c: float(train_x[c].mean()) for c in cols if train_x[c].isna().any()}
+    # 情绪事件类列缺失=无事件：fill 0（与 _dropna_cols 的 1% 阈值配套）
+    fillers = {}
+    for c in cols:
+        if train_x[c].isna().any():
+            if c.startswith(("f_zt_", "f_lhb_")):
+                fillers[c] = 0.0
+            else:
+                fillers[c] = float(train_x[c].mean())
     train_x = _fill(train_x, cols, fillers)
     valid_x = _fill(valid_x, cols, fillers)
 
