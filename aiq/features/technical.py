@@ -75,6 +75,10 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
         out["f_obv_slope_5"] = obv.diff(5) / (vol.rolling(5).mean() * close + 1e-9)
     out["f_volatility_20"] = close.pct_change().rolling(20).std()
     out["f_volatility_60"] = close.pct_change().rolling(60).std()
+    # P1：对数收益波动（与标签 ret_vol20 同口径，补漏）
+    lr = np.log(close / close.shift(1))
+    out["f_logvol_20"] = lr.rolling(20).std()
+    out["f_logvol_60"] = lr.rolling(60).std()
 
     # 随机指标 K/D 与区间位置
     low14, high14 = low.rolling(14).min(), high.rolling(14).max()

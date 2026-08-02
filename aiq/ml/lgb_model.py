@@ -49,6 +49,30 @@ class ModelArtifact:
     metrics: dict | None = None
 
 
+def _time_decay_weights(df: pd.DataFrame, halflife_days: int) -> np.ndarray | None:
+    """样本时间衰减权重：越近的样本权重越高（半衰期 halflife_days）。"""
+    if halflife_days <= 0 or "date" not in df.columns:
+        return None
+    dates = pd.to_datetime(df["date"])
+    t_max = dates.max()
+    days = (t_max - dates).dt.total_seconds() / 86400.0
+    return np.exp(-np.log(2) * days / halflife_days).astype(np.float32)
+
+
+def _monotone_constraints(cols: list[str], caps: bool, monotone_cols: list[str] | None) -> dict | None:
+    """单调约束：monotone_cols 中每列方向（1 递增 / -1 递减）；caps=True 时
+    对市值列施加 -1（A 股实证小市值效应，可配置关闭）。"""
+    mc: dict[str, int] = {}
+    for c in (monotone_cols or []):
+        if c in cols:
+            mc[c] = -1 if c.startswith("f_market_cap") else 1
+    if caps:
+        for c in cols:
+            if c.startswith("f_market_cap") and c not in mc:
+                mc[c] = -1
+    return mc or None
+
+
 def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           params: dict, model_version: str, model_dir: Path,
           target_col: str = "ret_fwd_excess", label_col: str = "y_buy",
@@ -58,7 +82,12 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           rank_group_cols: list[str] | None = None,
           save_artifact: bool = True,
           categorical_feature: list[str] | None = None,
-          rank_target_col: str | None = None) -> ModelArtifact:
+          rank_target_col: str | None = None,
+          n_seeds: int = 1,
+          sample_halflife_days: int = 0,
+          calibrate: bool = False,
+          monotone_cols: list[str] | None = None,
+          monotone_caps: bool = False) -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -67,6 +96,12 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     target_col 默认 ret_fwd_excess（超额收益，剥离市场 beta）；排序目标同样用
     超额收益的组内百分位，与"横截面选股"目标一致。
     rank_group_cols: 组内排名用的列（默认 ["date"]；传 ["date","board"] 实现板块内排名）。
+    n_seeds: 多 seed bagging 集成数（P1）：训练 n_seeds 个模型，推理取均值，
+      降低单模型输出方差；>1 时额外保存 lgb_<ver>_seed<i>.joblib。
+    sample_halflife_days: 样本时间衰减半衰期（P1）：>0 时近期样本权重更高。
+    calibrate: OOS 概率校准（P1，isotonic）：把排序/回归分数映射为"买入正收益
+      概率"，使阈值语义可解释；校准器随 artifact 保存。
+    monotone_cols/monotone_caps: 单调约束（见 _monotone_constraints）。
     """
     if target_col not in train_df.columns:
         raise ValueError(f"训练目标列 {target_col} 不存在（需 make_labels 生成）")
@@ -89,6 +124,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     params = dict(params)
     n_estimators = params.pop("n_estimators", 1000)
     early_stop = params.pop("early_stopping_rounds", 100)
+    base_seed = int(params.pop("seed", 42))
 
     import lightgbm as lgb
     if use_ranker:
@@ -101,37 +137,58 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             return (pct * 5).astype(int).clip(0, 4).reset_index(drop=True)
         y_train = _grades(train_df)
         y_valid = _grades(valid_df)
-        model = lgb.LGBMRanker(
-            n_estimators=n_estimators, objective="lambdarank", verbose=-1,
-            early_stopping_rounds=early_stop, label_gain=list(range(5)), **params)
     else:
         y_train = train_df[target_col].astype(float)
         y_valid = valid_df[target_col].astype(float)
-        model = lgb.LGBMRegressor(
-            n_estimators=n_estimators, objective="regression", verbose=-1,
-            early_stopping_rounds=early_stop, **params)
 
     fillers = {c: float(train_x[c].mean()) for c in cols if train_x[c].isna().any()}
     train_x = _fill(train_x, cols, fillers)
     valid_x = _fill(valid_x, cols, fillers)
 
     fit_extra = {"categorical_feature": categorical_feature} if categorical_feature else {}
-    if use_ranker:
-        model.fit(train_x, y_train, group=groups_train,
-                  eval_X=valid_x, eval_y=y_valid, eval_group=[groups_valid],
-                  eval_metric="ndcg",
-                  callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
-    else:
-        model.fit(train_x, y_train, eval_X=valid_x, eval_y=y_valid,
-                  eval_metric="mae",
-                  callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+    # P1 单调约束
+    mc = _monotone_constraints(cols, monotone_caps, monotone_cols)
+    if mc:
+        fit_extra["monotone_constraints"] = mc
+    # P1 样本时间衰减
+    sw = _time_decay_weights(train_df, sample_halflife_days)
+    if sw is not None:
+        fit_extra["sample_weight"] = sw
 
-    pred = model.predict(valid_x)
-    mae = float(mean_absolute_error(y_valid, pred))
+    # P1 多 seed bagging：每个 seed 独立训练，输出文件 lgb_<ver>_seed<i>.joblib
+    n_seeds = max(1, int(n_seeds))
+    models: list = []
+    pred_avg: np.ndarray | None = None
+    for si in range(n_seeds):
+        p = dict(params)
+        p["seed"] = base_seed + si
+        if use_ranker:
+            model = lgb.LGBMRanker(
+                n_estimators=n_estimators, objective="lambdarank", verbose=-1,
+                early_stopping_rounds=early_stop, label_gain=list(range(5)), **p)
+        else:
+            model = lgb.LGBMRegressor(
+                n_estimators=n_estimators, objective="regression", verbose=-1,
+                early_stopping_rounds=early_stop, **p)
+        if use_ranker:
+            model.fit(train_x, y_train, group=groups_train,
+                      eval_X=valid_x, eval_y=y_valid, eval_group=[groups_valid],
+                      eval_metric="ndcg",
+                      callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+        else:
+            model.fit(train_x, y_train, eval_X=valid_x, eval_y=y_valid,
+                      eval_metric="mae",
+                      callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+        models.append(model)
+        pred = model.predict(valid_x)
+        pred_avg = pred if pred_avg is None else pred_avg + pred
+    pred_avg = pred_avg / n_seeds
+
+    mae = float(mean_absolute_error(y_valid, pred_avg))
     # 验证集逐日 rank IC / ICIR（用训练目标超额收益，P1-5）
     ic_valid = icir_valid = ic_days = None
     if target_col in valid_df.columns:
-        vdf = pd.DataFrame({"date": valid_df["date"], "pred": pred,
+        vdf = pd.DataFrame({"date": valid_df["date"], "pred": pred_avg,
                             "tgt": valid_df[target_col].astype(float)}).dropna()
         ics = []
         for _, g in vdf.groupby("date"):
@@ -147,49 +204,80 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             icir_valid = ic_valid / std if std > 1e-12 else 0.0
     # 退化模型守卫：验证集预测近乎常数（<0.5% 不同值或 std≈0）或 IC≤0，
     # 训练方据此拒绝注册，保留上一个健康模型（防"全市场同分/反向分"污染实盘排序）
-    n_distinct = int(pd.Series(pred).nunique())
-    std_pred = float(np.std(pred))
-    degenerate = (n_distinct < max(10, int(len(pred) * 0.005)) or std_pred < 1e-12
+    n_distinct = int(pd.Series(pred_avg).nunique())
+    std_pred = float(np.std(pred_avg))
+    degenerate = (n_distinct < max(10, int(len(pred_avg) * 0.005)) or std_pred < 1e-12
                   or (ic_valid is not None and ic_valid <= 0))
     if degenerate:
         logger.warning("模型 %s 输出退化: 不同预测分 %d/%d, std=%.2e, IC=%.3f",
-                       model_version, n_distinct, len(pred), std_pred,
+                       model_version, n_distinct, len(pred_avg), std_pred,
                        ic_valid if ic_valid is not None else float("nan"))
     metrics: dict = {"mae": mae, "n_features": len(cols),
                      "train_end_date": str(train_df["date"].max()),
                      "objective": "lambdarank" if use_ranker else "regression",
                      "degenerate": degenerate, "n_distinct_pred": n_distinct,
                      "std_pred": std_pred, "ic_valid": ic_valid,
-                     "icir_valid": icir_valid, "ic_days": ic_days}
-    if hasattr(model, "best_iteration_"):
-        metrics["best_iteration"] = int(model.best_iteration_)
+                     "icir_valid": icir_valid, "ic_days": ic_days,
+                     "n_seeds": n_seeds}
+    if hasattr(models[0], "best_iteration_"):
+        metrics["best_iteration"] = int(models[0].best_iteration_)
 
     # 二分类 AUC（在标签可用时）
     mask = valid_df[label_col].notna()
     if mask.sum() > 10:
         try:
-            metrics["auc_y_buy"] = float(roc_auc_score(valid_df.loc[mask, label_col], pred[mask]))
+            metrics["auc_y_buy"] = float(roc_auc_score(valid_df.loc[mask, label_col],
+                                                        pred_avg[mask]))
         except ValueError as e:
             logger.warning("AUC 计算失败（可能单类）: %s", e)
 
+    # P1 OOS 概率校准（isotonic）：分数 → P(买入后正收益)
+    calibrator = None
+    if calibrate:
+        try:
+            from sklearn.isotonic import IsotonicRegression
+            cmask = valid_df[label_col].notna()
+            if int(cmask.sum()) >= 50:
+                cal = IsotonicRegression(out_of_bounds="clip")
+                cal.fit(pred_avg[cmask], valid_df.loc[cmask, label_col].astype(float))
+                calibrator = cal
+                metrics["calibrated"] = True
+            else:
+                metrics["calibrated"] = False
+        except Exception as e:  # noqa: BLE001
+            logger.warning("概率校准失败（跳过）: %s", e)
+            metrics["calibrated"] = False
+
     if save_artifact:
         model_dir.mkdir(parents=True, exist_ok=True)
+        for si, model in enumerate(models):
+            path = model_dir / (f"lgb_{model_version}.joblib" if si == 0
+                                else f"lgb_{model_version}_seed{si}.joblib")
+            joblib.dump({"model": model, "cols": cols, "scaler": scaler,
+                         "fillers": fillers,
+                         "feature_version": train_df.attrs.get("feature_version", ""),
+                         "seed": si, "calibrator": calibrator if si == 0 else None,
+                         "n_seeds": n_seeds}, path)
         path = model_dir / f"lgb_{model_version}.joblib"
-        joblib.dump({"model": model, "cols": cols, "scaler": scaler, "fillers": fillers,
-                     "feature_version": train_df.attrs.get("feature_version", "")}, path)
     else:
         path = ""
 
-    logger.info("模型 %s 训练完成: MAE=%.4f metrics=%s", model_version, mae, metrics)
+    logger.info("模型 %s 训练完成: MAE=%.4f n_seeds=%d metrics=%s",
+                model_version, mae, n_seeds, metrics)
     return ModelArtifact(model_version=model_version, path=str(path), metrics=metrics)
+
+
+_PRED_CACHE: dict = {}
 
 
 def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     """推理：特征 → 前向收益预测分。
 
-    列容错：模型训练列集与输入列集取交集（不同版本模型特征不同），
-    缺失列警告并跳过（walk-forward 回测中多模型混用时必要）。
+    多 seed 集成（P1）：主 artifact 同目录存在 lgb_<ver>_seed*.joblib 时
+    加载全部取均值；artifact 带校准器时输出映射为买入概率。
+    列容错：模型训练列集与输入列集取交集，缺失列警告跳过。
     """
+    model_path = str(model_path)
     art = joblib.load(model_path)
     model, cols, scaler, fillers = art["model"], art["cols"], art["scaler"], art["fillers"]
     missing = [c for c in cols if c not in features.columns]
@@ -200,4 +288,27 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     x = features[cols]
     x = pd.DataFrame(scaler.transform(x), columns=cols, index=features.index)
     x = _fill(x, cols, fillers)
-    return pd.Series(model.predict(x), index=features.index)
+
+    n_seeds = int(art.get("n_seeds", 1) or 1)
+    base = Path(model_path)
+    pred = model.predict(x)
+    if n_seeds > 1:
+        for si in range(1, n_seeds):
+            sp = base.with_name(f"{base.stem}_seed{si}.joblib")
+            if not sp.exists():
+                continue
+            try:
+                sart = joblib.load(sp)
+                pred = pred + sart["model"].predict(x)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("seed %d 模型加载/预测失败（跳过该 seed）: %s", si, e)
+        pred = pred / n_seeds
+    out = pd.Series(pred, index=features.index)
+    # P1 概率校准（isotonic）
+    cal = art.get("calibrator")
+    if cal is not None:
+        try:
+            out = pd.Series(cal.predict(pred), index=features.index)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("校准器应用失败（回退原始分）: %s", e)
+    return out

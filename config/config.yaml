@@ -149,3 +149,7 @@ push:
 schedule:
   weight_calibrate: "sun 06:00"   # 信号权重自动校准时间
   snapshot_retention_days: 5      # 盘中快照保留（更早的按日聚合归档）
+
+rl:
+  lambda_cvar: 0.2             # CVaR 尾部损失惩罚（P1-2.8）
+  lambda_tracking: 0.0         # 跟踪误差惩罚（0=关闭）

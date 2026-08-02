@@ -499,7 +499,12 @@ def _rl_advise(cfg: dict, store: SqliteStore, recs: list[dict],
         chg = [float(r.get("change_pct") or 0.0) for _, r in snapshot.iterrows()
                if pd.notna(r.get("change_pct"))]
         mkt = np.array([(np.mean(chg) if chg else 0.0) / 100.0], dtype=np.float32)
-        obs = np.concatenate([w_cur, sc, mkt]).astype(np.float32)
+        obs_parts: list = [w_cur, sc, mkt]
+        # P1-2.8 新 obs 协议（奇数维度 2n+3）含横截面离散度；旧模型（偶数维度）兼容
+        if int(model.observation_space.shape[0]) % 2 == 1:
+            cs = float(np.std(chg)) / 100.0 if len(chg) > 1 else 0.0
+            obs_parts.append(np.array([cs], dtype=np.float32))
+        obs = np.concatenate(obs_parts).astype(np.float32)
         action, _ = model.predict(obs, deterministic=True)
         max_w = float(cfg["rl"]["max_weight"])
         from aiq.rl.position_adjust import decode_target_weights

@@ -112,6 +112,8 @@ class RlConfig(BaseModel):
     max_weight: float = 0.3
     lambda_drawdown: float = 1.0
     lambda_turnover: float = 0.3
+    lambda_cvar: float = 0.2       # CVaR 尾部损失惩罚（P1-2.8）
+    lambda_tracking: float = 0.0   # 跟踪误差惩罚（0=关闭）
     fee_rate: float = 0.0013
     adjust_threshold: float = 0.05
     seed: int = 42

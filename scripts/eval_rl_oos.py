@@ -82,7 +82,12 @@ def main() -> int:
         else:
             w_cur[0] = 1.0
         mkt = np.array([market_by_date.get(date, 0.0)], dtype=np.float32)
-        obs = np.concatenate([w_cur, sc, mkt]).astype(np.float32)
+        obs_parts: list = [w_cur, sc, mkt]
+        # P1-2.8 新 obs 协议（奇数维度）含横截面离散度；旧模型兼容
+        if int(model.observation_space.shape[0]) % 2 == 1:
+            cs = float(np.std([sc_ for _, sc_ in ranked])) if len(ranked) > 1 else 0.0
+            obs_parts.append(np.array([cs], dtype=np.float32))
+        obs = np.concatenate(obs_parts).astype(np.float32)
         action, _ = model.predict(obs, deterministic=True)
         w = decode_target_weights(action, n, max_w)
         return {s: float(w[i + 1]) for i, s in enumerate(syms)}

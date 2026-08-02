@@ -180,6 +180,17 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
 
     import json as _json
     params = dict(cfg["ml"]["lgb_params"])
+    # P1 Optuna 调参（可选，ml.tune.enabled=true 时训练前搜索最优参数）
+    tune_cfg = cfg["ml"].get("tune", {}) or {}
+    if tune_cfg.get("enabled", False):
+        from aiq.ml.tuning import tune_params as _tune
+        prog("调参", 48, "Optuna 超参搜索中（可配置 ml.tune.enabled=false 关闭）")
+        best = _tune(cfg, store, n_trials=int(tune_cfg.get("n_trials", 20)))
+        if best:
+            params.update(best)
+            logger.info("Optuna 参数合并: %s", best)
+        else:
+            logger.warning("Optuna 未产出参数，使用配置默认值")
     model_version = registry.gen_model_version()
     model_dir = Path(cfg["paths"]["data_dir"]) / "models"
 
@@ -202,10 +213,16 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     groups_train = train_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
     groups_valid = valid_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
     prog("训练", 70, "LightGBM 训练中...")
-    artifact = lgb_model.train(train_df, valid_df, params, model_version, model_dir,
-                               use_ranker=use_ranker, groups_train=groups_train,
-                               groups_valid=groups_valid, rank_group_cols=group_cols,
-                               categorical_feature=cat_cols, rank_target_col=rank_tgt)
+    # P1：多 seed 集成 / 样本时间衰减 / 单调约束 / 概率校准（均可配置）
+    artifact = lgb_model.train(
+        train_df, valid_df, params, model_version, model_dir,
+        use_ranker=use_ranker, groups_train=groups_train,
+        groups_valid=groups_valid, rank_group_cols=group_cols,
+        categorical_feature=cat_cols, rank_target_col=rank_tgt,
+        n_seeds=int(cfg["ml"].get("n_seeds", 1)),
+        sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
+        calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
+        monotone_caps=bool(cfg["ml"].get("monotone_caps", False)))
     if artifact.metrics.get("degenerate"):
         logger.error("训练产出退化模型 %s（预测近乎常数），放弃注册，保留现有模型", model_version)
         prog("完成", 100, "训练产出退化模型，已放弃注册", status="skipped")
