@@ -153,10 +153,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # 特征磁盘缓存：全量特征计算 ~25 分钟，训练迭代（调参/重跑）复用；
     # 缓存键含特征代码 mtime（改特征自动失效）
     import hashlib as _hl
-    _fc_src = "".join(str(pathlib.Path(f).stat().st_mtime)
+    _fc_src = "".join(str(Path(f).stat().st_mtime)
                        for f in ("aiq/features/pipeline.py", "aiq/features/technical.py",
                                  "aiq/features/fundamental.py", "aiq/ml/labels.py"))
-    _cache_dir = pathlib.Path(cfg["paths"]["data_dir"]) / "cache"
+    _cache_dir = Path(cfg["paths"]["data_dir"]) / "cache"
     _cache_dir.mkdir(parents=True, exist_ok=True)
     _cache_key = _hl.md5(f"{start}|{end}|{dv}|{_fc_src}".encode()).hexdigest()[:16]
     _cache_file = _cache_dir / f"features_{_cache_key}.pkl"
