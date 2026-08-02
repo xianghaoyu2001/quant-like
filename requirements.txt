@@ -1,37 +1,42 @@
-# ===== AI 量化交易工具依赖（Python 3.12，Windows） =====
+# ===== AI 量化交易工具依赖（Python 3.12，Windows）=====
 # torch 单独安装（CPU 版）：pip install torch --index-url https://download.pytorch.org/whl/cpu
+# 版本已固定（P1-3.6）：便携版/重装环境可复现
 
 # 核心
-numpy>=1.26
-pandas>=2.1
-scipy>=1.11
-pyarrow>=14.0
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.13.1
+pyarrow==16.1.0
 
 # 数据
-akshare>=1.13
+akshare==1.14.0
 
 # ML
-lightgbm>=4.3
-scikit-learn>=1.4
-joblib>=1.3
+lightgbm==4.3.0
+scikit-learn==1.4.2
+joblib==1.4.2
+optuna==3.6.1
 
-# LLM（DeepSeek OpenAI 兼容 + TradingAgents-CN 依赖）
-openai>=1.30
-tenacity>=8.2
-langchain-core>=0.3
-langgraph>=0.2
+# LLM（DeepSeek OpenAI 兼容）
+openai==1.35.7
+tenacity==8.2.3
+langchain-core==0.3.7
+langgraph==0.2.53
 
 # RL
-gymnasium>=0.29
-stable-baselines3>=2.3
+gymnasium==0.29.1
+stable-baselines3==2.3.0
 
 # 调度 / 存储 / 网络
-APScheduler>=3.10
-requests>=2.31
+APScheduler==3.10.4
+requests==2.32.3
+
+# 配置校验
+pydantic==2.13.4
 
 # 面板
-streamlit>=1.36
-plotly>=5.20
+streamlit==1.37.1
+plotly==5.22.0
 
 # 测试
-pytest>=8.0
+pytest==8.2.2
