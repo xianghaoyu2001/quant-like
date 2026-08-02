@@ -674,6 +674,9 @@ with tab_bt:
     import json
     # 回测参数表单（P2-1）
     with st.expander("运行新回测（自定义参数）", expanded=False):
+        st.caption("walk-forward 模式（默认）：每个决策日使用当时已训练完成的模型，"
+                   "因此模型训练日期之前的时段无信号属正常；"
+                   "最近模型训练于 2026-08-01，8 月中旬前的回测窗口会显示 0 信号。")
         with st.form("bt_form"):
             c1, c2, c3, c4 = st.columns(4)
             bt_start = c1.date_input("开始日期", value=pd.Timestamp.now() - pd.Timedelta(days=400))
