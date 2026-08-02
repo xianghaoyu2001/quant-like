@@ -30,6 +30,14 @@ def train(returns: np.ndarray, scores: np.ndarray, market_ret: np.ndarray,
                        lambda_cvar=float(rl.get("lambda_cvar", 0.2)),
                        lambda_tracking=float(rl.get("lambda_tracking", 0.0)))
     from stable_baselines3 import PPO
+    # CUDA 自动加速：torch 为 cu 版且 GPU 可用时 PPO 自动跑在 GPU（device=auto），
+    # CPU 版 torch 则自动回退 CPU，无需改动。
+    try:
+        import torch
+        _dev = "GPU(" + torch.cuda.get_device_name(0) + ")" if torch.cuda.is_available() else "CPU"
+        logger.info("PPO 训练设备: %s", _dev)
+    except Exception:  # noqa: BLE001
+        pass
     model = PPO("MlpPolicy", env, verbose=1, seed=rl["seed"], n_steps=512)
     model.learn(total_timesteps=timesteps)
 

@@ -186,3 +186,13 @@ dashboard/     Streamlit 面板
 本工具仅供个人研究与参考，不构成投资建议。模型存在过拟合/漂移风险，请以回测与模拟盘
 为准绳，人工确认后下单。回测请优先使用 walk-forward 与全链路回放结果（旧版单模型
 回测为样本内估计，仅作参考）。
+
+## CUDA 加速（可选）
+
+本机为 RTX 3060（6GB）。CUDA 只能加速训练中的部分环节（特征计算为 pandas，不支持 GPU）：
+
+- **RL（PPO）**：`pip install torch --index-url https://download.pytorch.org/whl/cu121` 安装 CUDA 版
+  torch 后自动生效（stable-baselines3 device=auto），无需改代码；训练日志会打印设备。
+- **LightGBM**：官方 PyPI wheel 为 CPU 版；GPU 版需自行编译（cmake USE_GPU=ON + CUDA
+  toolkit + OpenCL），Windows 上维护成本高，不建议。训练总时长约 60-90 分钟（特征 ~25 分钟
+  为 pandas CPU 瓶颈），周度一次可接受。
