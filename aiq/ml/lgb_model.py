@@ -185,9 +185,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
 
 
 def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
-    """推理：特征 → 前向收益预测分。"""
+    """推理：特征 → 前向收益预测分。
+
+    列容错：模型训练列集与输入列集取交集（不同版本模型特征不同），
+    缺失列警告并跳过（walk-forward 回测中多模型混用时必要）。
+    """
     art = joblib.load(model_path)
     model, cols, scaler, fillers = art["model"], art["cols"], art["scaler"], art["fillers"]
+    missing = [c for c in cols if c not in features.columns]
+    if missing:
+        logger.warning("模型需要但输入缺失 %d 列（已跳过）: %s", len(missing),
+                       ",".join(missing[:10]))
+        cols = [c for c in cols if c in features.columns]
     x = features[cols]
     x = pd.DataFrame(scaler.transform(x), columns=cols, index=features.index)
     x = _fill(x, cols, fillers)

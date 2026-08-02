@@ -82,16 +82,28 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
     labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"], cfg["ml"]["label_threshold"])
     prog("标签", 40, f"标签生成 {len(labeled)} 行")
 
-    if model_path is None:
-        m = store.latest_model("lgb")
-        if not m:
+    walk_forward = bool(cfg.get("backtest", {}).get("walk_forward", True))
+    timeline: list[dict] = []
+    if walk_forward and model_path is None:
+        # P0-1 走前回放：每个决策日用当时已训练完成的模型（防样本内偏差）
+        models = store.models_timeline("lgb")
+        if not models:
             raise RuntimeError("无可用模型，请先训练")
-        model_path = registry.resolve_model_path(m["path"], cfg["paths"]["data_dir"])
-
-    scores = lgb_model.predict(model_path, features)
-    features = features.copy()
-    features["score"] = scores
-    prog("预测", 50, "模型预测完成")
+        from aiq.ml.walk_forward import predict_walk_forward
+        features, timeline = predict_walk_forward(
+            models, store, features, int(cfg["ml"]["label_h"]),
+            cfg["paths"]["data_dir"])
+        prog("预测", 50, f"Walk-forward 预测完成（{len(timeline)} 段模型时间线）")
+    else:
+        if model_path is None:
+            m = store.latest_model("lgb")
+            if not m:
+                raise RuntimeError("无可用模型，请先训练")
+            model_path = registry.resolve_model_path(m["path"], cfg["paths"]["data_dir"])
+        scores = lgb_model.predict(model_path, features)
+        features = features.copy()
+        features["score"] = scores
+        prog("预测", 50, "模型预测完成（单模型模式）")
 
     # signals: date -> [(symbol, score)]（向量化分组，P3-8）
     signals: dict[str, list[tuple[str, float]]] = {}
@@ -109,9 +121,11 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
     curve = {"dates": [str(d) for d in result.dates],
              "equity": [float(v) for v in result.equity_curve],
              "bench": [float(v) for v in (result.benchmark_curve or [])]}
+    meta = {"walk_forward": walk_forward, "timeline": timeline}
     store.insert_backtest_run({
         "run_id": run_id, "config_json": json.dumps(cfg, ensure_ascii=False),
-        "data_version": dv, "feature_version": "bt", "model_version": Path(model_path).stem,
+        "data_version": dv, "feature_version": "bt",
+        "model_version": json.dumps(meta, ensure_ascii=False),
         "start": start, "end": end, "metrics_json": json.dumps(result.metrics, ensure_ascii=False),
         "curve_json": json.dumps(curve, ensure_ascii=False),
         "status": "done"})

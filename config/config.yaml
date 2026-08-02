@@ -72,6 +72,7 @@ signals:
   max_frac: 0.15                     # RL 增持后单只预算上限
 
 backtest:
+  walk_forward: true              # 回测用当时最新模型（防样本内偏差），false=用当前模型
   initial_capital: 1000000.0
   commission_rate: 0.00025          # 佣金（双边）
   min_commission: 5.0

@@ -1,0 +1,103 @@
+"""Walk-forward 模型回放（P0-1）——消除回测样本内偏差。
+
+问题：run_offline_backtest 用"当前最新模型"对全部历史打分，而该模型训练
+窗口覆盖回测区间 → 样本内回测，收益/Sharpe 全面虚高。
+
+本模块：对每个决策日 T，只允许使用 train_end_date + buffer <= T 的模型
+（即"当时已训练完成"的模型），逐日分段预测，与实盘"模型随时间演进"一致。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+import pandas as pd
+
+from aiq.data.sqlite_store import SqliteStore
+from aiq.ml import registry
+
+logger = logging.getLogger(__name__)
+
+
+def buffer_days(label_h: int, embargo: int = 1) -> int:
+    """训练截止到可预测的缓冲自然日：label_h 交易日 + embargo。
+
+    训练切分时 purge=label_h 交易日、embargo=1 交易日；
+    近似换算自然日（×7/5）+ 2 天余量。
+    """
+    return int((label_h + embargo) * 7 / 5) + 2
+
+
+def model_for_date(models: list[dict], date: str, buffer: int) -> dict | None:
+    """返回 date 当日可用的最新模型（train_end_date + buffer <= date 且训练时间 <= date）。
+
+    models 需按 trained_at 升序。返回 None 表示该日无可用模型（信号缺失）。
+    """
+    best = None
+    d = pd.Timestamp(date)
+    for m in models:
+        ted = str(m.get("train_end_date") or "")[:10]
+        tr_at = str(m.get("trained_at") or "")[:10]
+        if not ted:
+            continue
+        if pd.Timestamp(ted) + timedelta(days=buffer) <= d and tr_at <= date:
+            best = m
+    return best
+
+
+def predict_walk_forward(models: list[dict], store: SqliteStore,
+                         features: pd.DataFrame, label_h: int,
+                         data_dir: str) -> tuple[pd.DataFrame, list[dict]]:
+    """逐决策日使用"当时最新模型"预测，返回 (带 score 列的 features, 时间线)。
+
+    features 必须含 date（YYYY-MM-DD）与 symbol 列。时间线记录每个日期段
+    使用的模型版本，供回测落库追溯。
+    """
+    if not models:
+        raise RuntimeError("无已注册模型，无法做 walk-forward 回测")
+    buffer = buffer_days(label_h)
+    from aiq.ml.lgb_model import predict as lgb_predict
+    out = features.copy()
+    scores = pd.Series(index=out.index, dtype=float)
+    timeline: list[dict] = []
+    cur_path: str | None = None
+    cur_ver: str | None = None
+    seg_start: str | None = None
+    n_pred = 0
+    for d, g in out.groupby("date", sort=True):
+        dstr = str(d)[:10]
+        m = model_for_date(models, dstr, buffer)
+        if m is None:
+            logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)
+            continue
+        if m["model_version"] != cur_ver:
+            if cur_ver is not None:
+                timeline.append({"model_version": cur_ver,
+                                 "start": seg_start, "end": dstr})
+            cur_ver = m["model_version"]
+            cur_path = registry.resolve_model_path(m["path"], data_dir)
+            seg_start = dstr
+        try:
+            s = lgb_predict(cur_path, g)
+            scores.loc[g.index] = s.values
+            n_pred += len(g)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("walk-forward: %s 用模型 %s 预测失败: %s", dstr, cur_ver, e)
+    if cur_ver is not None:
+        timeline.append({"model_version": cur_ver,
+                         "start": seg_start, "end": str(out["date"].max())[:10]})
+    out["score"] = scores
+    logger.info("walk-forward 预测完成: %d 行，模型时间线 %d 段", n_pred, len(timeline))
+    for t in timeline:
+        logger.info("  %s ~ %s → %s", t["start"], t["end"], t["model_version"])
+    return out, timeline
+
+
+def signals_from_scores(features: pd.DataFrame) -> dict[str, list[tuple[str, float]]]:
+    """features（含 symbol/date/score）→ {date: [(symbol, score)]}。"""
+    signals: dict[str, list[tuple[str, float]]] = {}
+    for d, g in features.groupby("date", sort=True):
+        signals[str(d)[:10]] = list(zip(g["symbol"], g["score"].astype(float)))
+    return signals
