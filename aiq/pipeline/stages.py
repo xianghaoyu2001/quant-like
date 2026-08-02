@@ -547,6 +547,19 @@ class AggregateStage(Stage):
         w_ml = float(sig.get("w_ml", 0.45))
         w_news = float(sig.get("w_news", 0.30))
         w_agent = float(sig.get("w_agent", 0.25))
+        # P1-2.7 自动校准权重优先（app_state 有记录时覆盖 config 默认）
+        if sig.get("weight_calibrate_auto", True):
+            try:
+                from aiq.signals.calibrate import current_weights
+                cw = current_weights(ctx.store)
+                if cw and len(cw) >= 2:
+                    w_ml = float(cw.get("ml_score", w_ml))
+                    w_news = float(cw.get("news_score", w_news))
+                    w_agent = float(cw.get("agent_sig", w_agent))
+                    logger.info("采用自动校准权重: ml=%.3f news=%.3f agent=%.3f",
+                                w_ml, w_news, w_agent)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("读取自动校准权重失败（用配置默认）: %s", e)
         buy_thr = float(sig.get("buy_threshold", 0.65))
         sell_thr = float(sig.get("sell_threshold", 0.35))
         board_map = {s: _board(s) for s in ctx.predictions}

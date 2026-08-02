@@ -97,7 +97,11 @@ def daily_update() -> None:
     n_bars = update_daily_bars(store, provider, symbols, dv)
     n_fund = update_fundamentals_sina(store, symbols, dv)
     n_sent = update_sentiment_data(store)
-    logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条", n_bars, n_fund, n_sent)
+    # P2-4.8 快照保留：明细按日聚合归档后删除（控制 DB 膨胀）
+    from aiq.data.incremental import prune_snapshots
+    n_pruned = prune_snapshots(store, int(cfg["schedule"].get("snapshot_retention_days", 5)))
+    logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条，快照清理 %d 行",
+                n_bars, n_fund, n_sent, n_pruned)
 
 
 def retrain_check() -> None:
@@ -114,6 +118,21 @@ def retrain_check() -> None:
         logger.info("自训练完成")
     except Exception as e:  # noqa: BLE001
         logger.exception("自训练失败: %s", e)
+
+
+def weight_calibrate() -> None:
+    """信号权重自动校准（P1-2.7）：带护栏写入 app_state，聚合层自动采用。"""
+    cfg = load_config()
+    store = _store(cfg)
+    from aiq.signals.calibrate import auto_calibrate
+    try:
+        res = auto_calibrate(store, cfg, days=90, apply=True)
+        if res:
+            logger.info("权重校准完成: 建议 %s", res.get("weights_clamped"))
+        else:
+            logger.info("权重校准：样本不足，跳过")
+    except Exception as e:  # noqa: BLE001
+        logger.exception("权重校准失败: %s", e)
 
 
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
@@ -138,4 +157,8 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     retrain_day, retrain_h, retrain_m = _parse_retrain_time(cfg["schedule"].get("retrain_check"))
     sched.add_job(retrain_check, CronTrigger(day_of_week=retrain_day, hour=retrain_h, minute=retrain_m),
                   id="retrain_check", executor="train")
+    # P1-2.7 信号权重自动校准（月度，周日早晨）
+    cal_day, cal_h, cal_m = _parse_retrain_time(cfg["schedule"].get("weight_calibrate", "sun 06:00"))
+    sched.add_job(weight_calibrate, CronTrigger(day_of_week=cal_day, hour=cal_h, minute=cal_m),
+                  id="weight_calibrate")
     return sched

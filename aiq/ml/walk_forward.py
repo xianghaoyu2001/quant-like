@@ -89,6 +89,11 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
         timeline.append({"model_version": cur_ver,
                          "start": seg_start, "end": str(out["date"].max())[:10]})
     out["score"] = scores
+    # 无可用模型的日期：分数为 NaN，整日剔除（防 rank_normalize 兜底成 0.5 伪信号）
+    n_nan = int(out["score"].isna().sum())
+    if n_nan:
+        out = out[out["score"].notna()].copy()
+        logger.warning("walk-forward: %d 行无可用模型分数，已剔除（该时段无信号）", n_nan)
     logger.info("walk-forward 预测完成: %d 行，模型时间线 %d 段", n_pred, len(timeline))
     for t in timeline:
         logger.info("  %s ~ %s → %s", t["start"], t["end"], t["model_version"])

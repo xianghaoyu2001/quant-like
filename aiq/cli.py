@@ -238,6 +238,50 @@ def cmd_login(args) -> int:
     return 0
 
 
+def cmd_orders(args) -> int:
+    """导出当日推荐为券商标准委托单 CSV（P1-4.4 半自动执行）。"""
+    import csv
+    from pathlib import Path
+    from aiq.data.sqlite_store import SqliteStore
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    from aiq.common.timezone import now as _now
+    d = args.date or _now().strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT cycle_id, ts, symbol, action, ref_price, target_qty, confidence "
+        "FROM recommendation WHERE pushed_flag=1 AND substr(ts,1,10)=? "
+        "ORDER BY ts", (d,))
+    if not rows:
+        print(f"{d or '今日'}无已推送推荐，无可导出订单")
+        return 0
+    out_path = Path(cfg["paths"]["data_dir"]) / "orders" / f"orders_{d}.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["代码", "名称", "方向", "参考价", "目标数量", "置信度", "建议说明"])
+        names = {r["symbol"]: r["name"] for r in
+                 store.query("SELECT symbol, name FROM instrument")}
+        for r in rows:
+            w.writerow([r["symbol"], names.get(r["symbol"], ""),
+                        "买入" if r["action"] == "buy" else "卖出",
+                        r["ref_price"] or "", int(r["target_qty"] or 0),
+                        f"{r['confidence'] or 0:.2f}", ""])
+    print(f"已导出 {len(rows)} 条委托单：{out_path}")
+    print("注意：数量为目标持仓（卖出=清仓），下单前请人工核对。")
+    return 0
+
+
+def cmd_replay(args) -> int:
+    """全链路回放回测（P0-2）：决策路径=实盘（ML+新闻+智能体+风险规则）。"""
+    from aiq.pipeline.replay import run_replay_backtest
+    result = run_replay_backtest(start=args.start, end=args.end, top_k=args.top_k)
+    m = result.metrics
+    print(f"回放完成 {result.run_id}：总收益 {m.get('total_return', 0):.2%} "
+          f"年化 {m.get('annual_return', 0):.2%} 夏普 {m.get('sharpe', 0):.2f} "
+          f"回撤 {m.get('max_drawdown', 0):.2%} 交易 {m.get('n_trades', 0)} 笔")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # 冻结 exe 里 stdout 默认 GBK：统一 UTF-8，保证日志文件/面板读取不乱码
     for _stream in (sys.stdout, sys.stderr):
@@ -262,6 +306,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--end", default=None)
     p_bt.add_argument("--top-k", type=int, default=5)
     p_bt.add_argument("--min-score", type=float, default=None)
+    p_replay = sub.add_parser("replay", help="全链路回放回测（决策路径=实盘）")
+    p_replay.add_argument("--start", default=None)
+    p_replay.add_argument("--end", default=None)
+    p_replay.add_argument("--top-k", type=int, default=5)
+    p_orders = sub.add_parser("orders", help="导出当日推荐为委托单 CSV")
+    p_orders.add_argument("--date", default=None, help="YYYY-MM-DD（默认今日）")
     p_paper = sub.add_parser("paper", help="查看模拟盘")
     p_reset = sub.add_parser("reset-paper", help="重置模拟盘（清空记录，重新从初始资金开始）")
     p_reset.add_argument("--yes", action="store_true", help="确认重置")
@@ -281,7 +331,8 @@ def main(argv: list[str] | None = None) -> int:
     _setup_logging(cfg)
     handler = {
         "init": cmd_init, "cycle": cmd_cycle, "run": cmd_run, "train": cmd_train,
-        "backtest": cmd_backtest, "paper": cmd_paper, "reset-paper": cmd_reset_paper,
+        "backtest": cmd_backtest, "replay": cmd_replay, "orders": cmd_orders,
+        "paper": cmd_paper, "reset-paper": cmd_reset_paper,
         "fetch": cmd_fetch,
         "probe": cmd_probe, "push": cmd_push, "login": cmd_login,
         "pause": cmd_pause, "resume": cmd_pause, "status": cmd_status,

@@ -20,11 +20,13 @@ logger = logging.getLogger(__name__)
 
 
 def _load_bars(store: SqliteStore, symbols: list[str], dv: str,
-               start: str, end: str) -> dict[str, pd.DataFrame]:
+               start: str, end: str, min_bars: int = 100) -> dict[str, pd.DataFrame]:
+    """批量加载日线。min_bars：窗口内最少 bar 数（特征 MIN_BARS=65；
+    短窗口回测用 65，训练用 100）。"""
     out = {}
     for sym in symbols:
         rows = store.load_bars(sym, dv, start=start, end=end)
-        if len(rows) < 100:
+        if len(rows) < min_bars:
             continue
         df = pd.DataFrame(rows)
         df["trade_date"] = pd.to_datetime(df["trade_date"])
@@ -53,9 +55,11 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
         _wp(cfg, "backtest", phase, pct, msg, status=status, error=error)
 
     prog("准备", 5, f"回测窗口 {start} ~ {end}")
+    # 预热窗口：特征需 65 根 bar 预热（technical.MIN_BARS），往前多拉 200 天
+    warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
-    bars_by_symbol = _load_bars(store, symbols, dv, start, end)
-    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只）")
+    bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
+    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
     fund_by_symbol = {}
     for sym in bars_by_symbol:
         f = pd.DataFrame(store.query("SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
@@ -64,7 +68,7 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
 
     # 必须传 index_bars（沪深300）：否则 f_rel_ret_5/20/60 列不生成，
     # 而模型是用带 index_bars 的训练数据训练的，predict 时会 KeyError（audit HIGH bug）
-    idx_rows = store.load_bars("000300", dv, start=start, end=end)
+    idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
     index_bars = None
     if len(idx_rows) >= 100:
         index_bars = pd.DataFrame(idx_rows)
@@ -77,7 +81,9 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
                                      sentiment_by_date=_load_sentiment_by_date(store))
     if features.empty:
         raise RuntimeError("特征表为空，无法回测")
-    prog("特征", 30, f"特征表 {len(features)} 行")
+    # 信号只取回测窗口内（预热段不产生信号）
+    features = features[features["date"].astype(str) >= start]
+    prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
 
     labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"], cfg["ml"]["label_threshold"])
     prog("标签", 40, f"标签生成 {len(labeled)} 行")

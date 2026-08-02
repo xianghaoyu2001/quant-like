@@ -163,16 +163,18 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
         _wp(cfg, "replay", phase, pct, msg, status=status, error=error)
 
     prog("准备", 5, f"回放窗口 {start} ~ {end}")
+    # 预热窗口：特征需 65 根 bar 预热（technical.MIN_BARS），往前多拉 200 天
+    warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
-    bars_by_symbol = _load_bars(store, symbols, dv, start, end)
-    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只）")
+    bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
+    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
     fund_by_symbol = {}
     for sym in bars_by_symbol:
         f = pd.DataFrame(store.query(
             "SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
         if not f.empty:
             fund_by_symbol[sym] = f
-    idx_rows = store.load_bars("000300", dv, start=start, end=end)
+    idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
     index_bars = None
     if len(idx_rows) >= 100:
         index_bars = pd.DataFrame(idx_rows)
@@ -183,7 +185,8 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
                                      sentiment_by_date=_load_sentiment_by_date(store))
     if features.empty:
         raise RuntimeError("特征表为空，无法回放")
-    prog("特征", 30, f"特征表 {len(features)} 行")
+    features = features[features["date"].astype(str) >= start]
+    prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
 
     # P0-1 walk-forward 模型回放
     models = store.models_timeline("lgb")
