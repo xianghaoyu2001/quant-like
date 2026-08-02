@@ -1,0 +1,257 @@
+"""配置 schema（pydantic 校验 + 类型化访问）。
+
+load_config() 保留返回 dict（兼容旧调用方），但加载时经过本模块校验：
+未知 key 给出警告、类型/值错误在启动时即报错（带明确字段路径），
+杜绝"拼错 key 静默用默认值"与"类型错误运行时才炸"两类问题。
+
+新代码推荐用 load_app_config() 获得类型化 AppConfig。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class PathsConfig(BaseModel):
+    data_dir: str = "./data"
+    db_file: str = "aiq.db"
+
+
+class UniverseConfig(BaseModel):
+    boards: list[str] = ["688", "689", "300", "301", "600", "601", "603", "605",
+                         "000", "001", "002", "003"]
+    include_main_board: bool = False
+    exclude_st: bool = True
+    min_market_cap: float = 20e8
+    min_price: float = 5.0
+    max_price: float = 500.0
+    top_n_candidates: int = 20
+
+    @field_validator("min_price", "max_price", "min_market_cap")
+    @classmethod
+    def _nonneg(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("股票池过滤阈值不能为负")
+        return v
+
+    @field_validator("top_n_candidates")
+    @classmethod
+    def _topn(cls, v: int) -> int:
+        if not 1 <= v <= 200:
+            raise ValueError("top_n_candidates 应在 1~200")
+        return v
+
+
+class LgbParams(BaseModel):
+    n_estimators: int = 1000
+    learning_rate: float = 0.05
+    num_leaves: int = 31
+    min_child_samples: int = 20
+    feature_fraction: float = 0.8
+    bagging_fraction: float = 0.8
+    bagging_freq: int = 1
+    lambda_l1: float = 0.1
+    lambda_l2: float = 0.1
+    early_stopping_rounds: int = 100
+    seed: int = 42
+
+
+class MlConfig(BaseModel):
+    label_h: int = 5
+    label_threshold: float = 0.03
+    train_years: int = 5
+    retrain_weekly: bool = True
+    use_ranker: bool = True
+    ic_retrain_threshold: float = 0.02
+    min_bars: int = 100
+    lgb_params: LgbParams = Field(default_factory=LgbParams)
+    cv_folds: int = 4
+    n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
+    sample_decay_halflife_days: int = 365  # 样本时间衰减半衰期（0 = 不衰减）
+    monotone_caps: bool = True       # 对市值/价格列启用单调约束
+    calibrate_prob: bool = True      # OOS 概率校准（isotonic）
+    tune: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "n_trials": 20})
+
+    @field_validator("label_h")
+    @classmethod
+    def _h(cls, v: int) -> int:
+        if not 1 <= v <= 60:
+            raise ValueError("label_h 应在 1~60（交易日）")
+        return v
+
+    @field_validator("n_seeds")
+    @classmethod
+    def _seeds(cls, v: int) -> int:
+        if not 1 <= v <= 10:
+            raise ValueError("n_seeds 应在 1~10")
+        return v
+
+
+class LlmConfig(BaseModel):
+    enabled: bool = True
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-v4-flash"
+    thinking_mode: bool = True
+    timeout_s: int = 60
+    max_retries: int = 3
+    json_mode: bool = True
+    tokens_per_cjk_char: float = 0.6
+    analysis_top_n: int = 20
+    ensure_top_k: int = 5
+    deep_dive_top_n: int = 5
+    analyze_holdings: bool = True
+    agent_concurrency: int = 4
+    daily_budget_rmb: float = 20.0    # 每日 LLM 预算（元），超出降级浅层/纯 ML
+
+
+class RlConfig(BaseModel):
+    enabled: bool = True
+    train_window_years: int = 2
+    max_weight: float = 0.3
+    lambda_drawdown: float = 1.0
+    lambda_turnover: float = 0.3
+    fee_rate: float = 0.0013
+    adjust_threshold: float = 0.05
+    seed: int = 42
+    train_top_n: int = 20
+    train_timesteps: int = 60_000
+    oos_min_annual_return: float = 0.0  # OOS 回放评估门槛：不达标不覆盖旧模型
+
+
+class SignalsConfig(BaseModel):
+    w_ml: float = 0.45
+    w_news: float = 0.30
+    w_agent: float = 0.25
+    buy_threshold: float = 0.65
+    sell_threshold: float = 0.35
+    sell_ml_threshold: float = 0.25
+    position_frac: float = 0.05
+    max_frac: float = 0.15
+    dynamic_threshold: bool = True      # 动态分位阈值（top_p 分位 → buy）
+    buy_top_quantile: float = 0.95      # final_score 高于当日 p95 → 买入候选
+    sell_bottom_quantile: float = 0.05
+    rl_mode: Literal["veto", "blend", "ignore"] = "veto"  # RL 与信号融合策略
+    weight_calibrate_auto: bool = True  # 月度自动校准信号权重
+
+    @model_validator(mode="after")
+    def _weights_sum(self) -> "SignalsConfig":
+        s = self.w_ml + self.w_news + self.w_agent
+        if abs(s - 1.0) > 0.01:
+            raise ValueError(f"信号权重之和应为 1.0，当前 {s:.3f}（w_ml+w_news+w_agent）")
+        return self
+
+
+class RiskRulesConfig(BaseModel):
+    """持仓生命周期规则（纯规则层，不依赖模型）。"""
+    enabled: bool = True
+    time_stop_days: int = 15        # 持有 N 交易日强制复核
+    stop_loss_pct: float = 0.08     # 收盘跌破成本 -8% → 卖出建议
+    trailing_stop_pct: float = 0.10 # 峰值回撤 ≥10% → 卖出建议
+    ma_stop_period: int = 20        # 收盘跌破 MA20 → 卖出建议
+    event_sell_threshold: float = -0.4  # 新闻情绪 ≤ -0.4 → 立即卖出
+    max_industry_frac: float = 0.25 # 单行业持仓上限（0 = 不限制）
+    max_positions: int = 8          # 持仓数上限
+
+
+class BacktestConfig(BaseModel):
+    initial_capital: float = 1_000_000.0
+    commission_rate: float = 0.00025
+    min_commission: float = 5.0
+    stamp_tax_rate: float = 0.0005
+    transfer_fee_rate: float = 0.00001
+    slippage: float = 0.001
+    fill_on: Literal["next_open", "same_close"] = "next_open"
+    benchmark: str = "000688"
+
+
+class PaperConfig(BaseModel):
+    initial_capital: float = 1_000_000.0
+    account_name: str = "模拟盘"
+
+
+class PushConfig(BaseModel):
+    mode: Literal["only_on_signal", "always", "summary_only"] = "only_on_signal"
+    close_summary_time: str = "15:05"
+    max_daily_pushes: int = 5
+    min_new_signals_to_push: int = 1
+    include_reasons: bool = True
+    alert_drop_pct: float = 3.0      # 持仓盘中跌幅 ≥ 此值（%）即时告警
+
+
+class ScheduleConfig(BaseModel):
+    timezone: str = "Asia/Shanghai"
+    intraday_interval_minutes: int = 30
+    intraday_times: list[str] = []
+    daily_update: str = "15:30"
+    retrain_check: str = "sun 20:00"
+    weight_calibrate: str = "sun 06:00"  # 信号权重自动校准
+    snapshot_retention_days: int = 5      # 盘中快照保留（最近 N 天全量，更早聚合归档）
+
+
+class LoggingConfig(BaseModel):
+    level: str = "INFO"
+    file: str = "logs/aiq.log"
+
+
+class AppConfig(BaseModel):
+    """全部配置的类型化视图。"""
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    universe: UniverseConfig = Field(default_factory=UniverseConfig)
+    ml: MlConfig = Field(default_factory=MlConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
+    rl: RlConfig = Field(default_factory=RlConfig)
+    signals: SignalsConfig = Field(default_factory=SignalsConfig)
+    risk_rules: RiskRulesConfig = Field(default_factory=RiskRulesConfig)
+    backtest: BacktestConfig = Field(default_factory=BacktestConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
+    push: PushConfig = Field(default_factory=PushConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+    @model_validator(mode="after")
+    def _paths_abs(self) -> "AppConfig":
+        """相对 data_dir 解析为绝对路径（与 load_config 一致）。"""
+        import sys
+        from pathlib import Path
+        if getattr(sys, "frozen", False):
+            root = Path(sys.executable).resolve().parent
+        else:
+            root = Path(__file__).resolve().parent.parent
+        d = self.paths.data_dir
+        if d and not Path(d).is_absolute():
+            self.paths.data_dir = str((root / d).resolve())
+        return self
+
+
+def validate_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """校验原始 dict 配置，返回 (规范化的 dict, 警告列表)。
+
+    未知 key 只警告（向前兼容）；已知 key 类型/值错误抛 ValueError。
+    """
+    warnings: list[str] = []
+
+    def _warn_unknown(model: type[BaseModel], data: dict, prefix: str) -> None:
+        known = set(model.model_fields)
+        for k in data:
+            if k not in known:
+                warnings.append(f"未知配置项 {prefix}{k}（已忽略）")
+
+    try:
+        _warn_unknown(PathsConfig, raw.get("paths", {}), "paths.")
+        _warn_unknown(UniverseConfig, raw.get("universe", {}), "universe.")
+        _warn_unknown(MlConfig, raw.get("ml", {}), "ml.")
+        _warn_unknown(LlmConfig, raw.get("llm", {}), "llm.")
+        _warn_unknown(RlConfig, raw.get("rl", {}), "rl.")
+        _warn_unknown(SignalsConfig, raw.get("signals", {}), "signals.")
+        _warn_unknown(RiskRulesConfig, raw.get("risk_rules", {}), "risk_rules.")
+        _warn_unknown(BacktestConfig, raw.get("backtest", {}), "backtest.")
+        _warn_unknown(PaperConfig, raw.get("paper", {}), "paper.")
+        _warn_unknown(PushConfig, raw.get("push", {}), "push.")
+        _warn_unknown(ScheduleConfig, raw.get("schedule", {}), "schedule.")
+        _warn_unknown(LoggingConfig, raw.get("logging", {}), "logging.")
+        cfg = AppConfig(**raw)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"配置校验失败：{e}") from e
+    return cfg.model_dump(), warnings

@@ -29,6 +29,7 @@ class DeepSeekClient:
         self.model = model
         self.thinking_mode = thinking_mode
         self.max_retries = max_retries
+        self.usage_hook = None  # Callable[[model, prompt_tokens, completion_tokens], None]
 
     @staticmethod
     def _should_retry(exc: BaseException) -> bool:
@@ -74,6 +75,14 @@ class DeepSeekClient:
                     resp = self.client.chat.completions.create(**kwargs)
                 else:
                     raise
+            # P1 成本追踪：usage 经 hook 上报（挂 CostTracker 即开启）
+            try:
+                if self.usage_hook is not None and getattr(resp, "usage", None) is not None:
+                    u = resp.usage
+                    self.usage_hook(model, int(getattr(u, "prompt_tokens", 0) or 0),
+                                    int(getattr(u, "completion_tokens", 0) or 0))
+            except Exception as e:  # noqa: BLE001
+                logger.debug("usage hook 失败（不影响调用）: %s", e)
             return resp.choices[0].message.content or ""
 
         return _call(self.model)

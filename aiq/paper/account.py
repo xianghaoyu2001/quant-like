@@ -42,6 +42,8 @@ class PaperAccount:
                 "VALUES(1,?,?,0,?,?)",
                 (self.name, self.broker.cash, self.broker.cash, now().isoformat()))
         self._last_settle_date = self._load_last_settle()
+        self._pos_meta = {}
+        self._load_pos_meta()
         self._persist_positions()
 
     def _load_last_settle(self) -> str | None:
@@ -50,13 +52,30 @@ class PaperAccount:
 
     def _persist_positions(self) -> None:
         self.store.execute("DELETE FROM paper_position")
-        rows = [{"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
-                 "avg_cost": p.avg_cost, "last_price": p.avg_cost, "realized_pnl": p.realized_pnl}
-                for p in self.broker.positions.values()]
+        rows = []
+        for p in self.broker.positions.values():
+            meta = self._pos_meta.get(p.symbol, {})
+            rows.append({"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
+                         "avg_cost": p.avg_cost, "last_price": p.avg_cost,
+                         "realized_pnl": p.realized_pnl,
+                         "buy_date": meta.get("buy_date"),
+                         "peak_price": meta.get("peak_price")})
         if rows:
             self.store.executemany(
-                "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, realized_pnl) "
-                "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,:realized_pnl)", rows)
+                "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
+                "realized_pnl, buy_date, peak_price) "
+                "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
+                ":realized_pnl,:buy_date,:peak_price)", rows)
+
+    def _load_pos_meta(self) -> None:
+        """持仓附加元信息（buy_date/peak_price）——风险规则（P0-4）需要。"""
+        self._pos_meta: dict[str, dict] = {}
+        try:
+            for r in self.store.query("SELECT symbol, buy_date, peak_price FROM paper_position"):
+                self._pos_meta[r["symbol"]] = {"buy_date": r.get("buy_date"),
+                                                "peak_price": r.get("peak_price")}
+        except Exception:  # noqa: BLE001
+            pass
 
     def settle(self, date: str | None = None) -> None:
         """T+1 结算：仅当日期变化时生效（当日多次调用幂等）。
@@ -87,9 +106,23 @@ class PaperAccount:
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (trade.ts, trade.symbol, trade.side, trade.price, trade.qty, trade.fee,
                  trade.cash_after, trade.pnl, cycle_id))
+            if trade.side == "buy":
+                meta = self._pos_meta.setdefault(trade.symbol, {})
+                meta["buy_date"] = meta.get("buy_date") or str(trade.ts)[:10]
+                meta["peak_price"] = max(float(meta.get("peak_price") or 0.0), trade.price)
+            elif trade.side == "sell":
+                pos = self.broker.positions.get(trade.symbol)
+                if pos is None or pos.qty <= 0:
+                    self._pos_meta.pop(trade.symbol, None)
             self._persist_positions()
 
     def mark_to_market(self, prices: dict[str, float], ts: str) -> PaperSnapshot:
+        # 更新峰值价（移动止盈需要）
+        for sym, p in self.broker.positions.items():
+            px = prices.get(sym)
+            if px:
+                meta = self._pos_meta.setdefault(sym, {})
+                meta["peak_price"] = max(float(meta.get("peak_price") or 0.0), float(px))
         mv = self.broker.market_value(prices)
         with self.store.transaction():  # P3-1：账户/持仓/权益历史一致
             self._save_account(mv)
@@ -102,5 +135,8 @@ class PaperAccount:
                              total_asset=self.broker.cash + mv,
                              positions=[{"symbol": p.symbol, "qty": p.qty,
                                          "available_qty": p.available_qty,
-                                         "avg_cost": p.avg_cost, "last_price": prices.get(p.symbol, p.avg_cost)}
+                                         "avg_cost": p.avg_cost,
+                                         "buy_date": (self._pos_meta.get(p.symbol) or {}).get("buy_date"),
+                                         "peak_price": (self._pos_meta.get(p.symbol) or {}).get("peak_price"),
+                                         "last_price": prices.get(p.symbol, p.avg_cost)}
                                         for p in self.broker.positions.values()])

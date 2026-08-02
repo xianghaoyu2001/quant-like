@@ -102,3 +102,49 @@ schedule:
 logging:
   level: INFO
   file: logs/aiq.log
+
+# ============================================
+# 新增配置（P0-5 schema 化后的可选增强项）
+# ============================================
+
+ml:
+  cv_folds: 4                # walk-forward 折数
+  n_seeds: 3                 # 多 seed bagging 集成数（1=单模型）
+  sample_decay_halflife_days: 365  # 样本时间衰减半衰期（0=不衰减）
+  monotone_caps: true        # 对市值/价格列启用单调约束
+  calibrate_prob: true       # OOS 概率校准（isotonic）
+  tune:
+    enabled: false           # 训练前 Optuna 调参（耗时长，默认关）
+    n_trials: 20
+
+llm:
+  daily_budget_rmb: 20.0     # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
+
+rl:
+  train_top_n: 20
+  train_timesteps: 60000
+  oos_min_annual_return: 0.0 # OOS 回放评估门槛：不达标不覆盖旧模型
+
+signals:
+  dynamic_threshold: true    # 动态分位阈值（final_score 高于当日 p95 → 买入候选）
+  buy_top_quantile: 0.95
+  sell_bottom_quantile: 0.05
+  rl_mode: veto              # veto / blend / ignore（RL 与信号融合策略）
+  weight_calibrate_auto: true  # 月度自动校准信号权重
+
+risk_rules:
+  enabled: true
+  time_stop_days: 15         # 持有 N 交易日强制复核
+  stop_loss_pct: 0.08        # 收盘跌破成本 -8% → 卖出建议
+  trailing_stop_pct: 0.10    # 峰值回撤 ≥10% → 卖出建议
+  ma_stop_period: 20         # 收盘跌破 MA20 → 卖出建议
+  event_sell_threshold: -0.4 # 新闻情绪 ≤ -0.4 → 立即卖出
+  max_industry_frac: 0.25    # 单行业持仓上限（0=不限制）
+  max_positions: 8           # 持仓数上限
+
+push:
+  alert_drop_pct: 3.0        # 持仓盘中跌幅 ≥ 此值（%）即时告警
+
+schedule:
+  weight_calibrate: "sun 06:00"   # 信号权重自动校准时间
+  snapshot_retention_days: 5      # 盘中快照保留（更早的按日聚合归档）

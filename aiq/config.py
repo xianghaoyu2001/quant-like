@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 if getattr(sys, "frozen", False):
     PROJECT_ROOT = Path(sys.executable).resolve().parent   # 便携版：exe 所在目录
@@ -110,12 +113,30 @@ def load_config() -> dict[str, Any]:
         with CONFIG_PATH.open(encoding="utf-8") as f:
             user_cfg = yaml.safe_load(f) or {}
         cfg = _deep_merge(cfg, user_cfg)
+    # P0-5：pydantic schema 校验（未知 key 警告、类型/值错误启动即报错）
+    try:
+        from aiq.config_schema import validate_config
+        cfg, warns = validate_config(cfg)
+        for w in warns:
+            logger.warning("配置：%s", w)
+    except ImportError:  # 校验模块不可用时降级（不应发生）
+        pass
     data_dir = cfg["paths"].get("data_dir", "")
     if data_dir and not Path(data_dir).is_absolute():
         cfg["paths"]["data_dir"] = str((PROJECT_ROOT / data_dir).resolve())
     _config_cache = cfg
     _config_mtime = mtime
     return copy.deepcopy(cfg)
+
+
+def load_app_config():
+    """类型化配置（pydantic AppConfig），新代码优先使用。
+
+    与 load_config 共享 mtime 缓存；返回值每次为独立副本。
+    """
+    from aiq.config_schema import AppConfig
+    raw = load_config()
+    return AppConfig(**raw)
 
 
 def get_secret(name: str, default: str | None = None) -> str | None:

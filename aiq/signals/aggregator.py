@@ -34,12 +34,16 @@ def combine(ml_scores: dict[str, float],
             buy_threshold: float = 0.65, sell_threshold: float = 0.35,
             top_k_recommend: int = 5, min_recommend_score: float = 0.35,
             holdings: set[str] | None = None,
-            board_map: dict[str, str] | None = None) -> list[dict]:
+            board_map: dict[str, str] | None = None,
+            dynamic_buy_threshold: float | None = None) -> list[dict]:
     """返回按 final_score 降序的推荐列表：
     [{symbol, ml_score, news_score, agent_action, final_score, action, confidence, reasons}]
 
     top_k_recommend：把评分最高的前 K 名（final_score >= min_recommend_score）标为
     "buy 候选"——弱模型/无新闻源场景下的务实输出（相对排名，置信度如实反映强度）。
+    dynamic_buy_threshold：当日 final_score 分位阈值（P1-7 动态阈值）：高于该值
+    且 >= min_recommend_score 的股票即使低于绝对 buy_threshold 也可进入候选买入——
+    弱市不硬凑信号、强市不压信号，由调用方传入当日分位数。
     board_map: {symbol: 板块} 时 ML 分按板块分别归一化（与训练按 date+board 分组
     一致，避免全市场归一化使板块分数不可比，Codex P1）；None 时全市场归一化。
     """
@@ -71,8 +75,10 @@ def combine(ml_scores: dict[str, float],
                 reasons.append(f"新闻偏利空({news:.2f})")
         agent_sig = 0.0
         if verdict:
+            # P1-7 连续信号：动作×确信度全额计入（含负值），不再 max(0,·) 截断——
+            # 智能体卖出/负面裁定应压分，观望保持中性。
             agent_sig = ACTION_SCORE.get(verdict["action"], 0.0) * verdict["conviction"]
-            final += w_agent * max(0.0, agent_sig)
+            final += w_agent * agent_sig
             if verdict["action"] == "sell":
                 final -= w_agent * 0.3  # 强卖出信号额外压制
             if verdict.get("reasoning"):
@@ -97,11 +103,16 @@ def combine(ml_scores: dict[str, float],
             "reasons": reasons, "is_candidate": False,
         })
     ranked = sorted(out, key=lambda x: x["final_score"], reverse=True)
+    # 动态分位阈值：高于当日分位值的股票也进入候选（P1-7）
+    dyn_floor = min_recommend_score
+    if dynamic_buy_threshold is not None:
+        dyn_floor = max(min_recommend_score, dynamic_buy_threshold)
     # 相对排名推荐：前 K 名作为买入候选（绝不覆盖明确卖出/LLM 明确观望/LLM 明确卖出）。
     for i, r in enumerate(ranked):
         if r.get("agent_action") == "sell":
             continue  # LLM 裁定卖出，绝不兜底改 buy（修复 codex 审查 P1-1）
-        if i < top_k_recommend and r["final_score"] >= min_recommend_score and r["action"] != "sell":
+        above_dyn = dynamic_buy_threshold is not None and r["final_score"] >= dyn_floor
+        if (i < top_k_recommend or above_dyn) and r["final_score"] >= min_recommend_score and r["action"] != "sell":
             if (verdict := r.get("agent_action")) and verdict == "hold":
                 if r["action"] != "hold":
                     r["action"] = "hold"
@@ -109,7 +120,7 @@ def combine(ml_scores: dict[str, float],
                 continue
             if r["action"] != "buy":
                 # 仅"hold 被兜底改 buy"才标候选；阈值触发的 buy 保持真实标签
-                r["reasons"].append("相对排名靠前(候选)")
+                r["reasons"].append("相对排名靠前(候选)" if not above_dyn else "动态分位候选")
                 r["is_candidate"] = True
             r["action"] = "buy"
             r["confidence"] = max(r["confidence"], 0.4)
