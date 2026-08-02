@@ -1,0 +1,106 @@
+"""模拟盘虚拟账户（SQLite 持久化）。与回测共用 broker 撮合规则。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from aiq.backtest.broker import BrokerAccount, BrokerConfig, Position
+from aiq.common.timezone import now
+from aiq.data.sqlite_store import SqliteStore
+
+
+@dataclass
+class PaperSnapshot:
+    cash: float
+    market_value: float
+    total_asset: float
+    positions: list[dict]
+
+
+class PaperAccount:
+    def __init__(self, store: SqliteStore, cfg: dict):
+        self.store = store
+        self.name = cfg["paper"]["account_name"]
+        self.broker = BrokerAccount(BrokerConfig(**{k: cfg["backtest"][k] for k in
+                                                    ("commission_rate", "min_commission",
+                                                     "stamp_tax_rate", "transfer_fee_rate",
+                                                     "slippage")},
+                                                  initial_capital=cfg["paper"]["initial_capital"]))
+        self._load()
+
+    def _load(self) -> None:
+        row = self.store.query_one("SELECT * FROM paper_account WHERE id=1")
+        if row:
+            self.broker.cash = float(row["cash"])
+            for p in self.store.query("SELECT * FROM paper_position"):
+                self.broker.positions[p["symbol"]] = Position(
+                    symbol=p["symbol"], qty=int(p["qty"]), available_qty=int(p["available_qty"]),
+                    avg_cost=float(p["avg_cost"]), realized_pnl=float(p["realized_pnl"]))
+        else:
+            self.store.execute(
+                "INSERT INTO paper_account(id, name, cash, market_value, total_asset, updated_at) "
+                "VALUES(1,?,?,0,?,?)",
+                (self.name, self.broker.cash, self.broker.cash, now().isoformat()))
+        self._last_settle_date = self._load_last_settle()
+        self._persist_positions()
+
+    def _load_last_settle(self) -> str | None:
+        row = self.store.query_one("SELECT v FROM app_state WHERE k='paper_last_settle'")
+        return row["v"] if row else None
+
+    def _persist_positions(self) -> None:
+        self.store.execute("DELETE FROM paper_position")
+        rows = [{"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
+                 "avg_cost": p.avg_cost, "last_price": p.avg_cost, "realized_pnl": p.realized_pnl}
+                for p in self.broker.positions.values()]
+        if rows:
+            self.store.executemany(
+                "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, realized_pnl) "
+                "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,:realized_pnl)", rows)
+
+    def settle(self, date: str | None = None) -> None:
+        """T+1 结算：仅当日期变化时生效（当日多次调用幂等）。
+
+        周期为 30 分钟，若每周期都 next_day()，当日买入 30 分钟后即可卖出，
+        与真实 T+1 语义不符；last_settle_date 持久化到 app_state，重启不丢。
+        """
+        d = date or now().date().isoformat()
+        if d == self._last_settle_date:
+            return
+        with self.store.transaction():
+            self.broker.next_day()
+            self._last_settle_date = d
+            self.store.execute(
+                "INSERT OR REPLACE INTO app_state(k, v) VALUES('paper_last_settle', ?)", (d,))
+            self._persist_positions()
+
+    def _save_account(self, market_value: float) -> None:
+        self.store.execute(
+            "UPDATE paper_account SET cash=?, market_value=?, total_asset=?, updated_at=? WHERE id=1",
+            (self.broker.cash, market_value, self.broker.cash + market_value, now().isoformat()))
+
+    def record_trade(self, trade, cycle_id: str) -> None:
+        # 事务：成交记录与持仓快照一致（P3-1，中途异常不回留下半成品）
+        with self.store.transaction():
+            self.store.execute(
+                "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, realized_pnl, cycle_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (trade.ts, trade.symbol, trade.side, trade.price, trade.qty, trade.fee,
+                 trade.cash_after, trade.pnl, cycle_id))
+            self._persist_positions()
+
+    def mark_to_market(self, prices: dict[str, float], ts: str) -> PaperSnapshot:
+        mv = self.broker.market_value(prices)
+        with self.store.transaction():  # P3-1：账户/持仓/权益历史一致
+            self._save_account(mv)
+            self._persist_positions()
+            self.store.execute(
+                "INSERT OR REPLACE INTO paper_equity(ts, cash, market_value, total_asset) "
+                "VALUES(?,?,?,?)",
+                (ts, self.broker.cash, mv, self.broker.cash + mv))
+        return PaperSnapshot(cash=self.broker.cash, market_value=mv,
+                             total_asset=self.broker.cash + mv,
+                             positions=[{"symbol": p.symbol, "qty": p.qty,
+                                         "available_qty": p.available_qty,
+                                         "avg_cost": p.avg_cost, "last_price": prices.get(p.symbol, p.avg_cost)}
+                                        for p in self.broker.positions.values()])

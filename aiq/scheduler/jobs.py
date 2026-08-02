@@ -1,0 +1,141 @@
+"""APScheduler 作业编排。"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from apscheduler.executors.pool import ThreadPoolExecutor
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from aiq.common.timezone import now
+from aiq.config import load_config
+from aiq.data.incremental import (update_daily_bars, update_fundamentals_sina,
+                                  update_instruments, update_sentiment_data)
+from aiq.data.provider import DataProvider
+from aiq.data.sqlite_store import SqliteStore
+from aiq.notify.weixin_channel import WeixinChannel
+from aiq.paper.account import PaperAccount
+from aiq.pipeline.cycle import run_cycle
+from aiq.pipeline.train import run_training
+
+logger = logging.getLogger(__name__)
+
+
+def _store(cfg: dict) -> SqliteStore:
+    return SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+
+
+def _parse_time(value: str, default: str) -> tuple[int, int]:
+    """解析 "HH:MM" 为 (hour, minute)；非法输入回退 default。"""
+    try:
+        hh, mm = str(value).split(":")
+        return int(hh), int(mm)
+    except (ValueError, AttributeError):
+        hh, mm = default.split(":")
+        return int(hh), int(mm)
+
+
+def _parse_retrain_time(value: str, default: str = "sun 20:00") -> tuple[str, int, int]:
+    """解析 "weekday HH:MM"（如 "sun 20:00"）为 (weekday, hour, minute)。"""
+    try:
+        day, clock = str(value).split(" ", 1)
+    except (ValueError, AttributeError):
+        day, clock = default.split(" ", 1)
+    hh, mm = _parse_time(clock, "20:00")
+    return day, hh, mm
+
+
+def close_summary() -> None:
+    cfg = load_config()
+    store = _store(cfg)
+    try:
+        paper = PaperAccount(store, cfg)
+        prices = {}
+        snap = store.query("SELECT symbol, price FROM realtime_snapshot WHERE ts=(SELECT MAX(ts) FROM realtime_snapshot)")
+        for r in snap:
+            prices[r["symbol"]] = r["price"]
+        s = paper.mark_to_market(prices, now().isoformat())
+        init = float(cfg["paper"]["initial_capital"])
+        total = s.total_asset
+        # 今日盈亏 = 今日权益 - 上一收盘权益（P2-8；无历史时按初始资金）
+        prev = store.query_one(
+            "SELECT total_asset FROM paper_equity WHERE ts<? ORDER BY ts DESC LIMIT 1",
+            (now().strftime("%Y-%m-%d"),))
+        day_pnl = total - (float(prev["total_asset"]) if prev else init)
+        recs = store.query("SELECT COUNT(*) AS n FROM recommendation WHERE ts>=?", (now().strftime("%Y-%m-%d 00:00:00"),))
+        pos_lines = []
+        for p in s.positions[:5]:
+            pnl = (p["last_price"] - p["avg_cost"]) * p["qty"]
+            pos_lines.append(f"{p['symbol']} {pnl:+,.0f}")
+        title = f"AI量化收盘总结 {now().strftime('%Y-%m-%d')}"
+        text = (f"总资产 {total:,.0f} 元（现金 {s.cash:,.0f} + 市值 {s.market_value:,.0f}）\n"
+                f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
+                f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
+                + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
+                + f"持仓 {len(s.positions)} 只")
+        WeixinChannel().push(title, text)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("收盘总结失败: %s", e)
+
+
+def daily_update() -> None:
+    cfg = load_config()
+    store = _store(cfg)
+    provider = DataProvider()
+    symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
+    if not symbols:
+        try:
+            symbols = provider.all_symbols()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("代码表失败: %s", e)
+    if not symbols:
+        return
+    from aiq.ml import registry
+    dv = registry.current_data_version()
+    n_bars = update_daily_bars(store, provider, symbols, dv)
+    n_fund = update_fundamentals_sina(store, symbols, dv)
+    n_sent = update_sentiment_data(store)
+    logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条", n_bars, n_fund, n_sent)
+
+
+def retrain_check() -> None:
+    cfg = load_config()
+    store = _store(cfg)
+    from aiq.pipeline.auto import should_retrain
+    try:
+        need, reason = should_retrain(store, cfg)
+        if not need:
+            logger.info("自训练检查：%s", reason)
+            return
+        logger.info("自训练触发：%s", reason)
+        run_training(cfg)
+        logger.info("自训练完成")
+    except Exception as e:  # noqa: BLE001
+        logger.exception("自训练失败: %s", e)
+
+
+def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
+    cfg = cfg or load_config()
+    from aiq.pipeline.auto import resolve_intraday_times
+    job_defaults = {"coalesce": True, "max_instances": 1, "misfire_grace_time": 300}
+    sched = BackgroundScheduler(
+        timezone=cfg["schedule"]["timezone"],
+        job_defaults=job_defaults,
+        executors={"default": ThreadPoolExecutor(4),
+                   "train": ThreadPoolExecutor(1)})   # 训练/回测独占单 worker（P3-4）
+    for t in resolve_intraday_times(cfg):
+        hh, mm = t.split(":")
+        sched.add_job(run_cycle, CronTrigger(day_of_week="mon-fri", hour=int(hh), minute=int(mm)),
+                      id=f"intraday_{t.replace(':','')}", args=[None, False])
+    summary_h, summary_m = _parse_time(cfg["push"].get("close_summary_time"), "15:05")
+    sched.add_job(close_summary, CronTrigger(day_of_week="mon-fri", hour=summary_h, minute=summary_m),
+                  id="close_summary")
+    daily_h, daily_m = _parse_time(cfg["schedule"].get("daily_update"), "15:30")
+    sched.add_job(daily_update, CronTrigger(day_of_week="mon-fri", hour=daily_h, minute=daily_m),
+                  id="daily_update")
+    retrain_day, retrain_h, retrain_m = _parse_retrain_time(cfg["schedule"].get("retrain_check"))
+    sched.add_job(retrain_check, CronTrigger(day_of_week=retrain_day, hour=retrain_h, minute=retrain_m),
+                  id="retrain_check", executor="train")
+    return sched

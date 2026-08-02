@@ -1,0 +1,155 @@
+"""自动化：自训练触发（IC 漂移监控）、暂停/恢复、频率配置。"""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+
+from aiq.common.timezone import now
+from aiq.config import load_config
+from aiq.data.sqlite_store import SqliteStore
+from aiq.ml import registry
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------- 暂停/恢复 ----------------
+def set_paused(store: SqliteStore, paused: bool) -> None:
+    store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('paused', ?)", (str(int(paused)),))
+
+
+def is_paused(store: SqliteStore) -> bool:
+    row = store.query_one("SELECT v FROM app_state WHERE k='paused'")
+    return bool(row and row["v"] == "1")
+
+
+# ---------------- IC 漂移监控（自训练触发） ----------------
+def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
+               window_days: int = 30) -> dict | None:
+    """预测分 vs 已实现超额前向收益的 Spearman 秩相关（近 window_days 个交易日）。
+
+    超额收益 = 个股前向收益 - 当日全市场等权均值（与训练目标 ret_fwd_excess
+    口径一致，P0-7）。返回 {ic_mean, ic_std, icir, n_days}；样本不足返回 None。
+    """
+    preds = store.query(
+        "SELECT symbol, date, score FROM prediction WHERE model_version=? ORDER BY date",
+        (model_version,))
+    if len(preds) < 200:
+        return None
+    p = pd.DataFrame(preds)
+    p["date"] = pd.to_datetime(p["date"])
+    p["dstr"] = p["date"].dt.strftime("%Y-%m-%d")
+    # 已实现前向收益：从日线取
+    dates = sorted(p["dstr"].unique())[-window_days:]
+    p = p[p["dstr"].isin(dates)]
+    if p.empty:
+        return None
+    # 性能：daily_bar 500 万+ 行时，原逐日 symbol IN(数千) 查询会全表扫（单日 13s+，
+    # 且逐股 DataFrame 过滤是分钟级）。改为：symbol 分块（走 idx_daily_bar_sym_date 索引）
+    # + 决策窗口前后取日线一次，再用 searchsorted 定位，语义与原实现一致。
+    lo = (pd.Timestamp(min(dates)) - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+    hi = (pd.Timestamp(max(dates)) + pd.Timedelta(days=120)).strftime("%Y-%m-%d")
+    symbols = sorted(p["symbol"].unique())
+    rows: list[dict] = []
+    ver = registry.current_data_version()
+    for i in range(0, len(symbols), 300):
+        ch = symbols[i:i + 300]
+        rows += store.query(
+            "SELECT symbol, trade_date, open, close FROM daily_bar WHERE data_version=? "
+            "AND symbol IN (%s) AND trade_date>=? AND trade_date<=?" % ",".join("?" * len(ch)),
+            (ver, *ch, lo, hi))
+    bars = pd.DataFrame(rows)
+    if bars.empty:
+        return None
+    bars["trade_date"] = pd.to_datetime(bars["trade_date"])
+    groups = {sym: (g["trade_date"].to_numpy(), g["open"].to_numpy(), g["close"].to_numpy())
+              for sym, g in bars.groupby("symbol", sort=False)}
+    ics = []
+    for d in dates:
+        sub = p[p["dstr"] == d]
+        if len(sub) < 20:
+            continue
+        realized = {}
+        for _, r in sub.iterrows():
+            g = groups.get(r["symbol"])
+            if g is None:
+                continue
+            tdates, topens, tcloses = g
+            # pos 用位置（searchsorted 等价于 count(<=date)-1；过滤后无标签错位问题）
+            pos = int(np.searchsorted(tdates, r["date"], side="right")) - 1
+            # 与标签口径一致（codex 审查 P3）：T+1 开盘入场，T+1+h 收盘出场
+            if pos < 0 or pos + 1 + label_h >= len(tdates):
+                continue
+            entry = float(topens[pos + 1])
+            if entry == 0:
+                continue
+            exit_c = float(tcloses[pos + 1 + label_h])
+            realized[r["symbol"]] = exit_c / entry - 1.0
+        if len(realized) < 20:
+            continue
+        rr = pd.Series(realized)
+        # 超额收益：减当日全市场等权均值（与训练目标 ret_fwd_excess 语义一致，
+        # 避免市场 beta 污染 IC，P0-7）
+        rr = rr - rr.mean()
+        ss = sub.set_index("symbol")["score"].reindex(rr.index)
+        mask = ss.notna() & rr.notna()
+        if mask.sum() < 20:
+            continue
+        from scipy.stats import spearmanr
+        ic, _ = spearmanr(ss[mask], rr[mask])
+        if not np.isnan(ic):
+            ics.append(ic)
+    if not ics:
+        return None
+    ic_mean = float(np.mean(ics))
+    ic_std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
+    icir = ic_mean / ic_std if ic_std > 1e-12 else 0.0
+    return {"ic_mean": ic_mean, "ic_std": ic_std, "icir": icir, "n_days": len(ics)}
+
+
+def should_retrain(store: SqliteStore, cfg: dict) -> tuple[bool, str]:
+    """自训练触发：IC 漂移低于阈值 / 模型过旧 / 从未训练。"""
+    m = store.latest_model("lgb")
+    if not m:
+        return True, "尚无模型"
+    try:
+        age_days = (now() - pd.Timestamp(m["trained_at"])).days
+    except Exception:  # noqa: BLE001
+        age_days = 999
+    if age_days > 7:
+        return True, f"模型已 {age_days} 天未更新"
+    ic = compute_ic(store, m["model_version"], cfg["ml"]["label_h"])
+    if ic is None:
+        return False, "IC 样本不足，暂不重训"
+    thr = cfg["ml"].get("ic_retrain_threshold", 0.02)
+    icir_thr = cfg["ml"].get("icir_retrain_threshold", 0.15)
+    if ic["ic_mean"] < thr or ic["icir"] < icir_thr:
+        return True, (f"IC={ic['ic_mean']:.3f} ICIR={ic['icir']:.2f} "
+                      f"低于阈值 {thr}/{icir_thr}")
+    return False, f"IC={ic['ic_mean']:.3f} ICIR={ic['icir']:.2f} 正常"
+
+
+# ---------------- 频率配置 ----------------
+def resolve_intraday_times(cfg: dict) -> list[str]:
+    """显式 intraday_times 优先；否则按间隔分钟自动生成（9:35-11:30、13:00-14:35，
+    跳过午休空档）。"""
+    times = cfg["schedule"].get("intraday_times")
+    if times:
+        return list(times)
+    interval = int(cfg["schedule"].get("intraday_interval_minutes", 30))
+    out = []
+    t = pd.Timestamp("09:35")
+    end_am = pd.Timestamp("11:30")
+    start_pm = pd.Timestamp("13:00")
+    end = pd.Timestamp("14:35")
+    while t <= end_am:
+        out.append(t.strftime("%H:%M"))
+        t += timedelta(minutes=interval)
+    t = start_pm
+    while t <= end:
+        out.append(t.strftime("%H:%M"))
+        t += timedelta(minutes=interval)
+    return out

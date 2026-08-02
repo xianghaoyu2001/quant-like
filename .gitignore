@@ -1,0 +1,27 @@
+# 密钥
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 数据与模型产物（在 D:\ai-quant-data，若本地复制则忽略）
+data/
+models/
+*.db
+*.sqlite3
+
+# 日志
+logs/
+*.log
+
+# 测试与工具缓存
+.pytest_cache/
+.coverage
+htmlcov/
+
+# vendored 参考（无代码引用，不入库）
+vendor/

@@ -1,0 +1,104 @@
+# ============================================
+# AI 量化交易工具主配置（无密钥；密钥在 .env）
+# ============================================
+
+paths:
+  data_dir: D:/ai-quant-data        # SQLite、模型产物、日志（C 盘空间紧张）
+  db_file: aiq.db
+
+universe:
+  boards: ["688", "689", "300", "301", "600", "601", "603", "605", "000", "001", "002", "003"]
+  include_main_board: false         # 已在 boards 全量覆盖
+  exclude_st: true
+  min_market_cap: 2000000000.0     # 最低流通市值（元），过滤流动性不足
+  min_price: 5.0                    # 最低股价
+  max_price: 500.0
+  top_n_candidates: 20              # ML 初筛候选池大小（进入 LLM 深度分析）
+
+ml:
+  label_h: 5                        # 前向收益窗口（交易日），默认 5 日
+  label_threshold: 0.03             # 二分类阈值：ret_fwd > 3%
+  train_years: 5
+  retrain_weekly: true
+  use_ranker: true                 # 排序目标（LambdaRank）
+  ic_retrain_threshold: 0.02       # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
+  min_bars: 100                     # 特征计算最少日线数
+  lgb_params:
+    n_estimators: 1000
+    learning_rate: 0.05
+    num_leaves: 31
+    min_child_samples: 20
+    feature_fraction: 0.8
+    bagging_fraction: 0.8
+    bagging_freq: 1
+    lambda_l1: 0.1
+    lambda_l2: 0.1
+    early_stopping_rounds: 100
+    seed: 42
+
+llm:
+  enabled: true                  # false 则跳过新闻情绪与多智能体分析（降级纯 ML）
+  base_url: https://api.deepseek.com
+  model: deepseek-v4-flash          # 思考模式支持；temperature 在思考模式下被忽略
+  thinking_mode: true
+  timeout_s: 60
+  max_retries: 3
+  json_mode: true
+  tokens_per_cjk_char: 0.6          # 中文 token 估算系数
+  analysis_top_n: 20                # 每轮 LLM 深度分析候选数（含持仓）
+  ensure_top_k: 5                   # 最终分前 N 名强制进 LLM 池（防模型退化时池错位）
+  deep_dive_top_n: 5                # 完整 5 角色链股票数（其余候选单次组合经理裁定，P2-6 省钱）
+  analyze_holdings: true            # 是否每轮分析当前持仓股
+  agent_concurrency: 4              # 智能体/新闻/情绪 并行度（DeepSeek 慢调用，并发提速；429 时调低）
+
+rl:
+  enabled: true
+  train_window_years: 2
+  max_weight: 0.3                   # 单股最大仓位
+  lambda_drawdown: 1.0              # 回撤惩罚
+  lambda_turnover: 0.3              # 换手惩罚
+  fee_rate: 0.0013                  # 单边交易费用率（佣金+滑点近似，RL 奖励用）
+  adjust_threshold: 0.05            # 权重差异超过 5% 才出调仓建议
+  seed: 42
+
+signals:
+  w_ml: 0.45                         # 信号聚合权重（P1-9 校准脚本可给出建议值）
+  w_news: 0.30
+  w_agent: 0.25
+  buy_threshold: 0.65                # 最终分 ≥ 此值 → 买入
+  sell_threshold: 0.35               # 最终分 ≤ 此值（且 LLM/新闻负面）→ 卖出
+  sell_ml_threshold: 0.25            # 持仓风控：ML 相对分低于此值的持仓股强制卖出建议
+  position_frac: 0.05                # 单只基础建议仓位
+  max_frac: 0.15                     # RL 增持后单只预算上限
+
+backtest:
+  initial_capital: 1000000.0
+  commission_rate: 0.00025          # 佣金（双边）
+  min_commission: 5.0
+  stamp_tax_rate: 0.0005            # 印花税（仅卖出）
+  transfer_fee_rate: 0.00001        # 过户费
+  slippage: 0.001                   # 滑点
+  fill_on: next_open                # next_open / same_close
+  benchmark: "000688"               # 科创50 指数代码
+
+paper:
+  initial_capital: 1000000.0
+  account_name: 模拟盘
+
+push:
+  mode: only_on_signal              # only_on_signal / always / summary_only
+  close_summary_time: "15:05"
+  max_daily_pushes: 5               # 每日推送上限（防打扰）
+  min_new_signals_to_push: 1        # 至少出现 N 个新信号才推送
+  include_reasons: true
+
+schedule:
+  timezone: Asia/Shanghai
+  intraday_interval_minutes: 30    # 计算频率（分钟）；留空 intraday_times 时自动生成
+  intraday_times: []               # 显式周期时间（可选，优先级高于间隔）
+  daily_update: "15:30"
+  retrain_check: "sun 20:00"
+
+logging:
+  level: INFO
+  file: logs/aiq.log

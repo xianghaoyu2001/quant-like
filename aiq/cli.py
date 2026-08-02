@@ -1,0 +1,293 @@
+"""命令行入口：python -m aiq.cli <cmd>
+
+命令：init | cycle | run | train | backtest | paper | fetch | probe | push
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import threading
+import time
+from pathlib import Path
+
+from aiq.config import load_config
+
+
+class _CnFormatter(logging.Formatter):
+    """日志时间戳固定 Asia/Shanghai（冻结 exe 里 time.localtime 可能按 UTC）。"""
+
+    def formatTime(self, record, datefmt=None):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        ct = datetime.fromtimestamp(record.created, ZoneInfo("Asia/Shanghai"))
+        if datefmt:
+            return ct.strftime(datefmt)
+        return ct.strftime("%Y-%m-%d %H:%M:%S") + f",{int(record.msecs):03d}"
+
+
+def _setup_logging(cfg: dict) -> None:
+    level = getattr(logging, cfg["logging"].get("level", "INFO"))
+    handlers = [logging.StreamHandler(sys.stdout)]
+    try:
+        from pathlib import Path
+        p = Path(cfg["paths"]["data_dir"]) / cfg["logging"].get("file", "logs/aiq.log")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(p, encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    for h in handlers:
+        h.setFormatter(_CnFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=level, handlers=handlers)
+
+
+def cmd_init(_args) -> int:
+    from aiq.data.provider import DataProvider
+    from aiq.data.sqlite_store import SqliteStore
+    from aiq.ml import registry
+    from aiq.data.incremental import update_instruments
+
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    provider = DataProvider()
+    snapshot = provider.spot_snapshot()
+    if snapshot is not None and not snapshot.empty:
+        store.upsert_snapshot(snapshot.to_dict("records"), "")
+        n = update_instruments(store, snapshot)
+        print(f"instrument 表更新 {n} 条")
+    print("初始化完成（表结构已建，数据版本", registry.current_data_version(), "）")
+    return 0
+
+
+def cmd_cycle(args) -> int:
+    from datetime import datetime
+    from aiq.pipeline.cycle import run_cycle
+    now = None
+    if getattr(args, "date", None):
+        now = datetime.strptime(args.date, "%Y-%m-%d %H:%M")
+    result = run_cycle(now=now, dry_run=args.dry_run, force=args.force)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("status") == "ok" else 1
+
+
+def cmd_run(_args) -> int:
+    import os
+    from pathlib import Path as _Path
+    from aiq.scheduler import manager as _mgr
+    from aiq.scheduler.jobs import build_scheduler
+    cfg = load_config()
+    data_dir = _Path(cfg["paths"]["data_dir"])
+    pf = _mgr.pid_file(data_dir)
+    # 单实例保护：与面板 manager.start_scheduler / menu.ps1 共用 scheduler.pid。
+    # 已存在且存活则退出（防止重复调度器并发跑周期/推送）。
+    if pf.exists():
+        try:
+            pid = int(pf.read_text().strip())
+        except ValueError:
+            pid = -1
+        if _mgr.pid_alive(pid):
+            print(f"调度器已在运行（PID {pid}），本实例退出。")
+            return 0
+        pf.unlink(missing_ok=True)
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    pf.write_text(str(os.getpid()))
+    # 微信会话激活轮询：后台 getupdates 长轮询捕获 context_token，
+    # 让主动推送能真正投递（仅扫码拿不到 context_token）。
+    _wx_stop = threading.Event()
+    _wx_thread = None
+    try:
+        from aiq.notify.weixin_channel import WeixinChannel
+        ch = WeixinChannel()
+        _wx_thread = threading.Thread(target=ch.poll_forever, args=(_wx_stop,),
+                                      name="weixin-poll", daemon=True)
+        _wx_thread.start()
+        print("微信会话轮询已启动（收到消息后自动缓存 context_token）")
+    except Exception as e:  # noqa: BLE001
+        print(f"[警告] 微信会话轮询未启动: {e}")
+    try:
+        sched = build_scheduler(cfg)
+        sched.start()
+        print("调度器已启动（Ctrl+C 退出）。作业：", ", ".join(j.id for j in sched.get_jobs()))
+        try:
+            while True:
+                time.sleep(60)
+        except KeyboardInterrupt:
+            sched.shutdown(wait=False)
+            print("\n已停止")
+    finally:
+        _wx_stop.set()
+        if pf.exists() and pf.read_text().strip() == str(os.getpid()):
+            pf.unlink(missing_ok=True)
+    return 0
+
+
+def cmd_train(args) -> int:
+    from aiq.pipeline.train import run_training
+    cfg = load_config()
+    v = run_training(cfg, start=args.start, end=args.end)
+    print(f"训练完成 model_version={v}")
+    return 0
+
+
+def cmd_backtest(args) -> int:
+    from aiq.pipeline.backtest import run_offline_backtest
+    cfg = load_config()
+    result = run_offline_backtest(cfg, start=args.start, end=args.end,
+                                  top_k=args.top_k, min_score=args.min_score)
+    print("回测完成：")
+    for k, v in result.metrics.items():
+        print(f"  {k}: {v}")
+    return 0
+
+
+def cmd_paper(_args) -> int:
+    from aiq.data.sqlite_store import SqliteStore
+    from aiq.paper.account import PaperAccount
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    paper = PaperAccount(store, cfg)
+    # 仅查看，不写权益历史（mark_to_market 会插入 paper_equity 空行）
+    cash = paper.broker.cash
+    mv = paper.broker.market_value({})   # 无实时价时按成本估值
+    print(f"现金 {cash:,.0f} 市值(按成本) {mv:,.0f} 总资产 {cash + mv:,.0f}")
+    for sym, p in paper.broker.positions.items():
+        print(f"  {sym} {p.qty}股 成本{p.avg_cost:.2f}")
+    return 0
+
+
+def cmd_fetch(_args) -> int:
+    from aiq.scheduler.jobs import daily_update
+    daily_update()
+    print("数据更新完成")
+    return 0
+
+
+def cmd_probe(_args) -> int:
+    from scripts.check_connectivity import main as probe_main
+    return probe_main()
+
+
+def cmd_push(args) -> int:
+    if not args.yes:
+        print("[提示] 将向微信发送一条真实消息。确认请加 --yes")
+        return 1
+    from aiq.common.timezone import now
+    from aiq.notify.weixin_channel import WeixinChannel
+    r = WeixinChannel().push("AI量化测试", f"测试消息 @ {now().isoformat()}")
+    print(r)
+    return 0 if r.ok else 1
+
+
+def cmd_pause(_args) -> int:
+    from aiq.pipeline.auto import set_paused
+    from aiq.data.sqlite_store import SqliteStore
+    from pathlib import Path
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    set_paused(store, _args.paused)
+    print("已暂停" if _args.paused else "已恢复")
+    return 0
+
+
+def cmd_reset_paper(args) -> int:
+    """重置模拟盘（清空账户/持仓/成交/权益历史），重新从初始资金开始。"""
+    if not args.yes:
+        print("[提示] 将清空模拟盘全部记录并重新从初始资金开始。确认请加 --yes")
+        return 1
+    from aiq.data.sqlite_store import SqliteStore
+    from pathlib import Path
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    with store.transaction():
+        for t in ("paper_trade", "paper_position", "paper_equity", "paper_account"):
+            store.execute(f"DELETE FROM {t}")
+        store.execute("DELETE FROM app_state WHERE k='paper_last_settle'")
+    print("模拟盘已重置（初始资金 "
+          f"{float(cfg['paper']['initial_capital']):,.0f} 元），下个交易日正式启动")
+    return 0
+
+
+def cmd_status(_args) -> int:
+    from aiq.pipeline.auto import is_paused, should_retrain
+    from aiq.data.sqlite_store import SqliteStore
+    from pathlib import Path
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    print("暂停状态:", "暂停中" if is_paused(store) else "运行中")
+    m = store.latest_model("lgb")
+    print("最新模型:", m["model_version"] if m else "无", m["trained_at"] if m else "")
+    try:
+        need, reason = should_retrain(store, cfg)
+        print("自训练检查:", "需要重训 - " + reason if need else "正常 - " + reason)
+    except Exception as e:  # noqa: BLE001
+        print("自训练检查: 失败", e)
+    return 0
+
+
+def cmd_login(args) -> int:
+    from pathlib import Path
+    from aiq.config import load_config
+    from aiq.notify.weixin_login import login
+    cfg = load_config()
+    qr_path = Path(cfg["paths"]["data_dir"]) / "weixin_qrcode.png"
+    cred = login(qr_save_path=qr_path)
+    print("登录成功:", {k: (v[:12] + "..." if isinstance(v, str) and len(v) > 12 else v)
+                        for k, v in cred.items()})
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    # 冻结 exe 里 stdout 默认 GBK：统一 UTF-8，保证日志文件/面板读取不乱码
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    parser = argparse.ArgumentParser(prog="aiq", description="AI 量化交易工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="初始化数据库与成分股")
+    p_cycle = sub.add_parser("cycle", help="跑一个 30 分钟周期")
+    p_cycle.add_argument("--dry-run", action="store_true", help="不推送/不模拟成交")
+    p_cycle.add_argument("--force", action="store_true", help="忽略主周期时段校验（手动测试用）")
+    p_cycle.add_argument("--date", default=None, help="指定运行时间（如 '2026-07-31 10:05'，测试用）")
+    p_run = sub.add_parser("run", help="启动调度器（前台）")
+    p_train = sub.add_parser("train", help="训练 LightGBM")
+    p_train.add_argument("--start", default=None)
+    p_train.add_argument("--end", default=None)
+    p_bt = sub.add_parser("backtest", help="离线回测")
+    p_bt.add_argument("--start", default=None)
+    p_bt.add_argument("--end", default=None)
+    p_bt.add_argument("--top-k", type=int, default=5)
+    p_bt.add_argument("--min-score", type=float, default=None)
+    p_paper = sub.add_parser("paper", help="查看模拟盘")
+    p_reset = sub.add_parser("reset-paper", help="重置模拟盘（清空记录，重新从初始资金开始）")
+    p_reset.add_argument("--yes", action="store_true", help="确认重置")
+    p_fetch = sub.add_parser("fetch", help="盘后数据更新")
+    p_probe = sub.add_parser("probe", help="网络/数据源连通性探测")
+    p_push = sub.add_parser("push", help="微信测试推送")
+    p_push.add_argument("--yes", action="store_true")
+    p_login = sub.add_parser("login", help="微信 iLink 扫码登录")
+    p_pause = sub.add_parser("pause", help="暂停程序（调度器跳过周期）")
+    p_pause.add_argument("--paused", action="store_true", default=True, help="暂停")
+    p_resume = sub.add_parser("resume", help="恢复程序")
+    p_resume.add_argument("--paused", action="store_true", default=False, help=argparse.SUPPRESS)
+    p_status = sub.add_parser("status", help="查看状态（暂停/模型/自训练）")
+
+    args = parser.parse_args(argv)
+    cfg = load_config()
+    _setup_logging(cfg)
+    handler = {
+        "init": cmd_init, "cycle": cmd_cycle, "run": cmd_run, "train": cmd_train,
+        "backtest": cmd_backtest, "paper": cmd_paper, "reset-paper": cmd_reset_paper,
+        "fetch": cmd_fetch,
+        "probe": cmd_probe, "push": cmd_push, "login": cmd_login,
+        "pause": cmd_pause, "resume": cmd_pause, "status": cmd_status,
+    }[args.cmd]
+    return handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,106 @@
+"""调度器进程管理（供面板控制台调用）：启动/停止/状态/日志。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def aiq_command() -> list[str]:
+    """调度器可执行命令：便携版 exe 优先，否则用当前 python -m aiq.cli。"""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).parent / "aiq.exe"
+        if exe.exists():
+            return [str(exe)]
+    exe = Path(__file__).resolve().parent.parent.parent / "aiq.exe"
+    if exe.exists():
+        return [str(exe)]
+    return [sys.executable, "-m", "aiq.cli"]
+
+
+def pid_file(data_dir: str | Path) -> Path:
+    return Path(data_dir) / "scheduler.pid"
+
+
+def scheduler_log_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / "logs" / "scheduler.log"
+
+
+def pid_alive(pid: int) -> bool:
+    """进程存活检查。Windows 上 os.kill(pid, 0) 会把 0 当 CTRL_C_EVENT 发给
+    同控制台进程组（对自己调用直接 KeyboardInterrupt），必须用 OpenProcess。"""
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def start_scheduler(data_dir: str | Path) -> int:
+    """启动调度器（后台，日志写文件）。返回 PID；已运行则返回现有 PID。"""
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pf = pid_file(data_dir)
+    if pf.exists():
+        pid = int(pf.read_text().strip())
+        if pid_alive(pid):
+            return pid
+        pf.unlink(missing_ok=True)
+    log = scheduler_log_path(data_dir)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    f = open(log, "a", encoding="utf-8")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen([*aiq_command(), "run"], stdout=f, stderr=f,
+                            stdin=subprocess.DEVNULL, creationflags=flags)
+    pf.write_text(str(proc.pid))
+    return proc.pid
+
+
+def stop_scheduler(data_dir: str | Path) -> bool:
+    """停止调度器（含子进程）。返回是否找到了进程。"""
+    pf = pid_file(data_dir)
+    if not pf.exists():
+        return False
+    pid = int(pf.read_text().strip())
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=20)
+        else:
+            os.kill(pid, 15)
+    except Exception:  # noqa: BLE001
+        pass
+    pf.unlink(missing_ok=True)
+    return True
+
+
+def scheduler_status(data_dir: str | Path) -> str:
+    pf = pid_file(data_dir)
+    if pf.exists():
+        pid = int(pf.read_text().strip())
+        if pid_alive(pid):
+            return "运行中"
+    return "未运行"
+
+
+def scheduler_log_tail(data_dir: str | Path, n: int = 15) -> str:
+    log = scheduler_log_path(data_dir)
+    if not log.exists():
+        return ""
+    raw = log.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("gbk", errors="replace")
+    lines = text.splitlines()
+    return "\n".join(lines[-n:])
