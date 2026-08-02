@@ -25,8 +25,7 @@ FEATURE_PREFIX = "f_"
 
 # 行业内截面中性化候选特征（P1-7）：基本面 + 动量/估值关键项
 _INDUSTRY_NEUTRAL_COLS = ["f_pe", "f_pb", "f_roe", "f_net_profit_yoy",
-                          "f_revenue_yoy", "f_dividend_yield", "f_ret_5",
-                          "f_ret_20", "f_ret_60", "f_rel_ret_20"]
+                          "f_ret_20", "f_ret_60"]
 
 
 def feature_columns(df: pd.DataFrame) -> list[str]:
@@ -170,7 +169,8 @@ def _add_cross_sectional(df: pd.DataFrame) -> pd.DataFrame:
         cs = grouped.rank(pct=True, na_option="keep")
         if cs.isna().all():
             continue
-        out[f"f_cs_{col}"] = cs
+        # float32：大表内存减半（545 万行场景必需）
+        out[f"f_cs_{col}"] = cs.astype("float32")
     return out
 
 
@@ -205,7 +205,7 @@ def _add_industry_cs(df: pd.DataFrame,
                 pct=True, na_option="keep")
             if cs.notna().any():
                 out[f"f_cs_ind_{col[2:]}"] = cs
-    out["f_industry_code"] = ind.astype("category").cat.codes
+    out["f_industry_code"] = ind.astype("category").cat.codes.astype("float32")
     return out
 
 
@@ -259,7 +259,20 @@ def compute_features(asof: datetime, view: PointInTimeView,
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
     df = _add_industry_cs(df, industry_map)
+    # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
+    df = _to_float32(df)
     df.attrs["feature_version"] = feature_version
+    return df
+
+
+def _to_float32(df: pd.DataFrame) -> pd.DataFrame:
+    """数值列统一转 float32（大表内存减半；symbol/date 等非数值列不动）。"""
+    if df.empty:
+        return df
+    num_cols = [c for c in df.columns
+                if c not in ("symbol", "date") and df[c].dtype.kind in "fiub"]
+    if num_cols:
+        df[num_cols] = df[num_cols].astype("float32")
     return df
 
 
@@ -341,5 +354,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
     df = _add_industry_cs(df, industry_map)
+    # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
+    df = _to_float32(df)
     df.attrs["feature_version"] = feature_version
     return df

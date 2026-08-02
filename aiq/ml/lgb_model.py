@@ -120,6 +120,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     scaler = StandardScaler()
     train_x = pd.DataFrame(scaler.fit_transform(train_x), columns=cols, index=train_df.index)
     valid_x = pd.DataFrame(scaler.transform(valid_x), columns=cols, index=valid_df.index)
+    # 大表内存：float32（特征已 float32，scaler 输出 float64 会翻倍）
+    train_x = train_x.astype("float32")
+    valid_x = valid_x.astype("float32")
 
     params = dict(params)
     n_estimators = params.pop("n_estimators", 1000)
@@ -286,7 +289,7 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
                        ",".join(missing[:10]))
         cols = [c for c in cols if c in features.columns]
     x = features[cols]
-    x = pd.DataFrame(scaler.transform(x), columns=cols, index=features.index)
+    x = pd.DataFrame(scaler.transform(x), columns=cols, index=features.index).astype("float32")
     x = _fill(x, cols, fillers)
 
     n_seeds = int(art.get("n_seeds", 1) or 1)

@@ -76,19 +76,19 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
         v[20:] = roll[19:]
         vol20[idxs] = v[pos]
 
-    out["ret_fwd"] = ret
-    out["ret_vol20"] = vol20
-    out["y_buy"] = np.where(pd.notna(ret), (ret > threshold).astype(float), np.nan)
+    out["ret_fwd"] = ret.astype("float32")
+    out["ret_vol20"] = vol20.astype("float32")
+    out["y_buy"] = np.where(pd.notna(ret), (ret > threshold).astype(float), np.nan).astype("float32")
     # 超额收益标签：减去当日全市场（等权）前向收益均值，剥离市场 beta
     df = out[["date", "ret_fwd"]].copy()
     date_mean = df.groupby("date")["ret_fwd"].transform("mean")
-    out["ret_fwd_excess"] = np.where(pd.notna(ret), ret - date_mean, np.nan)
+    out["ret_fwd_excess"] = np.where(pd.notna(ret), ret - date_mean, np.nan).astype("float32")
     # 风险调整收益（P1-8）：消除高波动偏好；波动率缺失时为 NaN
     out["ret_fwd_risk_adj"] = np.where(
-        (pd.notna(ret)) & (vol20 > 1e-12), ret / np.where(vol20 > 1e-12, vol20, np.nan), np.nan)
+        (pd.notna(ret)) & (vol20 > 1e-12), ret / np.where(vol20 > 1e-12, vol20, np.nan), np.nan).astype("float32")
     # 截面分位二值标签（P1-8）：当日 top 20%，不受牛熊阈值漂移影响（辅助 AUC 用）
     pct = out.groupby("date")["ret_fwd"].rank(pct=True)
-    out["y_buy_q"] = np.where(pd.notna(ret), (pct > 0.8).astype(float), np.nan)
+    out["y_buy_q"] = np.where(pd.notna(ret), (pct > 0.8).astype(float), np.nan).astype("float32")
     # 板块标识（静态，无未来信息）：用于板块内排序分组
     # 688/689=科创板（STAR），300/301/302=创业板（ChiNext），其余=主板
     syms = out["symbol"].astype(str)
