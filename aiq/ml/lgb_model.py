@@ -137,7 +137,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         rank_col = rank_target_col or target_col   # P1-8：可改用风险调整收益
         def _grades(df: pd.DataFrame) -> pd.Series:
             pct = df.groupby(sort_keys)[rank_col].rank(pct=True)
-            return (pct * 5).astype(int).clip(0, 4).reset_index(drop=True)
+            # 风险调整收益可能含 NaN（波动率缺失）→ 组内无分位时给中性 0.5，
+            # 否则 (NaN*5).astype(int) 抛 IntCastingNaNError
+            return (pct.fillna(0.5) * 5).astype(int).clip(0, 4).reset_index(drop=True)
         y_train = _grades(train_df)
         y_valid = _grades(valid_df)
     else:

@@ -150,9 +150,28 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     industry_map = load_industry_map(store)
     # 情绪快照（P1-10）：历史回填后训练特征含情绪列，与实盘列集一致
     from aiq.features.pipeline import _load_sentiment_by_date
-    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "train",
-                                     index_bars=index_bars, industry_map=industry_map,
-                                     sentiment_by_date=_load_sentiment_by_date(store))
+    # 特征磁盘缓存：全量特征计算 ~25 分钟，训练迭代（调参/重跑）复用；
+    # 缓存键含特征代码 mtime（改特征自动失效）
+    import hashlib as _hl
+    _fc_src = "".join(str(pathlib.Path(f).stat().st_mtime)
+                       for f in ("aiq/features/pipeline.py", "aiq/features/technical.py",
+                                 "aiq/features/fundamental.py", "aiq/ml/labels.py"))
+    _cache_dir = pathlib.Path(cfg["paths"]["data_dir"]) / "cache"
+    _cache_dir.mkdir(parents=True, exist_ok=True)
+    _cache_key = _hl.md5(f"{start}|{end}|{dv}|{_fc_src}".encode()).hexdigest()[:16]
+    _cache_file = _cache_dir / f"features_{_cache_key}.pkl"
+    if _cache_file.exists():
+        features = pd.read_pickle(_cache_file)
+        logger.info("特征缓存命中: %s（%d 行）", _cache_file.name, len(features))
+    else:
+        features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "train",
+                                         index_bars=index_bars, industry_map=industry_map,
+                                         sentiment_by_date=_load_sentiment_by_date(store))
+        try:
+            features.to_pickle(_cache_file)
+            logger.info("特征缓存已写入: %s", _cache_file.name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("特征缓存写入失败（不影响训练）: %s", e)
     logger.info("特征表 %d 行 x %d 列", len(features), len(lgb_model.feature_columns(features)))
     if features.empty:
         raise RuntimeError("特征表为空")
