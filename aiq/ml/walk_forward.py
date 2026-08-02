@@ -65,6 +65,7 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
     cur_path: str | None = None
     cur_ver: str | None = None
     seg_start: str | None = None
+    prev_dstr: str | None = None
     n_pred = 0
     for d, g in out.groupby("date", sort=True):
         dstr = str(d)[:10]
@@ -73,12 +74,13 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
             logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)
             continue
         if m["model_version"] != cur_ver:
-            if cur_ver is not None:
+            if cur_ver is not None and prev_dstr is not None:
                 timeline.append({"model_version": cur_ver,
-                                 "start": seg_start, "end": dstr})
+                                 "start": seg_start, "end": prev_dstr})
             cur_ver = m["model_version"]
             cur_path = registry.resolve_model_path(m["path"], data_dir)
             seg_start = dstr
+        prev_dstr = dstr
         try:
             s = lgb_predict(cur_path, g)
             scores.loc[g.index] = s.values

@@ -196,8 +196,8 @@ _auto_refresh = st.sidebar.checkbox("自动刷新（每 60 秒）", value=False,
                                     help="阅读时建议关闭；开启后每 60 秒应用内刷新一次（不重载页面）")
 st.sidebar.button("🔄 立即刷新", help="手动刷新当前数据")
 
-tab_sig, tab_sent, tab_debate, tab_console, tab_bt, tab_paper, tab_log = st.tabs(
-    ["实时信号", "行情情绪", "多智能体辩论报告", "控制台", "回测", "模拟盘", "运行日志"])
+tab_sig, tab_sent, tab_debate, tab_console, tab_bt, tab_paper, tab_cost, tab_log = st.tabs(
+    ["实时信号", "行情情绪", "多智能体辩论报告", "控制台", "回测", "模拟盘", "成本与状态", "运行日志"])
 
 with tab_sig:
     cid = latest_cycle()
@@ -748,7 +748,19 @@ with tab_paper:
         if not pos.empty:
             pos["市值"] = pos["qty"] * pos["last_price"]
             pos["浮动盈亏"] = (pos["last_price"] - pos["avg_cost"]) * pos["qty"]
-            st.dataframe(pos[["symbol", "qty", "avg_cost", "last_price", "市值", "浮动盈亏"]],
+            pos["盈亏%"] = (pos["last_price"] / pos["avg_cost"] - 1) * 100
+            pos["峰值回撤"] = (pos["last_price"] / pos["peak_price"] - 1) * 100
+            # P0-4 持仓天数（自然日近似）
+            try:
+                from datetime import datetime as _dt
+                now_d = _dt.now().date()
+                pos["持仓天数"] = pos["buy_date"].apply(
+                    lambda b: (now_d - _dt.strptime(str(b)[:10], "%Y-%m-%d").date()).days
+                    if b else None)
+            except Exception:  # noqa: BLE001
+                pos["持仓天数"] = None
+            st.dataframe(pos[["symbol", "qty", "avg_cost", "last_price", "市值",
+                              "浮动盈亏", "盈亏%", "峰值回撤", "持仓天数", "buy_date"]],
                          use_container_width=True)
         trades = pd.DataFrame(store.query("SELECT * FROM paper_trade ORDER BY ts DESC LIMIT 50"))
         if not trades.empty:
@@ -798,6 +810,78 @@ with tab_paper:
                            f"市值 {row['market_value']:,.0f}）；旧数据无权益历史，曲线为现金轨迹")
     else:
         st.info("模拟盘未初始化")
+
+with tab_cost:
+    st.subheader("LLM 成本（按日累计，P1 预算熔断）")
+    costs = pd.DataFrame(store.query(
+        "SELECT date, model, prompt_tokens, completion_tokens, cost_rmb, calls "
+        "FROM llm_cost_daily ORDER BY date DESC LIMIT 30"))
+    if not costs.empty:
+        budget = float(cfg.get("llm", {}).get("daily_budget_rmb", 0.0))
+        today_cost = float(costs[costs["date"] == costs["date"].max()]["cost_rmb"].sum())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("今日 LLM 花费", f"{today_cost:.3f} 元")
+        c2.metric("每日预算", f"{budget:.1f} 元" if budget > 0 else "不限")
+        c3.metric("近 30 天累计", f"{costs['cost_rmb'].sum():.2f} 元")
+        st.dataframe(costs, use_container_width=True)
+        st.caption("超过预算后周期自动降级：跳过新闻情绪与多智能体裁定（纯 ML 运行）。")
+    else:
+        st.info("暂无成本记录（DeepSeek 调用后自动统计）")
+
+    st.subheader("信号权重（自动校准，P1-2.7）")
+    wrow = store.query_one("SELECT v FROM app_state WHERE k='signal_weights'")
+    wdate = store.query_one("SELECT v FROM app_state WHERE k='signal_weights_date'")
+    if wrow and wrow["v"]:
+        try:
+            import json as _json
+            w = _json.loads(wrow["v"])
+            st.write("生效权重：ML {:.3f} / 新闻 {:.3f} / 智能体 {:.3f}".format(
+                w.get("ml_score", 0), w.get("news_score", 0), w.get("agent_sig", 0)))
+            if wdate:
+                st.caption(f"校准时间：{wdate['v']}")
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        st.caption("未启用自动校准（config signals.weight_calibrate_auto 或尚未运行校准任务）")
+
+    st.subheader("模型时间线（walk-forward 回放，P0-1）")
+    models = pd.DataFrame(store.query(
+        "SELECT model_version, trained_at, train_end_date, metrics_json "
+        "FROM model_registry WHERE kind='lgb' ORDER BY trained_at"))
+    if not models.empty:
+        show = models[["model_version", "trained_at", "train_end_date"]].copy()
+        st.dataframe(show, use_container_width=True)
+        try:
+            import json as _json
+            last = _json.loads(models.iloc[-1]["metrics_json"] or "{}")
+            st.caption(f"最新模型：IC={last.get('ic_valid')} ICIR={last.get('icir_valid')} "
+                       f"AUC={last.get('auc_y_buy')} seeds={last.get('n_seeds')} "
+                       f"校准={last.get('calibrated')}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    st.subheader("回测记录（含 walk-forward 元信息）")
+    bts = pd.DataFrame(store.query(
+        "SELECT run_id, start, end, model_version, metrics_json, status "
+        "FROM backtest_run ORDER BY run_id DESC LIMIT 10"))
+    if not bts.empty:
+        st.dataframe(bts[["run_id", "start", "end", "status"]], use_container_width=True)
+
+    st.subheader("系统自检")
+    if st.button("运行自检"):
+        try:
+            from scripts.portable_check import check
+            res = check(cfg, store)
+            for e in res.get("errors", []):
+                st.error(e)
+            for w in res.get("warnings", []):
+                st.warning(w)
+            if not res.get("errors") and not res.get("warnings"):
+                st.success("自检通过")
+            st.json({k: v for k, v in res.items()
+                     if k not in ("errors", "warnings")})
+        except Exception as e:  # noqa: BLE001
+            st.error(f"自检失败: {e}")
 
 with tab_log:
     cycles = pd.DataFrame(store.query("SELECT * FROM cycle_log ORDER BY ts DESC LIMIT 50"))
