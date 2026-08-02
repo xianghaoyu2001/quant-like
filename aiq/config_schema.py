@@ -181,6 +181,7 @@ class PushConfig(BaseModel):
     min_new_signals_to_push: int = 1
     include_reasons: bool = True
     alert_drop_pct: float = 3.0      # 持仓盘中跌幅 ≥ 此值（%）即时告警
+    webhook_url: str = ""           # 可选：钉钉/企业微信/Server酱 webhook（双通道）
 
 
 class ScheduleConfig(BaseModel):

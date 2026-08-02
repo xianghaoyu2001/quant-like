@@ -38,6 +38,17 @@ def _fmt_ctx(ctx: dict) -> str:
     # 不被模型分锚定（否则辩论只是模型得分的回声，失去独立复核价值）。
     if ctx.get("news_score") is not None:
         out.append(f"新闻情绪初评：{ctx['news_score']:.2f}（-1利空 ~ +1利好，可参考但请独立判断）")
+    # P2-4.6 事件上下文（业绩预告/解禁/减持）
+    ev = (ctx.get("extra") or {}).get("events") or {}
+    ev_lines = []
+    if ev.get("f_forecast_change_pct") is not None:
+        ev_lines.append(f"业绩预告净利变动约 {ev['f_forecast_change_pct']:.0f}%")
+    if ev.get("f_unlock_days_away") is not None:
+        ev_lines.append(f"{int(ev['f_unlock_days_away'])} 天后有限售解禁")
+    if ev.get("f_reduce_ratio"):
+        ev_lines.append(f"近期股东减持约 {float(ev['f_reduce_ratio']):.1f}%")
+    if ev_lines:
+        out.append("事件提示：" + "；".join(ev_lines))
     return "\n".join(out)
 
 

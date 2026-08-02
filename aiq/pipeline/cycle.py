@@ -194,6 +194,15 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
                 f"UPDATE recommendation SET pushed_flag=1, push_channel='weixin' "
                 f"WHERE cycle_id=? AND symbol IN ({ph})",
                 (cycle_id, *syms))
+        # P2 多通道：配置 push.webhook_url 时同步推送（钉钉/企业微信/Server酱）
+        try:
+            from aiq.notify.webhook import push_webhook
+            wr = push_webhook(cfg, title, text)
+            if wr is not None:
+                store.insert_push_log(now.isoformat(), "webhook", title, text_hash,
+                                      "ok" if wr.ok else "failed")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("webhook 推送失败: %s", _e)
         logger.info("推送结果: %s", result)
     except Exception as e:  # noqa: BLE001
         import hashlib as _hashlib

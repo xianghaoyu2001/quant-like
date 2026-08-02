@@ -97,6 +97,12 @@ def daily_update() -> None:
     n_bars = update_daily_bars(store, provider, symbols, dv)
     n_fund = update_fundamentals_sina(store, symbols, dv)
     n_sent = update_sentiment_data(store)
+    # P2-4.6 事件数据（业绩预告/解禁/减持；容错，网络受限时自动跳过）
+    try:
+        from aiq.data.events import update_events
+        n_ev = update_events(store, symbols[:200])  # 全市场太慢，先覆盖活跃池
+    except Exception as e:  # noqa: BLE001
+        logger.warning("事件数据更新失败（不阻塞）: %s", e)
     # P2-4.8 快照保留：明细按日聚合归档后删除（控制 DB 膨胀）
     from aiq.data.incremental import prune_snapshots
     n_pruned = prune_snapshots(store, int(cfg["schedule"].get("snapshot_retention_days", 5)))

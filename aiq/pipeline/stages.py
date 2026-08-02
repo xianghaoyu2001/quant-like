@@ -366,6 +366,13 @@ class AgentStage(Stage):
         if deep_pool:
             with ThreadPoolExecutor(max_workers=concurrency) as ex:
                 futures = {}
+                # P2-4.6 事件上下文（业绩预告/解禁/减持，as-of）
+                try:
+                    from aiq.data.events import load_events_asof
+                    events_map = load_events_asof(ctx.store, ctx.now.date().isoformat(),
+                                                  deep_pool)
+                except Exception:  # noqa: BLE001
+                    events_map = {}
                 for rank, sym in enumerate(deep_pool):
                     ctx_c = AnalysisContext(symbol=sym,
                                             bars=ctx.view.bars(sym) if ctx.view else None,
@@ -374,7 +381,8 @@ class AgentStage(Stage):
                                                           if ctx.view else None),
                                             ml_score=pred_rank.get(sym),
                                             news_score=ctx.news_scores.get(sym),
-                                            extra={"pool_rank": rank + 1})
+                                            extra={"pool_rank": rank + 1,
+                                                   "events": events_map.get(sym, {})})
                     futures[sym] = ex.submit(run_with_deadline,
                                              lambda c=ctx_c: port.run(c), 240,
                                              default=None, desc=f"智能体 {sym}")

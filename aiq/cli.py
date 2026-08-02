@@ -238,6 +238,19 @@ def cmd_login(args) -> int:
     return 0
 
 
+def cmd_events(_args) -> int:
+    """手动更新事件数据（业绩预告/解禁/减持，P2-4.6）。"""
+    from aiq.data.events import update_events
+    from aiq.data.sqlite_store import SqliteStore
+    cfg = load_config()
+    store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    symbols = [r["symbol"] for r in store.query(
+        "SELECT symbol FROM instrument WHERE status='active' LIMIT 200")]
+    out = update_events(store, symbols)
+    print(f"事件数据更新完成: {out}")
+    return 0
+
+
 def cmd_orders(args) -> int:
     """导出当日推荐为券商标准委托单 CSV（P1-4.4 半自动执行）。"""
     import csv
@@ -312,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     p_replay.add_argument("--top-k", type=int, default=5)
     p_orders = sub.add_parser("orders", help="导出当日推荐为委托单 CSV")
     p_orders.add_argument("--date", default=None, help="YYYY-MM-DD（默认今日）")
+    p_events = sub.add_parser("events", help="手动更新事件数据（预告/解禁/减持）")
     p_paper = sub.add_parser("paper", help="查看模拟盘")
     p_reset = sub.add_parser("reset-paper", help="重置模拟盘（清空记录，重新从初始资金开始）")
     p_reset.add_argument("--yes", action="store_true", help="确认重置")
@@ -332,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     handler = {
         "init": cmd_init, "cycle": cmd_cycle, "run": cmd_run, "train": cmd_train,
         "backtest": cmd_backtest, "replay": cmd_replay, "orders": cmd_orders,
+        "events": cmd_events,
         "paper": cmd_paper, "reset-paper": cmd_reset_paper,
         "fetch": cmd_fetch,
         "probe": cmd_probe, "push": cmd_push, "login": cmd_login,

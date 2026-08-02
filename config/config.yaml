@@ -153,3 +153,6 @@ schedule:
 rl:
   lambda_cvar: 0.2             # CVaR 尾部损失惩罚（P1-2.8）
   lambda_tracking: 0.0         # 跟踪误差惩罚（0=关闭）
+
+push:
+  webhook_url: ""             # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
