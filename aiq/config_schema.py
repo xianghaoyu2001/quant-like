@@ -164,6 +164,7 @@ class BacktestConfig(BaseModel):
     slippage: float = 0.001
     fill_on: Literal["next_open", "same_close"] = "next_open"
     benchmark: str = "000688"
+    walk_forward: bool = True   # 回测用当时最新模型（防样本内偏差）
 
 
 class PaperConfig(BaseModel):

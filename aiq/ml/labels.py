@@ -60,6 +60,13 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
         close_exit = closes[np.clip(exit_pos, 0, len(closes) - 1)]
         r = np.full(len(idxs), np.nan)
         m = valid & entry_ok & has_future & (entry != 0)
+        # P0-3 除权跳变守卫：前复权数据在除权日 T+1 开盘相对 T 收盘的 gap
+        # 会异常跳变（超过所有板块涨跌停幅度 20%），此类样本剔除，防止
+        # 除权/拆股污染训练标签。
+        prev_close = closes[np.clip(pos, 0, len(closes) - 1)]
+        gap = np.full(len(idxs), np.nan)
+        gap[m] = entry[m] / prev_close[m] - 1.0
+        m &= np.abs(gap) <= 0.21
         r[m] = close_exit[m] / entry[m] - 1.0 - cost_rate
         ret[idxs] = r
         # 已实现波动率 vol20[t] = std(log收益[t-20..t-1])（只用 <=T 数据，P1-8）
