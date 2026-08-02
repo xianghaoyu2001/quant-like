@@ -50,7 +50,8 @@ def _rl_oos_start(store: SqliteStore, end: str, label_h: int) -> str | None:
 def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           model_dir: Path, folds: int = 4,
                           categorical_feature: list[str] | None = None,
-                          rank_target_col: str | None = None) -> dict | None:
+                          rank_target_col: str | None = None,
+                          engine: str = "lightgbm") -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
 
     不落盘模型文件（save_artifact=False）；结果供注册模型的 metrics 附加。
@@ -69,7 +70,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                               use_ranker=True, groups_train=groups_tr,
                               groups_valid=groups_te, rank_group_cols=keys,
                               save_artifact=False, categorical_feature=categorical_feature,
-                              rank_target_col=rank_target_col)
+                              rank_target_col=rank_target_col,
+                              n_seeds=1, engine=engine)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
     if not out:
@@ -218,7 +220,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     rank_tgt = "ret_fwd_risk_adj" if "ret_fwd_risk_adj" in labeled.columns else None
     cv_report = _walk_forward_metrics(
         labeled, params, h, model_dir, int(cfg["ml"].get("cv_folds", 4)),
-        categorical_feature=cat_cols, rank_target_col=rank_tgt)
+        categorical_feature=cat_cols, rank_target_col=rank_tgt,
+        engine=str(cfg["ml"].get("engine", "auto")))
     if cv_report:
         logger.info("Walk-forward %d 折: IC=%.3f ICIR=%.2f AUC=%s",
                     cv_report["folds"], cv_report["ic_mean"],
@@ -241,7 +244,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         n_seeds=int(cfg["ml"].get("n_seeds", 1)),
         sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
-        monotone_caps=bool(cfg["ml"].get("monotone_caps", False)))
+        monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
+        engine=str(cfg["ml"].get("engine", "auto")))
     if artifact.metrics.get("degenerate"):
         logger.error("训练产出退化模型 %s（预测近乎常数），放弃注册，保留现有模型", model_version)
         prog("完成", 100, "训练产出退化模型，已放弃注册", status="skipped")

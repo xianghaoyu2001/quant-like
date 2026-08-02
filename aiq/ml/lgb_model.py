@@ -73,6 +73,50 @@ def _monotone_constraints(cols: list[str], caps: bool, monotone_cols: list[str] 
     return mc or None
 
 
+def _gpu_available() -> bool:
+    """XGBoost GPU 是否可用（wheel 带 CUDA + 设备可达）。"""
+    try:
+        import xgboost as _xgb
+        if not _xgb.build_info().get("USE_CUDA"):
+            return False
+        import xgboost.core as _core
+        return _core._pyxglib if hasattr(_core, "_pyxglib") else True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _xgb_params_from_lgb(params: dict, cols: list[str]) -> dict:
+    """LightGBM 参数 → XGBoost 参数映射（引擎切换/集成的桥梁）。
+
+    num_leaves→max_depth（log2 近似）、min_child_samples→min_child_weight、
+    feature_fraction→colsample_bytree、bagging→subsample；device 由调用方注入。
+    """
+    nl = int(params.get("num_leaves", 31))
+    p = {
+        "n_estimators": int(params.get("n_estimators", 1000)),
+        "learning_rate": float(params.get("learning_rate", 0.05)),
+        "max_depth": max(3, int(round(np.log2(nl)))),
+        "min_child_weight": float(params.get("min_child_samples", 20)),
+        "colsample_bytree": float(params.get("feature_fraction", 0.8)),
+        "subsample": float(params.get("bagging_fraction", 0.8)),
+        "reg_alpha": float(params.get("lambda_l1", 0.1)),
+        "reg_lambda": float(params.get("lambda_l2", 0.1)),
+        "tree_method": "hist",
+        "verbosity": 0,
+    }
+    if params.get("bagging_freq", 1) and p["subsample"] < 1:
+        p["subsample_freq"] = 1
+    return p
+
+
+def _make_xgb_model(use_ranker: bool, xgb_params: dict, seed: int):
+    """构建 XGBoost 模型（sklearn API；GPU 时 device='cuda'）。"""
+    import xgboost as xgb
+    if use_ranker:
+        return xgb.XGBRanker(objective="rank:ndcg", seed=seed, **xgb_params)
+    return xgb.XGBRegressor(objective="reg:squarederror", seed=seed, **xgb_params)
+
+
 def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           params: dict, model_version: str, model_dir: Path,
           target_col: str = "ret_fwd_excess", label_col: str = "y_buy",
@@ -87,7 +131,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           sample_halflife_days: int = 0,
           calibrate: bool = False,
           monotone_cols: list[str] | None = None,
-          monotone_caps: bool = False) -> ModelArtifact:
+          monotone_caps: bool = False,
+          engine: str = "auto") -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -162,11 +207,30 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
 
     # P1 多 seed bagging：每个 seed 独立训练，输出文件 lgb_<ver>_seed<i>.joblib
     n_seeds = max(1, int(n_seeds))
-    models: list = []
-    pred_avg: np.ndarray | None = None
-    for si in range(n_seeds):
-        p = dict(params)
-        p["seed"] = base_seed + si
+    # ---- 引擎选择（GPU 路径，P：lightgbm / xgboost_gpu / blend 双引擎集成）----
+    use_xgb = engine in ("xgboost", "xgboost_gpu", "blend")
+    xgb_device = "cuda" if (engine == "xgboost_gpu" or engine == "blend" and _gpu_available()) else "cpu"
+    if use_xgb:
+        import xgboost as _xgb
+        logger.info("ML 引擎: XGBoost (device=%s, ranker=%s)", xgb_device, use_ranker)
+
+    def _fit_one(p: dict, seed: int):
+        """训练单个模型（lgb 或 xgb），返回 (model, pred_valid)。"""
+        p = dict(p)
+        p["seed"] = seed
+        if use_xgb:
+            xp = _xgb_params_from_lgb(p, cols)
+            if xgb_device == "cuda":
+                xp["device"] = "cuda"
+            model = _make_xgb_model(use_ranker, xp, seed)
+            if use_ranker:
+                model.fit(train_x, y_train, group=groups_train,
+                          eval_set=[(valid_x, y_valid)], eval_group=[groups_valid])
+            else:
+                model.fit(train_x, y_train,
+                          eval_set=[(valid_x, y_valid)], verbose=False)
+            return model, model.predict(valid_x)
+        # LightGBM
         if use_ranker:
             model = lgb.LGBMRanker(
                 n_estimators=n_estimators, objective="lambdarank", verbose=-1,
@@ -184,10 +248,37 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             model.fit(train_x, y_train, eval_X=valid_x, eval_y=y_valid,
                       eval_metric="mae",
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+        return model, model.predict(valid_x)
+
+    models: list = []
+    pred_avg: np.ndarray | None = None
+    for si in range(n_seeds):
+        model, pred = _fit_one(params, base_seed + si)
         models.append(model)
-        pred = model.predict(valid_x)
         pred_avg = pred if pred_avg is None else pred_avg + pred
-    pred_avg = pred_avg / n_seeds
+    # blend 模式：同时训练 XGBoost（GPU 若可用），推理取两引擎均值（结合 LGB+XGB）
+    xgb_model = None
+    _lgb_avg = pred_avg / n_seeds
+    if engine == "blend":
+        try:
+            xb = _xgb_params_from_lgb(params, cols)
+            if _gpu_available():
+                xb["device"] = "cuda"
+            bpred = None
+            xm_final = None
+            for si in range(n_seeds):
+                xm, xp = _fit_one({**params, "seed": base_seed + si}, base_seed + si)
+                xm_final = xm
+                bpred = xp if bpred is None else bpred + xp
+            xgb_model = xm_final
+            pred_avg = (_lgb_avg + bpred / n_seeds) / 2.0
+            logger.info("blend: LightGBM + XGBoost 集成完成（n_seeds=%d）", n_seeds)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("blend XGBoost 训练失败（回退纯 LGB）: %s", e)
+            xgb_model = None
+            pred_avg = _lgb_avg
+    else:
+        pred_avg = _lgb_avg
 
     mae = float(mean_absolute_error(y_valid, pred_avg))
     # 验证集逐日 rank IC / ICIR（用训练目标超额收益，P1-5）
@@ -223,7 +314,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "degenerate": degenerate, "n_distinct_pred": n_distinct,
                      "std_pred": std_pred, "ic_valid": ic_valid,
                      "icir_valid": icir_valid, "ic_days": ic_days,
-                     "n_seeds": n_seeds}
+                     "n_seeds": n_seeds,
+                     "engine": "blend" if xgb_model is not None else (
+                         "xgboost" if use_xgb else "lightgbm")}
     if hasattr(models[0], "best_iteration_"):
         metrics["best_iteration"] = int(models[0].best_iteration_)
 
@@ -262,7 +355,10 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                          "fillers": fillers,
                          "feature_version": train_df.attrs.get("feature_version", ""),
                          "seed": si, "calibrator": calibrator if si == 0 else None,
-                         "n_seeds": n_seeds}, path)
+                         "n_seeds": n_seeds,
+                         "engine": "blend" if xgb_model is not None else (
+                             "xgboost" if use_xgb else "lightgbm"),
+                         "xgb_model": xgb_model if si == 0 else None}, path)
         path = model_dir / f"lgb_{model_version}.joblib"
     else:
         path = ""
@@ -296,6 +392,7 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
 
     n_seeds = int(art.get("n_seeds", 1) or 1)
     base = Path(model_path)
+    engine = str(art.get("engine", "lightgbm"))
     pred = model.predict(x)
     if n_seeds > 1:
         for si in range(1, n_seeds):
@@ -308,6 +405,13 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
             except Exception as e:  # noqa: BLE001
                 logger.warning("seed %d 模型加载/预测失败（跳过该 seed）: %s", si, e)
         pred = pred / n_seeds
+    # 双引擎集成（blend）：XGBoost 分数与 LightGBM 平均（P：结合 LGB+XGB）
+    xm = art.get("xgb_model")
+    if xm is not None:
+        try:
+            pred = (pred + xm.predict(x)) / 2.0
+        except Exception as e:  # noqa: BLE001
+            logger.warning("blend XGBoost 推理失败（回退纯 LGB）: %s", e)
     out = pd.Series(pred, index=features.index)
     # P1 概率校准（isotonic）
     cal = art.get("calibrator")

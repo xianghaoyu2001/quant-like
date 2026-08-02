@@ -156,3 +156,6 @@ rl:
 
 push:
   webhook_url: ""             # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
+
+ml:
+  engine: auto              # auto/lightgbm/xgboost/xgboost_gpu/blend（blend=双引擎集成）

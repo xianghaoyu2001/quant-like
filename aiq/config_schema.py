@@ -73,6 +73,8 @@ class MlConfig(BaseModel):
     monotone_caps: bool = True       # 对市值/价格列启用单调约束
     calibrate_prob: bool = True      # OOS 概率校准（isotonic）
     tune: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "n_trials": 20})
+    engine: Literal["auto", "lightgbm", "xgboost", "xgboost_gpu", "blend"] = "auto"
+    # auto=lightgbm；xgboost_gpu=XGBoost GPU 训练；blend=双引擎集成（LGB+XGB，推理取均值）
 
     @field_validator("label_h")
     @classmethod
