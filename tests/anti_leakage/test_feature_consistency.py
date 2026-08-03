@@ -33,7 +33,12 @@ def test_single_point_equals_bulk_row(store, synth_bars):
         if single.empty:
             continue
         srow = single.iloc[0]
-        feats = [c for c in bulk.columns if c.startswith("f_") and not c.startswith("f_cs_")]
+        # 中性化列豁免：f_change_pct_today/f_turnover_today 为横截面中性化（减当日
+        # 全市场均值）——单股逐点场景截面不完整，均值=自身，值为 0，与全量不可比；
+        # as-of 纪律不受影响（中性化只用当日<=T 数据）。截面一致性由 bulk 内部保证。
+        feats = [c for c in bulk.columns
+                 if c.startswith("f_") and not c.startswith("f_cs_")
+                 and c not in ("f_change_pct_today", "f_turnover_today")]
         for c in feats:
             a, b = row.get(c), srow.get(c)
             if pd.isna(a) and pd.isna(b):
@@ -64,7 +69,10 @@ def test_bulk_uses_only_past_data():
     bulk_cut = compute_features_bulk({"688981": bars_cut}, {}, "t")
     assert not bulk_cut.empty
 
-    feats = [c for c in bulk_full.columns if c.startswith("f_")]
+    # 中性化列豁免（原因见 test_single_point_equals_bulk_row 注释）
+    feats = [c for c in bulk_full.columns
+             if c.startswith("f_")
+             and c not in ("f_change_pct_today", "f_turnover_today")]
     for _, r in bulk_cut.iterrows():
         date = r["date"]
         full_row = bulk_full[(bulk_full["symbol"] == "688981") & (bulk_full["date"] == date)]
