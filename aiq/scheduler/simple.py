@@ -1,9 +1,12 @@
 """SimpleScheduler：主线程驱动的简易 cron 调度（替代 APScheduler 后台线程）。
 
 背景：PyInstaller 冻结 exe 中 APScheduler 的 BackgroundScheduler 线程
-不可靠（v2 exe 实测 09:35/10:05 均未触发，无任何日志）。本实现由
-cmd_run 主循环驱动：每 20 秒检查一次时间表，匹配即触发，线程内运行，
-带防重入与按日去重（同一 job 一天最多执行一次，与 APScheduler 语义一致）。
+不可靠（v2 exe 实测 09:35/10:05 均未触发）。本实现由 cmd_run 主循环
+驱动，每 20 秒检查一次时间表。
+
+v3 修复（实测 11:11 后主循环卡死，11:35 未触发）：
+  1. 不用 threading.Event.wait(timeout)（冻结 exe 下可能永久阻塞）→ time.sleep
+  2. 作业在线程中执行（tick 主循环永不阻塞；防重入用 running 集合）
 
 cron spec 格式：
   - "HH:MM"          工作日（周一~周五）执行
@@ -75,17 +78,25 @@ class SimpleScheduler:
                 continue  # 今日已执行
             if not match(now, job.spec):
                 continue
-            if job.job_id in self._running:
-                logger.warning("job %s 仍在运行（防重入跳过本轮）", job.job_id)
-                continue
-            self._fired[job.job_id] = day
-            self._running.add(job.job_id)
+            with self._lock:
+                if job.job_id in self._running:
+                    logger.warning("job %s 仍在运行（防重入跳过本轮）", job.job_id)
+                    continue
+                self._fired[job.job_id] = day
+                self._running.add(job.job_id)
             logger.info("触发 job %s（spec=%s）", job.job_id, job.spec)
-            try:
-                job.fn()
-            except Exception as e:  # noqa: BLE001
-                logger.exception("job %s 执行失败: %s", job.job_id, e)
-            finally:
+            # 作业在线程中执行：tick 主循环永不阻塞（周期 6-8 分钟不挡后续触发）
+            t = threading.Thread(target=self._run_job, args=(job,),
+                                 daemon=True, name=job.job_id)
+            t.start()
+
+    def _run_job(self, job: Job) -> None:
+        try:
+            job.fn()
+        except Exception as e:  # noqa: BLE001
+            logger.exception("job %s 执行失败: %s", job.job_id, e)
+        finally:
+            with self._lock:
                 self._running.discard(job.job_id)
 
     def run_forever(self) -> None:
@@ -96,11 +107,13 @@ class SimpleScheduler:
                 self._tick()
             except Exception as e:  # noqa: BLE001
                 logger.exception("调度 tick 异常（继续）: %s", e)
-            self._stop.wait(_TICK)
+            # 注意：不用 Event.wait(timeout)——冻结 exe 下实测可永久阻塞，
+            # 导致主循环卡死、后续周期全部错过（11:35 未触发事故）
+            time.sleep(_TICK)
 
 
 def build_simple_jobs(cfg: dict) -> list[Job]:
-    """按配置构建作业表（与 build_scheduler 的 apscheduler 版本同构）。"""
+    """按配置构建作业表。"""
     from aiq.pipeline.auto import resolve_intraday_times
     from aiq.pipeline.cycle import run_cycle
     from aiq.scheduler.jobs import (close_summary, daily_update,
