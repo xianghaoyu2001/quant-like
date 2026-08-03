@@ -89,8 +89,9 @@ def sync_model_to_portable(ver: str) -> None:
         log(f"模型文件同步 {f.name}")
     import sqlite3
     d = sqlite3.connect(DATA / "aiq.db")
-    row = d.execute("SELECT * FROM model_registry WHERE model_version=?", (ver,)).fetchone()
-    cols = [c[0] for c in d.description]
+    cur = d.execute("SELECT * FROM model_registry WHERE model_version=?", (ver,))
+    cols = [c[0] for c in cur.description]
+    row = cur.fetchone()
     d.close()
     if not row:
         log("便携库注册失败：D 盘注册表无此模型")

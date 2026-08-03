@@ -107,15 +107,10 @@ def cmd_run(_args) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[警告] 微信会话轮询未启动: {e}")
     try:
-        sched = build_scheduler(cfg)
-        sched.start()
-        print("调度器已启动（Ctrl+C 退出）。作业：", ", ".join(j.id for j in sched.get_jobs()))
-        try:
-            while True:
-                time.sleep(60)
-        except KeyboardInterrupt:
-            sched.shutdown(wait=False)
-            print("\n已停止")
+        # P：主线程驱动调度（冻结 exe 中 APScheduler 后台线程不可靠，实测不触发）
+        from aiq.scheduler.simple import SimpleScheduler, build_simple_jobs
+        sched = SimpleScheduler(build_simple_jobs(cfg))
+        sched.run_forever()
     finally:
         _wx_stop.set()
         if pf.exists() and pf.read_text().strip() == str(os.getpid()):

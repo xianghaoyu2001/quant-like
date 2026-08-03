@@ -28,15 +28,16 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
 def _dropna_cols(df: pd.DataFrame) -> list[str]:
     """按样本量>阈值筛选特征列（避免全空列）。
 
-    情绪事件类列（f_zt_*/f_lhb_*，覆盖率天然低——只有涨停/龙虎榜股票有值）
-    放宽到 1%：缺失=无事件（fill 0），否则这些列永远进不了模型。
+    情绪事件类列（f_zt_*/f_lhb_*，覆盖率天然低——龙虎榜每天仅 ~30 只/全市场，
+    历史 624 天约 0.35%）放宽到 0.05%：缺失=无事件（fill 0），
+    否则这些列永远进不了模型。
     """
     cols = feature_columns(df)
     keep = []
     for c in cols:
         cov = df[c].notna().mean()
         if c.startswith(("f_zt_", "f_lhb_")):
-            if cov >= 0.01:
+            if cov >= 0.0005:
                 keep.append(c)
         elif cov >= 0.5:
             keep.append(c)
