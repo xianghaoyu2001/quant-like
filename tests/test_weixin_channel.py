@@ -49,7 +49,7 @@ def test_send_clears_context_on_errcode_minus14(monkeypatch, tmp_path):
     monkeypatch.setattr("aiq.notify.weixin_channel.requests.post", _post)
     res = ch.send_message("hi")
     assert res.ok is False
-    assert "context_token" in res.detail
+    assert "重新扫码" in res.detail
     assert ch.load_context() is None          # 缓存已清除
 
 

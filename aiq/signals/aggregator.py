@@ -35,17 +35,19 @@ def combine(ml_scores: dict[str, float],
             top_k_recommend: int = 5, min_recommend_score: float = 0.35,
             holdings: set[str] | None = None,
             board_map: dict[str, str] | None = None,
-            dynamic_buy_threshold: float | None = None) -> list[dict]:
+            dynamic_buy_threshold: float | None = None,
+            require_llm_for_candidate: bool = True) -> list[dict]:
     """返回按 final_score 降序的推荐列表：
     [{symbol, ml_score, news_score, agent_action, final_score, action, confidence, reasons}]
 
     top_k_recommend：把评分最高的前 K 名（final_score >= min_recommend_score）标为
     "buy 候选"——弱模型/无新闻源场景下的务实输出（相对排名，置信度如实反映强度）。
     dynamic_buy_threshold：当日 final_score 分位阈值（P1-7 动态阈值）：高于该值
-    且 >= min_recommend_score 的股票即使低于绝对 buy_threshold 也可进入候选买入——
-    弱市不硬凑信号、强市不压信号，由调用方传入当日分位数。
-    board_map: {symbol: 板块} 时 ML 分按板块分别归一化（与训练按 date+board 分组
-    一致，避免全市场归一化使板块分数不可比，Codex P1）；None 时全市场归一化。
+    且 >= min_recommend_score 的股票即使低于绝对 buy_threshold 也可进入候选买入。
+    require_llm_for_candidate=True（默认）：候选兜底买入要求该股有 LLM 信息
+    （agent 裁定或新闻情绪）——否则纯 ML 高分但未经 LLM 复核的股票不会被兜底买入
+    （用户纪律：买入必须有 LLM 辩论/新闻记录；防"池外股票被兜底买入"错位）。
+    board_map: {symbol: 板块} 时 ML 分按板块分别归一化；None 时全市场归一化。
     """
     if board_map:
         by_board: dict[str, dict[str, float]] = {}
@@ -113,6 +115,12 @@ def combine(ml_scores: dict[str, float],
             continue  # LLM 裁定卖出，绝不兜底改 buy（修复 codex 审查 P1-1）
         above_dyn = dynamic_buy_threshold is not None and r["final_score"] >= dyn_floor
         if (i < top_k_recommend or above_dyn) and r["final_score"] >= min_recommend_score and r["action"] != "sell":
+            # 用户纪律：候选兜底买入必须有 LLM 复核（裁定或新闻情绪），
+            # 防"池外股票被兜底买入"（LLM 池与最终候选位排序错位问题）
+            if require_llm_for_candidate and not (r.get("agent_action") or r.get("news_score") is not None):
+                r["reasons"].append("无 LLM 复核，候选买入被隔离约束拦截")
+                r["is_candidate"] = False
+                continue
             if (verdict := r.get("agent_action")) and verdict == "hold":
                 if r["action"] != "hold":
                     r["action"] = "hold"

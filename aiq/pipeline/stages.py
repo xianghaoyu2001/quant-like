@@ -232,7 +232,9 @@ class NewsStage(Stage):
         recs_proto = combine(ctx.predictions, {}, {}, w_ml=w_ml, w_news=w_news,
                              w_agent=w_agent, buy_threshold=buy_thr,
                              board_map=board_map)
-        ensure_k = int(ctx.cfg["llm"].get("ensure_top_k", 5))
+        # ensure 池 ≥ 候选名额+缓冲（默认 8）：LLM 池按无 LLM 排序构建，
+        # 而最终候选位会因 news/agent 加分漂移——扩大 ensure 吸收错位
+        ensure_k = int(ctx.cfg["llm"].get("ensure_top_k", 8))
         top_ensured = [r["symbol"] for r in recs_proto[:ensure_k]]
         top_n = int(ctx.cfg["llm"]["analysis_top_n"])
         pool = [s for s, _ in sorted(ctx.predictions.items(),

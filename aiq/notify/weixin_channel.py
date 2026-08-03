@@ -242,9 +242,10 @@ class WeixinChannel:
                         data = resp.json()
                     except Exception:  # noqa: BLE001
                         data = {}
-                    if data.get("errcode", 0) == -14:
+                    if data.get("errcode", 0) == -14 or data.get("ret") == -2:
+                        # -14 会话过期 / -2 prepare failed（会话无效的典型表现）
                         self.clear_context()
-                        return PushResult(False, "context_token 失效，已清除缓存，请重新给机器人发消息激活")
+                        return PushResult(False, "微信会话已失效（-14/-2），请重新扫码登录并给机器人发一条消息激活")
                     if data.get("errcode", 0) != 0:
                         last_err = f"errcode={data.get('errcode')} {data.get('errmsg', '')}"
                     elif data.get("ret") not in (None, 0):

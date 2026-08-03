@@ -47,12 +47,26 @@ def test_combine_llm_sell_not_overridden_to_buy():
 
 
 def test_combine_top_k_candidates():
-    """相对排名兜底：高分且无 LLM 否决 → 标候选 buy。"""
-    recs = combine({"a": 0.5, "b": 0.49, "c": 0.48}, top_k_recommend=2)
+    """相对排名兜底：高分且无 LLM 否决 → 标候选 buy（需 LLM 信息，用户纪律）。"""
+    recs = combine({"a": 0.5, "b": 0.49, "c": 0.48}, top_k_recommend=2,
+                   require_llm_for_candidate=False)  # 纯 ML 场景显式关闭隔离约束
     by = {r["symbol"]: r for r in recs}
     assert by["a"]["action"] == "buy"
     assert by["a"]["is_candidate"] is True
     assert by["c"]["action"] == "hold"
+
+
+def test_combine_candidate_requires_llm():
+    """默认纪律：无 LLM 信息（无裁定/无新闻）的纯 ML 高分股不被兜底买入。"""
+    recs = combine({"a": 0.5, "b": 0.49}, top_k_recommend=2)
+    by = {r["symbol"]: r for r in recs}
+    assert by["a"]["action"] == "hold"
+    assert by["a"]["is_candidate"] is False
+    assert "无 LLM 复核" in by["a"]["reasons"][-1]
+    # 有新闻情绪的股票可以兜底买入
+    recs2 = combine({"a": 0.5, "b": 0.49}, news_scores={"a": 0.1}, top_k_recommend=2)
+    by2 = {r["symbol"]: r for r in recs2}
+    assert by2["a"]["action"] == "buy"
 
 
 def test_combine_board_normalized():
