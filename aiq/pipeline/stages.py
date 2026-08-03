@@ -357,8 +357,8 @@ class AgentStage(Stage):
         if shallow_pool:
             for sym in shallow_pool:
                 try:
-                    verdict = _shallow_verdict(client, sym, pred_rank.get(sym),
-                                               ctx.news_scores.get(sym))
+                    # LLM 与 ML 分隔离：浅层裁定只给新闻情绪，不接触模型分
+                    verdict = _shallow_verdict(client, sym, ctx.news_scores.get(sym))
                 except Exception as e:  # noqa: BLE001
                     logger.warning("浅层裁定失败 %s: %s", sym, e)
                     continue
@@ -379,10 +379,10 @@ class AgentStage(Stage):
                                             news=ctx.view.news([sym]) if ctx.view else None,
                                             fundamentals=(ctx.view.fundamentals(sym)
                                                           if ctx.view else None),
-                                            ml_score=pred_rank.get(sym),
+                                            ml_score=None,  # LLM 与 ML 分隔离
                                             news_score=ctx.news_scores.get(sym),
-                                            extra={"pool_rank": rank + 1,
-                                                   "events": events_map.get(sym, {})})
+                                            extra={"events": events_map.get(sym, {}),
+                                                   "_up_to": ctx.now.isoformat()})
                     futures[sym] = ex.submit(run_with_deadline,
                                              lambda c=ctx_c: port.run(c), 240,
                                              default=None, desc=f"智能体 {sym}")
@@ -414,6 +414,7 @@ class AgentStage(Stage):
                     "researcher_note": rv.get("researcher_note") or "",
                     "trader_note": rv.get("trader_note") or "",
                     "risk_note": rv.get("risk_note") or "",
+                    "context": rv.get("context") or "",
                 })
                 by_symbol[sym] = {"action": rv["action"],
                                   "conviction": rv["conviction"],
@@ -424,6 +425,22 @@ class AgentStage(Stage):
             if not d:
                 continue
             notes = d.get("agent_notes", {})
+            # 输入上下文快照（价格/新闻含时间戳/基本面摘要/事件）——供面板复盘
+            ctx_snap = ""
+            try:
+                from aiq.llm.agents_local import _fmt_ctx as _fmt
+                _a = AnalysisContext(symbol=sym,
+                                     bars=ctx.view.bars(sym) if ctx.view else None,
+                                     news=ctx.view.news([sym]) if ctx.view else None,
+                                     fundamentals=(ctx.view.fundamentals(sym)
+                                                   if ctx.view else None),
+                                     news_score=ctx.news_scores.get(sym),
+                                     extra={"_up_to": ctx.now.isoformat()})
+                ctx_snap = _fmt({"symbol": sym, "bars": _a.bars, "news": _a.news,
+                                 "fundamentals": _a.fundamentals,
+                                 "news_score": _a.news_score, "extra": _a.extra})[:2000]
+            except Exception:  # noqa: BLE001
+                pass
             verdict_rows.append({
                 "cycle_id": ctx.cycle_id, "ts": ctx.now.isoformat(),
                 "symbol": sym, "action": d["action"],
@@ -432,6 +449,7 @@ class AgentStage(Stage):
                 "researcher_note": notes.get("researcher", ""),
                 "trader_note": notes.get("trader", ""),
                 "risk_note": notes.get("risk", ""),
+                "context": ctx_snap,
             })
         ctx.agent_verdicts = {s: {"action": d["action"], "conviction": d["conviction"],
                                   "reasoning": d["reasoning"]}
@@ -446,14 +464,15 @@ class AgentStage(Stage):
             logger.warning("裁定落库失败（不影响周期）: %s", e)
 
 
-def _shallow_verdict(client, symbol: str, ml_score, news_score) -> dict:
-    """浅层裁定：单次组合经理调用，供非深度池股票（省钱）。"""
-    ml_txt = f"{ml_score:.2f}" if ml_score is not None else "无"
+def _shallow_verdict(client, symbol: str, news_score) -> dict:
+    """浅层裁定：单次组合经理调用，供非深度池股票（省钱）。
+
+    与 5 角色链同纪律：不接触 ML 分（LLM 与模型分隔离，防锚定/回声），
+    只基于新闻情绪独立判断。"""
     verdict = client.complete_json(
         _SHALLOW_SYSTEM,
-        f"股票 {symbol}：ML评分 {ml_txt}（0~1 越高越看多）；"
-        f"新闻情绪 {news_score if news_score is not None else '无'}（-1 利空 ~ +1 利好）。"
-        f"给出动作与确信度。")
+        f"股票 {symbol}：新闻情绪 {news_score if news_score is not None else '无'}（-1 利空 ~ +1 利好）。"
+        f"独立判断该股短期多空，给出动作与确信度。")
     action = str(verdict.get("action", "hold"))
     if action not in ("buy", "hold", "sell"):
         action = "hold"

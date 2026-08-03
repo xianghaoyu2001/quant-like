@@ -407,6 +407,9 @@ with tab_debate:
                         txt = r.get(key) or ""
                         if txt:
                             st.markdown(f"**{label}**：{txt}")
+                    if r.get("context"):
+                        st.markdown("**智能体输入上下文（含新闻时间戳，LLM 不接触 ML 分）**")
+                        st.code(r["context"][:2500], language=None)
 
 with tab_console:
     import threading as _threading

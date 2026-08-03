@@ -29,11 +29,35 @@ def _fmt_ctx(ctx: dict) -> str:
     if ctx.get("news") is not None and len(ctx["news"]):
         ndf = ctx["news"].head(8)
         if "publish_time" in ndf.columns:
-            titles = "；".join(
-                f"{r.publish_time} {r.title}" for r in ndf.itertuples())
+            # 每条新闻标注发布时间 + 相对时间（用户要求：智能体必须感知新闻新旧）
+            from datetime import datetime as _dt
+            try:
+                _up_to = _dt.fromisoformat(str(ctx.get("_up_to", ""))) if ctx.get("_up_to") else None
+            except ValueError:
+                _up_to = None
+            titles = []
+            for r in ndf.itertuples():
+                ts = str(r.publish_time)[:19]
+                rel = ""
+                if _up_to is not None:
+                    try:
+                        pt = _dt.fromisoformat(ts)
+                        mins = int((_up_to - pt).total_seconds() // 60)
+                        if mins < 0:
+                            rel = "（未来时间戳，注意核验）"
+                        elif mins < 60:
+                            rel = f"（{max(mins, 0)} 分钟前）"
+                        elif mins < 1440:
+                            rel = f"（{mins // 60} 小时前）"
+                        else:
+                            rel = f"（{mins // 1440} 天前）"
+                    except (ValueError, TypeError):
+                        pass
+                titles.append(f"{ts}{rel} {r.title}")
+            out.append(f"近期新闻（按发布时间，共 {len(ndf)} 条，注意时间远近）：" + "；".join(titles))
         else:
             titles = "；".join(str(x) for x in ndf["title"])
-        out.append(f"近期新闻（按发布时间）：{titles}")
+            out.append(f"近期新闻：{titles}")
     # 刻意不把 ML 模型分放进上下文：LLM 应独立基于新闻/基本面/价格判断，
     # 不被模型分锚定（否则辩论只是模型得分的回声，失去独立复核价值）。
     if ctx.get("news_score") is not None:
