@@ -1,0 +1,591 @@
+"""SQLite 存储层（WAL 模式）。全部数据读写经此模块，便于统一版本与事务。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Sequence
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS instrument(
+    symbol TEXT PRIMARY KEY,
+    name TEXT, board TEXT, list_date TEXT, delist_date TEXT NULL,
+    is_st INTEGER DEFAULT 0, status TEXT DEFAULT 'active'
+);
+CREATE TABLE IF NOT EXISTS daily_bar(
+    symbol TEXT NOT NULL, trade_date TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL,
+    volume REAL, amount REAL,
+    limit_up REAL, limit_down REAL, suspended INTEGER DEFAULT 0,
+    data_version TEXT NOT NULL,
+    source TEXT DEFAULT 'eastmoney',
+    PRIMARY KEY(symbol, trade_date, data_version)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_bar_sym_date ON daily_bar(symbol, trade_date);
+CREATE TABLE IF NOT EXISTS realtime_snapshot(
+    symbol TEXT NOT NULL, ts TEXT NOT NULL,
+    price REAL, change_pct REAL, volume REAL, amount REAL,
+    pe REAL, pb REAL, turnover_rate REAL, market_cap REAL, total_cap REAL,
+    PRIMARY KEY(symbol, ts)
+);
+CREATE TABLE IF NOT EXISTS feature_table(
+    symbol TEXT NOT NULL, date TEXT NOT NULL,
+    feature_version TEXT NOT NULL, features_json TEXT NOT NULL,
+    PRIMARY KEY(symbol, date, feature_version)
+);
+CREATE TABLE IF NOT EXISTS prediction(
+    symbol TEXT NOT NULL, date TEXT NOT NULL,
+    model_version TEXT NOT NULL, prob_buy REAL, score REAL, rank INTEGER, ts TEXT,
+    PRIMARY KEY(symbol, date, model_version)
+);
+CREATE TABLE IF NOT EXISTS news(
+    news_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL, title TEXT, content TEXT,
+    publish_time TEXT NOT NULL, source TEXT, url TEXT,
+    UNIQUE(symbol, url)
+);
+CREATE TABLE IF NOT EXISTS news_sentiment(
+    news_id INTEGER NOT NULL, model_version TEXT NOT NULL,
+    label TEXT, score REAL, reason TEXT, llm_tokens INTEGER, latency_ms REAL,
+    PRIMARY KEY(news_id, model_version)
+);
+CREATE TABLE IF NOT EXISTS fundamental(
+    symbol TEXT NOT NULL, announce_date TEXT NOT NULL, report_date TEXT,
+    pe REAL, pb REAL, market_cap REAL, total_cap REAL, turnover_rate REAL,
+    roe REAL, net_profit_yoy REAL, revenue_yoy REAL, dividend_yield REAL,
+    data_version TEXT NOT NULL,
+    PRIMARY KEY(symbol, announce_date, data_version)
+);
+CREATE TABLE IF NOT EXISTS signal(
+    cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+    ml_score REAL, news_score REAL, rl_weight REAL,
+    final_score REAL, action TEXT, confidence REAL,
+    is_candidate INTEGER DEFAULT 0, raw_score REAL
+);
+CREATE TABLE IF NOT EXISTS recommendation(
+    cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+    action TEXT, ref_price REAL, target_qty REAL,
+    confidence REAL, reasons_json TEXT,
+    pushed_flag INTEGER DEFAULT 0, push_channel TEXT
+);
+CREATE TABLE IF NOT EXISTS agent_verdict(
+    cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+    action TEXT, conviction REAL, reasoning TEXT,
+    analyst_note TEXT, researcher_note TEXT, trader_note TEXT, risk_note TEXT,
+    context TEXT,
+    PRIMARY KEY(cycle_id, symbol)
+);
+CREATE TABLE IF NOT EXISTS paper_account(
+    id INTEGER PRIMARY KEY, name TEXT, cash REAL, market_value REAL,
+    total_asset REAL, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_equity(
+    ts TEXT NOT NULL, cash REAL, market_value REAL, total_asset REAL,
+    PRIMARY KEY(ts)
+);
+CREATE TABLE IF NOT EXISTS paper_position(
+    symbol TEXT PRIMARY KEY, qty INTEGER, available_qty INTEGER,
+    avg_cost REAL, last_price REAL, realized_pnl REAL
+);
+CREATE TABLE IF NOT EXISTS paper_trade(
+    trade_id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+    symbol TEXT NOT NULL, side TEXT, price REAL, qty INTEGER,
+    fee REAL, cash_after REAL, realized_pnl REAL, cycle_id TEXT
+);
+CREATE TABLE IF NOT EXISTS backtest_run(
+    run_id TEXT PRIMARY KEY, config_json TEXT,
+    data_version TEXT, feature_version TEXT, model_version TEXT,
+    start TEXT, end TEXT, metrics_json TEXT, status TEXT,
+    curve_json TEXT
+);
+CREATE TABLE IF NOT EXISTS backtest_trade(
+    run_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+    side TEXT, price REAL, qty INTEGER, fee REAL, pnl REAL
+);
+CREATE TABLE IF NOT EXISTS backtest_position(
+    run_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
+    qty INTEGER, price REAL, market_value REAL
+);
+CREATE TABLE IF NOT EXISTS model_registry(
+    model_version TEXT PRIMARY KEY, kind TEXT, path TEXT,
+    trained_at TEXT, params_json TEXT, metrics_json TEXT, train_end_date TEXT
+);
+CREATE TABLE IF NOT EXISTS push_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+    channel TEXT, title TEXT, text_hash TEXT, status TEXT, quota_used INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cycle_log(
+    cycle_id TEXT PRIMARY KEY, ts TEXT NOT NULL, duration_ms REAL,
+    n_universe INTEGER, n_recs INTEGER, status TEXT, error TEXT
+);
+CREATE TABLE IF NOT EXISTS app_state(
+    k TEXT PRIMARY KEY, v TEXT
+);
+CREATE TABLE IF NOT EXISTS fund_flow_daily(
+    trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
+    main_net REAL, super_large_net REAL, large_net REAL,
+    change_pct REAL, turnover_rate REAL, amount REAL,
+    PRIMARY KEY(trade_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS limit_up_pool(
+    trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
+    change_pct REAL, latest_price REAL, turnover_rate REAL,
+    first_limit_time TEXT, last_limit_time TEXT, open_times INTEGER,
+    limit_stat TEXT, flow_amt REAL, is_zt INTEGER DEFAULT 0,
+    PRIMARY KEY(trade_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS lhb_record(
+    trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
+    name TEXT, change_pct REAL, close_price REAL,
+    net_buy REAL, buy_amt REAL, sell_amt REAL,
+    PRIMARY KEY(trade_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS llm_cost_daily(
+    date TEXT NOT NULL, model TEXT NOT NULL,
+    prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
+    cost_rmb REAL DEFAULT 0, calls INTEGER DEFAULT 0,
+    PRIMARY KEY(date, model)
+);
+CREATE TABLE IF NOT EXISTS alert_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+    kind TEXT, symbol TEXT, title TEXT, text TEXT, status TEXT
+);
+CREATE TABLE IF NOT EXISTS snapshot_daily_agg(
+    trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL,
+    avg_price REAL, volume REAL, amount REAL,
+    n_snapshots INTEGER, PRIMARY KEY(trade_date, symbol)
+);
+CREATE TABLE IF NOT EXISTS forecast_event(
+    symbol TEXT NOT NULL, announce_date TEXT NOT NULL, report_date TEXT,
+    forecast_type TEXT, net_profit_min REAL, net_profit_max REAL,
+    change_pct_min REAL, change_pct_max REAL, summary TEXT,
+    PRIMARY KEY(symbol, announce_date, report_date)
+);
+CREATE TABLE IF NOT EXISTS unlock_event(
+    symbol TEXT NOT NULL, unlock_date TEXT NOT NULL,
+    shares REAL, ratio REAL, market_value REAL,
+    PRIMARY KEY(symbol, unlock_date)
+);
+CREATE TABLE IF NOT EXISTS reduce_event(
+    symbol TEXT NOT NULL, announce_date TEXT NOT NULL,
+    holder TEXT, shares REAL, ratio REAL, price REAL,
+    PRIMARY KEY(symbol, announce_date, holder)
+);
+"""
+
+
+class SqliteStore:
+    """线程安全的 SQLite 封装。所有表读写走这里。"""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        with self._lock:
+            self._conn.executescript(_SCHEMA)
+            # 旧库迁移：signal.is_candidate（相对排名兜底候选标记）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(signal)")}
+            if "is_candidate" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE signal ADD COLUMN is_candidate INTEGER DEFAULT 0")
+            # 兼容旧库：backtest_run 补 curve_json 列（保存净值曲线）
+            try:
+                self._conn.execute("ALTER TABLE backtest_run ADD COLUMN curve_json TEXT")
+            except sqlite3.OperationalError:
+                pass  # 列已存在
+            # 兼容旧库：daily_bar 补 source 列（数据源标记，防不同源混写）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(daily_bar)")}
+            if "source" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE daily_bar ADD COLUMN source TEXT DEFAULT 'eastmoney'")
+            # 兼容旧库：instrument 补 industry 列（行业中性化，P1-7）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(instrument)")}
+            if "industry" not in cols:
+                self._conn.execute("ALTER TABLE instrument ADD COLUMN industry TEXT")
+            # 兼容旧库：paper_position 补 buy_date/peak_price（持仓生命周期规则，P0-4）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(paper_position)")}
+            if "buy_date" not in cols:
+                self._conn.execute("ALTER TABLE paper_position ADD COLUMN buy_date TEXT")
+            if "peak_price" not in cols:
+                self._conn.execute("ALTER TABLE paper_position ADD COLUMN peak_price REAL")
+            # 兼容旧库：signal 补 raw_score 列（模型原始分——绝对阈值防归一化漂移误判）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(signal)")}
+            if "raw_score" not in cols:
+                self._conn.execute("ALTER TABLE signal ADD COLUMN raw_score REAL")
+            # 兼容旧库：agent_verdict 补 context 列（辩论输入上下文，P 需求）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(agent_verdict)")}
+            if "context" not in cols:
+                self._conn.execute("ALTER TABLE agent_verdict ADD COLUMN context TEXT")
+            # 兼容旧库：prediction 补 ts_iso（若旧库无）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(prediction)")}
+            if "ts" not in cols:
+                self._conn.execute("ALTER TABLE prediction ADD COLUMN ts TEXT")
+            self._conn.commit()
+
+    # ---------- 通用 ----------
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """事务上下文（P3-1）：进入 BEGIN，正常退出 COMMIT，异常 ROLLBACK。
+
+        支持嵌套（深度计数）：外层退出时才真正 COMMIT/ROLLBACK。
+        事务期间持有连接锁（RLock 可重入）：其他线程的 execute 阻塞到事务结束，
+        防止跨线程写入被误并入事务/随 ROLLBACK 丢失（codex 审查 P2-5）。
+        """
+        with self._lock:
+            if self._tx_depth == 0:
+                self._conn.execute("BEGIN")
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._conn.execute("COMMIT")
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+        with self._lock:
+            self._conn.execute(sql, params)
+            if self._tx_depth == 0:
+                self._conn.commit()
+
+    def executemany(self, sql: str, rows: Iterable[Sequence[Any]]) -> None:
+        with self._lock:
+            self._conn.executemany(sql, rows)
+            if self._tx_depth == 0:
+                self._conn.commit()
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def query_one(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    # ---------- 日线 ----------
+    def upsert_bars(self, rows: list[dict], data_version: str,
+                    source: str = "eastmoney") -> None:
+        """写入日线。source 标记数据来源（P0-6）：不同源的已存在行不被覆盖
+        （如 baostock 回填不覆盖东财数据，只补缺失窗口）；同源行正常更新。"""
+        if not rows:
+            return
+        sql = (
+            "INSERT INTO daily_bar(symbol, trade_date, open, high, low, close, "
+            "volume, amount, limit_up, limit_down, suspended, data_version, source) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(symbol, trade_date, data_version) DO UPDATE SET "
+            "open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, "
+            "volume=excluded.volume, amount=excluded.amount, limit_up=excluded.limit_up, "
+            "limit_down=excluded.limit_down, suspended=excluded.suspended "
+            "WHERE daily_bar.source = excluded.source"
+        )
+        self.executemany(sql, [
+            (r["symbol"], r["trade_date"], r.get("open"), r.get("high"), r.get("low"),
+             r.get("close"), r.get("volume"), r.get("amount"),
+             r.get("limit_up"), r.get("limit_down"), int(bool(r.get("suspended"))),
+             data_version, source)
+            for r in rows
+        ])
+
+    def load_bars(self, symbol: str, data_version: str,
+                  start: str | None = None, end: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM daily_bar WHERE symbol=? AND data_version=?"
+        params: list[Any] = [symbol, data_version]
+        if start:
+            sql += " AND trade_date>=?"
+            params.append(start)
+        if end:
+            sql += " AND trade_date<=?"
+            params.append(end)
+        sql += " ORDER BY trade_date"
+        return self.query(sql, params)
+
+    def load_bars_many(self, symbols: Sequence[str], data_version: str,
+                       start: str | None = None, end: str | None = None) -> dict[str, list[dict]]:
+        """批量加载多只股票日线（一次 SQL IN 查询），返回 {symbol: rows}。
+
+        消除 compute_features 逐股查询造成的数千次 SQL 往返，大幅缩短周期耗时。
+        """
+        if not symbols:
+            return {}
+        placeholders = ",".join("?" * len(symbols))
+        sql = f"SELECT * FROM daily_bar WHERE symbol IN ({placeholders}) AND data_version=?"
+        params: list[Any] = list(symbols) + [data_version]
+        if start:
+            sql += " AND trade_date>=?"
+            params.append(start)
+        if end:
+            sql += " AND trade_date<=?"
+            params.append(end)
+        out: dict[str, list[dict]] = {s: [] for s in symbols}
+        for r in self.query(sql, params):
+            out.setdefault(r["symbol"], []).append(r)
+        for sym in out:
+            out[sym].sort(key=lambda x: x["trade_date"])
+        return out
+
+    def load_fundamentals_many(self, symbols: Sequence[str],
+                               data_version: str) -> dict[str, list[dict]]:
+        """批量加载多只股票基本面（一次 SQL IN 查询），返回 {symbol: rows}。"""
+        if not symbols:
+            return {}
+        placeholders = ",".join("?" * len(symbols))
+        sql = f"SELECT * FROM fundamental WHERE symbol IN ({placeholders}) AND data_version=?"
+        out: dict[str, list[dict]] = {s: [] for s in symbols}
+        for r in self.query(sql, list(symbols) + [data_version]):
+            out.setdefault(r["symbol"], []).append(r)
+        return out
+
+    # ---------- 快照 ----------
+    def upsert_snapshot(self, rows: list[dict], ts: str) -> None:
+        if not rows:
+            return
+        sql = (
+            "INSERT OR REPLACE INTO realtime_snapshot(symbol, ts, price, change_pct, volume, "
+            "amount, pe, pb, turnover_rate, market_cap, total_cap) VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+        )
+        self.executemany(sql, [
+            (r["symbol"], ts, r.get("price"), r.get("change_pct"), r.get("volume"),
+             r.get("amount"), r.get("pe"), r.get("pb"), r.get("turnover_rate"),
+             r.get("market_cap"), r.get("total_cap"))
+            for r in rows
+        ])
+
+    # ---------- 新闻 ----------
+    @staticmethod
+    def _norm_news_time(t: Any) -> str:
+        """统一 publish_time 为 ISO T 分隔（防 as-of 字符串比较泄漏）。"""
+        if t is None:
+            return ""
+        s = str(t).strip()
+        return s[:19].replace(" ", "T")
+
+    def upsert_news(self, rows: list[dict]) -> list[int]:
+        """返回每条的 news_id（含已存在的）。"""
+        ids: list[int] = []
+        with self._lock:
+            for r in rows:
+                pt = self._norm_news_time(r.get("publish_time"))
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO news(symbol, title, content, publish_time, source, url) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (r["symbol"], r.get("title", ""), r.get("content", ""),
+                     pt, r.get("source", ""), r.get("url", "")))
+                row = self._conn.execute(
+                    "SELECT news_id FROM news WHERE symbol=? AND url=?",
+                    (r["symbol"], r.get("url", ""))).fetchone()
+                ids.append(row["news_id"] if row else cur.lastrowid)
+            self._conn.commit()
+        return ids
+
+    def load_news(self, symbols: Sequence[str] | None = None,
+                  up_to: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM news WHERE 1=1"
+        params: list[Any] = []
+        if symbols:
+            placeholders = ",".join("?" * len(symbols))
+            sql += f" AND symbol IN ({placeholders})"
+            params.extend(symbols)
+        if up_to:
+            # REPLACE 兼容历史空格格式；与 up_to（T 分隔）做一致的字符串比较
+            sql += " AND REPLACE(publish_time, ' ', 'T')<=?"
+            params.append(str(up_to)[:19])
+        sql += " ORDER BY publish_time DESC"
+        return self.query(sql, params)
+
+    def upsert_sentiment(self, rows: list[dict]) -> None:
+        """落库逐条新闻情绪分（按 news_id+model_version 覆盖），供回测复用不重复烧 LLM。"""
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO news_sentiment("
+                "news_id, model_version, label, score, reason) VALUES(?,?,?,?,?)",
+                [(r["news_id"], r["model_version"], r.get("label"),
+                  r.get("score"), r.get("reason")) for r in rows])
+            self._conn.commit()
+
+    def load_sentiment(self, news_ids: Sequence[int],
+                       model_version: str | None = None) -> dict[int, dict]:
+        """按 news_id 批量读情绪（供回测复用；无缓存时返回空，调用方回退实时打分）。"""
+        if not news_ids:
+            return {}
+        placeholders = ",".join("?" * len(news_ids))
+        sql = f"SELECT news_id, label, score, reason FROM news_sentiment WHERE news_id IN ({placeholders})"
+        params: list[Any] = list(news_ids)
+        if model_version:
+            sql += " AND model_version=?"
+            params.append(model_version)
+        return {r["news_id"]: {"label": r["label"], "score": r["score"], "reason": r["reason"]}
+                for r in self.query(sql, params)}
+
+    # ---------- 特征/预测 ----------
+    def save_features(self, df_rows: list[dict], feature_version: str) -> None:
+        if not df_rows:
+            return
+        sql = ("INSERT OR REPLACE INTO feature_table(symbol, date, feature_version, features_json) "
+               "VALUES(?,?,?,?)")
+        self.executemany(sql, [
+            (r["symbol"], r["date"], feature_version, json.dumps(r["features"], ensure_ascii=False))
+            for r in df_rows
+        ])
+
+    def load_features(self, symbols: Sequence[str] | None = None,
+                      feature_version: str | None = None,
+                      start: str | None = None, end: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM feature_table WHERE 1=1"
+        params: list[Any] = []
+        if symbols:
+            placeholders = ",".join("?" * len(symbols))
+            sql += f" AND symbol IN ({placeholders})"
+            params.extend(symbols)
+        if feature_version:
+            sql += " AND feature_version=?"
+            params.append(feature_version)
+        if start:
+            sql += " AND date>=?"
+            params.append(start)
+        if end:
+            sql += " AND date<=?"
+            params.append(end)
+        return self.query(sql, params)
+
+    def save_prediction(self, rows: list[dict], model_version: str, ts: str) -> None:
+        if not rows:
+            return
+        sql = ("INSERT OR REPLACE INTO prediction(symbol, date, model_version, prob_buy, "
+               "score, rank, ts) VALUES(?,?,?,?,?,?,?)")
+        self.executemany(sql, [
+            (r["symbol"], r["date"], model_version, r.get("prob_buy"), r.get("score"),
+             r.get("rank"), ts)
+            for r in rows
+        ])
+
+    # ---------- 模型注册 ----------
+    def register_model(self, m: dict) -> None:
+        sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, trained_at, "
+               "params_json, metrics_json, train_end_date) VALUES(?,?,?,?,?,?,?)")
+        self.execute(sql, (m["model_version"], m["kind"], m.get("path", ""),
+                           m.get("trained_at", ""), m.get("params_json", "{}"),
+                           m.get("metrics_json", "{}"), m.get("train_end_date", "")))
+
+    def latest_model(self, kind: str = "lgb") -> dict | None:
+        rows = self.query(
+            "SELECT * FROM model_registry WHERE kind=? ORDER BY trained_at DESC LIMIT 1", (kind,))
+        return rows[0] if rows else None
+
+    def models_timeline(self, kind: str = "lgb") -> list[dict]:
+        """全部模型按训练时间升序（walk-forward 回测用）。"""
+        return self.query(
+            "SELECT * FROM model_registry WHERE kind=? ORDER BY trained_at ASC", (kind,))
+
+    # ---------- 回测 ----------
+    def insert_backtest_run(self, run: dict) -> None:
+        sql = ("INSERT INTO backtest_run(run_id, config_json, data_version, feature_version, "
+               "model_version, start, end, metrics_json, status, curve_json) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?)")
+        self.execute(sql, (run["run_id"], run.get("config_json", "{}"),
+                           run.get("data_version", ""), run.get("feature_version", ""),
+                           run.get("model_version", ""), run.get("start", ""),
+                           run.get("end", ""), run.get("metrics_json", "{}"),
+                           run.get("status", "running"), run.get("curve_json")))
+
+    def update_backtest_run(self, run_id: str, metrics_json: str, status: str) -> None:
+        self.execute("UPDATE backtest_run SET metrics_json=?, status=? WHERE run_id=?",
+                     (metrics_json, status, run_id))
+
+    def insert_backtest_trades(self, run_id: str, trades: list[dict]) -> None:
+        if not trades:
+            return
+        sql = ("INSERT INTO backtest_trade(run_id, ts, symbol, side, price, qty, fee, pnl) "
+               "VALUES(?,?,?,?,?,?,?,?)")
+        self.executemany(sql, [
+            (run_id, t["ts"], t["symbol"], t["side"], t["price"], t["qty"], t["fee"],
+             t.get("pnl")) for t in trades
+        ])
+
+    def upsert_agent_verdicts(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        sql = ("INSERT OR REPLACE INTO agent_verdict(cycle_id, ts, symbol, action, conviction, "
+               "reasoning, analyst_note, researcher_note, trader_note, risk_note, context) "
+               "VALUES(:cycle_id,:ts,:symbol,:action,:conviction,:reasoning,"
+               ":analyst_note,:researcher_note,:trader_note,:risk_note,:context)")
+        self.executemany(sql, rows)
+
+    # ---------- 推送 ----------
+    def insert_push_log(self, ts: str, channel: str, title: str, text_hash: str,
+                        status: str, quota_used: int = 0) -> None:
+        self.execute(
+            "INSERT INTO push_log(ts, channel, title, text_hash, status, quota_used) "
+            "VALUES(?,?,?,?,?,?)",
+            (ts, channel, title, text_hash, status, quota_used))
+
+    def push_count_since(self, since: str) -> int:
+        """统计 since 以来的成功推送数（失败/错误不计入每日额度，codex 审查 P2-6）。"""
+        row = self.query_one(
+            "SELECT COUNT(*) AS n FROM push_log WHERE ts>=? AND status='ok'", (since,))
+        return int(row["n"]) if row else 0
+
+    # ---------- LLM 成本 ----------
+    def add_llm_cost(self, date: str, model: str, prompt_tokens: int,
+                     completion_tokens: int, cost_rmb: float) -> None:
+        self.execute(
+            "INSERT INTO llm_cost_daily(date, model, prompt_tokens, completion_tokens, "
+            "cost_rmb, calls) VALUES(?,?,?,?,?,1) "
+            "ON CONFLICT(date, model) DO UPDATE SET "
+            "prompt_tokens=prompt_tokens+excluded.prompt_tokens, "
+            "completion_tokens=completion_tokens+excluded.completion_tokens, "
+            "cost_rmb=cost_rmb+excluded.cost_rmb, calls=calls+1",
+            (date, model, prompt_tokens, completion_tokens, cost_rmb))
+
+    def llm_cost_since(self, since_date: str) -> list[dict]:
+        return self.query(
+            "SELECT date, model, SUM(prompt_tokens) AS prompt_tokens, "
+            "SUM(completion_tokens) AS completion_tokens, "
+            "SUM(cost_rmb) AS cost_rmb, SUM(calls) AS calls "
+            "FROM llm_cost_daily WHERE date>=? GROUP BY date, model ORDER BY date",
+            (since_date,))
+
+    # ---------- 告警 ----------
+    def insert_alert(self, ts: str, kind: str, symbol: str, title: str,
+                     text: str, status: str) -> None:
+        self.execute(
+            "INSERT INTO alert_log(ts, kind, symbol, title, text, status) "
+            "VALUES(?,?,?,?,?,?)", (ts, kind, symbol, title, text, status))
+
+    def alert_count_since(self, since: str, kind: str | None = None) -> int:
+        sql = "SELECT COUNT(*) AS n FROM alert_log WHERE ts>=?"
+        params: list = [since]
+        if kind:
+            sql += " AND kind=?"
+            params.append(kind)
+        row = self.query_one(sql, params)
+        return int(row["n"]) if row else 0
+
+    # ---------- 周期日志 ----------
+    def log_cycle(self, cycle_id: str, ts: str, duration_ms: float,
+                  n_universe: int, n_recs: int, status: str, error: str | None = None) -> None:
+        self.execute(
+            "INSERT INTO cycle_log(cycle_id, ts, duration_ms, n_universe, n_recs, status, error) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (cycle_id, ts, duration_ms, n_universe, n_recs, status, error))
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

@@ -9,8 +9,8 @@ __pycache__/
 venv/
 
 # 数据与模型产物（在 D:\ai-quant-data，若本地复制则忽略）
-data/
-models/
+/data/
+/models/
 *.db
 *.sqlite3
 
