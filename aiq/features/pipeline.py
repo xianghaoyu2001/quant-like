@@ -354,6 +354,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
     df = _add_industry_cs(df, industry_map)
+    df = _neutralize_snapshot_features(df)
     # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
     df = _to_float32(df)
     df.attrs["feature_version"] = feature_version
