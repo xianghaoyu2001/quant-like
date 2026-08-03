@@ -159,6 +159,38 @@ class SinaProvider:
             })
         return pd.DataFrame(rows)
 
+    def daily(self, symbol: str, start: str, end: str) -> pd.DataFrame:
+        """新浪 K 线直连（纯 requests，无 akshare/py_mini_racer 依赖）。
+
+        接口：quotes.sina.cn json_v2（日线 scale=240），返回标准 JSON。
+        增量场景（缺最近窗口）datalen 足够；训练历史由 baostock/存量补齐。
+        """
+        url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+        resp = requests.get(url, params={"symbol": _with_market(symbol),
+                                         "scale": "240", "ma": "no",
+                                         "datalen": "1023"},
+                            headers=HEADERS, timeout=TIMEOUT)
+        if resp.status_code != 200:
+            raise RuntimeError(f"新浪 K 线 HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"新浪 K 线 JSON 解析失败: {e}") from e
+        if not data:
+            return pd.DataFrame()
+        rows = []
+        for d in data:
+            day = str(d.get("day", ""))[:10]
+            if day < start or day > end:
+                continue
+            rows.append({
+                "symbol": symbol, "trade_date": day,
+                "open": float(d["open"]), "high": float(d["high"]),
+                "low": float(d["low"]), "close": float(d["close"]),
+                "volume": float(d.get("volume") or 0), "amount": None,
+            })
+        return pd.DataFrame(sorted(rows, key=lambda r: r["trade_date"]))
+
 
 class EmQuoteProvider:
     """东财直连抓取器（绕开被封锁的 push2 CDN 节点）。
@@ -311,12 +343,19 @@ class DataProvider:
             except Exception as e:  # noqa: BLE001
                 _EM_BLOCKED = True
                 logger.warning("东财日线失败 %s（后续直接走新浪）: %s", symbol, e)
+        # 新浪直连（纯 requests，无 py_mini_racer 依赖，exe 内可用）优先
+        try:
+            df = self.sina.daily(symbol, start, end)
+            if df is not None and not df.empty:
+                return df
+        except Exception as e:  # noqa: BLE001
+            logger.warning("新浪直连日线失败 %s，降级 akshare 新浪: %s", symbol, str(e)[:80])
         try:
             df = self.sina_daily(symbol, start, end)
             if df is not None and not df.empty:
                 return df
         except Exception as e:  # noqa: BLE001
-            logger.warning("新浪日线失败 %s，降级腾讯: %s", symbol, e)
+            logger.warning("akshare 新浪日线失败 %s，降级腾讯: %s", symbol, e)
         try:
             df = self.tencent.daily(symbol, start, end)
             if df is not None and not df.empty:
