@@ -36,7 +36,10 @@ def combine(ml_scores: dict[str, float],
             holdings: set[str] | None = None,
             board_map: dict[str, str] | None = None,
             dynamic_buy_threshold: float | None = None,
-            require_llm_for_candidate: bool = True) -> list[dict]:
+            require_llm_for_candidate: bool = True,
+            min_raw_score: float = 0.15) -> list[dict]:
+    # min_raw_score：候选买入的模型原始分绝对下限——归一化分位随全市场
+    # 分布漂移（早盘/午盘整体分变化），绝对分稳定，防"模型分没变但排名剧变"的假信号
     """返回按 final_score 降序的推荐列表：
     [{symbol, ml_score, news_score, agent_action, final_score, action, confidence, reasons}]
 
@@ -99,7 +102,8 @@ def combine(ml_scores: dict[str, float],
             action = "hold"
         confidence = min(1.0, abs(final - 0.5) * 2)
         out.append({
-            "symbol": symbol, "ml_score": ml, "news_score": news,
+            "symbol": symbol, "ml_score": ml, "raw_score": ml_scores.get(symbol),
+            "news_score": news,
             "agent_action": verdict["action"] if verdict else None,
             "final_score": final, "action": action, "confidence": confidence,
             "reasons": reasons, "is_candidate": False,
@@ -117,6 +121,16 @@ def combine(ml_scores: dict[str, float],
         if (i < top_k_recommend or above_dyn) and r["final_score"] >= min_recommend_score and r["action"] != "sell":
             # 用户纪律：候选兜底买入必须有 LLM 复核（裁定或新闻情绪），
             # 防"池外股票被兜底买入"（LLM 池与最终候选位排序错位问题）
+            if require_llm_for_candidate and not (r.get("agent_action") or r.get("news_score") is not None):
+                r["reasons"].append("无 LLM 复核，候选买入被隔离约束拦截")
+                r["is_candidate"] = False
+                continue
+            # 绝对分门槛：原始分低于下限不候选（归一化分位随市场分布漂移，绝对分稳定）
+            if (r.get("raw_score") is not None and r["raw_score"] < min_raw_score
+                    and not (r.get("agent_action") or r.get("news_score") is not None)):
+                r["reasons"].append(f"原始分 {r['raw_score']:.3f} 低于绝对门槛 {min_raw_score}，候选拦截")
+                r["is_candidate"] = False
+                continue
             if require_llm_for_candidate and not (r.get("agent_action") or r.get("news_score") is not None):
                 r["reasons"].append("无 LLM 复核，候选买入被隔离约束拦截")
                 r["is_candidate"] = False

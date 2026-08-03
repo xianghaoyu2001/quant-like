@@ -64,10 +64,14 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         if meta is None:
             out.append(r)
             continue
+        # 买入冷却期（8-3 横跳事故修复）：当日买入的股票跳过"非硬性"卖出规则
+        # （MA20/时间止损），防止"买入 30 分钟后因归一化漂移反手卖"的假信号；
+        # 硬性规则（成本止损/事件利空）保留。T+1 本就当日不可卖，冷却主要消噪。
+        bought_today = str(meta.get("buy_date") or "")[:10] == str(today)[:10]
         reasons: list[str] = []
-        # 时间止损：持有过久强制复核
+        # 时间止损：持有过久强制复核（当日买入冷却期内不触发）
         days = compute_hold_days(meta.get("buy_date"), today)
-        if days >= time_stop:
+        if not bought_today and days >= time_stop:
             reasons.append(f"持有 {days} 交易日强制复核")
         # 成本止损
         avg_cost = meta.get("avg_cost")
@@ -82,8 +86,8 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
             dd = last / peak - 1.0
             if dd <= -trailing:
                 reasons.append(f"峰值回撤 {dd:.1%}（移动止盈线 -{trailing:.0%}）")
-        # 技术止损：跌破均线
-        if bars_lookup is not None:
+        # 技术止损：跌破均线（当日买入冷却期内不触发）
+        if not bought_today and bars_lookup is not None:
             ma = _ma(bars_lookup.get(sym), ma_period)
             if ma and last and last < ma:
                 reasons.append(f"跌破 MA{ma_period}")

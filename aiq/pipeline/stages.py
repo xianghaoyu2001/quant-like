@@ -550,16 +550,26 @@ def _rl_advise(cfg: dict, store: SqliteStore, recs: list[dict],
 
 
 def _holding_risk_sell(recs: list[dict], holdings: set[str],
-                       threshold: float = 0.25) -> list[dict]:
-    """持仓风控：ML 相对分垫底的持仓股强制给卖出建议（不依赖 LLM 裁定）。"""
+                       threshold: float = 0.25,
+                       raw_threshold: float = 0.15) -> list[dict]:
+    """持仓风控：ML 相对分垫底的持仓股强制给卖出建议（不依赖 LLM 裁定）。
+
+    双条件（防归一化漂移误杀，8-3 事故修复）：归一化分垫底 AND 原始分绝对低——
+    归一化分位随全市场分布漂移（早盘/午盘整体分变化导致 0.998→0.006 假信号），
+    原始分稳定（实测 605566 两时点原始分完全一致 0.2529）。
+    """
     out = list(recs)
     for r in out:
         if r["symbol"] in holdings and r["action"] != "sell":
             ml = r.get("ml_score")
-            if ml is not None and ml < threshold:
+            raw = r.get("raw_score")
+            if ml is not None and ml < threshold and (raw is None or raw < raw_threshold):
                 r["action"] = "sell"
                 r["confidence"] = min(r.get("confidence", 0.0), 0.3)
-                r["reasons"].append(f"持仓风控：ML 分 {ml:.2f} 垫底")
+                r["reasons"].append(
+                    f"持仓风控：ML 分 {ml:.2f} 垫底且原始分 "
+                    + (f"{raw:.3f} 低于 {raw_threshold}" if raw is not None
+                       else "低于绝对门槛"))
     return out
 
 
@@ -613,7 +623,8 @@ class AggregateStage(Stage):
             r["rl_weight"] = rl_weights.get(r["symbol"], 0.0)
         # 持仓风控：ML 相对分垫底的持仓股强制卖出建议
         recs = _holding_risk_sell(
-            recs, holdings_set, float(sig.get("sell_ml_threshold", 0.25)))
+            recs, holdings_set, float(sig.get("sell_ml_threshold", 0.25)),
+            raw_threshold=float(sig.get("sell_ml_raw_threshold", 0.15)))
         # P0-4 持仓生命周期规则（时间止损/成本止损/移动止盈/MA/事件）
         from aiq.signals.risk_rules import (apply_risk_rules,
                                             enforce_portfolio_caps)
@@ -648,10 +659,11 @@ class AggregateStage(Stage):
         now_iso = ctx.now.isoformat()
         ctx.store.executemany(
             "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, rl_weight, "
-            "final_score, action, confidence, is_candidate) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "final_score, action, confidence, is_candidate, raw_score) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             [(cycle_id, now_iso, r["symbol"], r.get("ml_score"), r.get("news_score"),
               r.get("rl_weight"), r["final_score"], r["action"], r.get("confidence"),
-              int(bool(r.get("is_candidate")))) for r in recs])
+              int(bool(r.get("is_candidate"))), r.get("raw_score")) for r in recs])
         active_recs = [r for r in recs if r["action"] in ("buy", "sell")]
         ctx.active_recs = active_recs
         ctx.n_recs = len(active_recs)
