@@ -266,6 +266,21 @@ def compute_features(asof: datetime, view: PointInTimeView,
     return df
 
 
+def _neutralize_snapshot_features(df: pd.DataFrame) -> pd.DataFrame:
+    """快照特征横截面中性化（8-3 横跳治本）：f_change_pct_today/f_turnover_today
+    减当日全市场均值——模型输出对市场整体涨跌敏感导致原始分分布随时段漂移，
+    相对分位随之剧变（实测 605566 两时点原始分 0.2529 不变但归一化 0.998→0.006）。
+    中性化后模型学的是相对市场的强弱而非市场整体状态，跨时段稳定。
+    注意：训练与实盘同一实现（防实现偏斜），需重训后生效。"""
+    if df.empty:
+        return df
+    for col in ("f_change_pct_today", "f_turnover_today"):
+        if col in df.columns:
+            m = df.groupby("date")[col].transform("mean")
+            df[col] = (df[col] - m).astype("float32")
+    return df
+
+
 def _to_float32(df: pd.DataFrame) -> pd.DataFrame:
     """数值列统一转 float32（大表内存减半；symbol/date 等非数值列不动）。"""
     if df.empty:
