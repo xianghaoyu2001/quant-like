@@ -1,0 +1,67 @@
+"""回测/回放共享的数据准备（P 重写：消除 backtest.py 与 replay.py 两套复制）。
+
+同一份 加载→特征 逻辑供两处调用，保证 benchmark 注入、指数相对收益列、
+市场状态列在生产、回测、回放三条路径完全一致（训练/推理列集漂移的根因治理）。
+"""
+
+from __future__ import annotations
+
+import logging
+
+import pandas as pd
+
+from aiq.data.industry import load_industry_map
+from aiq.features.pipeline import (build_market_state, compute_features_bulk,
+                                   load_sentiment_by_date)
+from aiq.pipeline.backtest import _load_bars
+
+log = logging.getLogger(__name__)
+
+
+def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
+                    tag: str, prog=None, include_benchmark: bool = True) -> dict:
+    """加载行情/基本面/指数并生成特征（预热 200 天，特征 MIN_BARS=65）。
+
+    include_benchmark=True 时把 cfg.backtest.benchmark（默认 000300）注入 bars
+    白名单——指数不在 instrument 表，不注入则 f_rel_ret_5/20/60 列缺失，
+    训练带指数列的模型在预测时 KeyError（audit HIGH bug，原 replay 路径残留）。
+
+    返回 dict: bars_by_symbol / fund_by_symbol / index_bars / features /
+    sentiment_by_date / market_state。
+    """
+    warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
+    symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
+    if include_benchmark:
+        bench = str(cfg.get("backtest", {}).get("benchmark", "000300"))
+        # 000300 固定加入：回测基准与 regime 分段依赖（原基准 000688 是撞码个股）
+        symbols = list(dict.fromkeys([*symbols, bench, "000300"]))
+    bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
+    if prog:
+        prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
+    fund_by_symbol: dict[str, pd.DataFrame] = {}
+    for sym in bars_by_symbol:
+        f = pd.DataFrame(store.query(
+            "SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
+        if not f.empty:
+            fund_by_symbol[sym] = f
+    idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
+    index_bars = None
+    if len(idx_rows) >= 100:
+        index_bars = pd.DataFrame(idx_rows)
+        index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
+    sentiment_by_date = load_sentiment_by_date(store)
+    market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
+                                      sentiment_by_date=sentiment_by_date)
+    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, tag,
+                                     index_bars=index_bars,
+                                     industry_map=load_industry_map(store),
+                                     sentiment_by_date=sentiment_by_date,
+                                     market_state_by_date=market_state)
+    if features.empty:
+        raise RuntimeError(f"特征表为空，无法{tag}")
+    features = features[features["date"].astype(str) >= start]
+    if prog:
+        prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
+    return {"bars_by_symbol": bars_by_symbol, "fund_by_symbol": fund_by_symbol,
+            "index_bars": index_bars, "features": features,
+            "sentiment_by_date": sentiment_by_date, "market_state": market_state}
