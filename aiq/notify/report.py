@@ -63,9 +63,7 @@ def _model_scores(store) -> dict[str, float]:
 
 
 def _dynamic_trail(pnl_pct: float) -> float:
-    """动态止盈线（浮盈越厚越紧，与 risk_rules 同口径）。
-    P2（2026-08-06）：止盈线下限 = 成本（调用处 clamp）——浮盈薄时原公式
-    trail 大于浮盈 → 止盈线穿成本 = "止盈"卖亏（001309：355 < 成本 363）。"""
+    """动态止盈线（浮盈越厚越紧，与 risk_rules 同口径）。"""
     return max(0.05, 0.10 * (1.0 - min(max(pnl_pct, 0.0), 0.4)))
 
 
@@ -114,7 +112,7 @@ def build_holdings_report(store, cfg: dict, *, title: str | None = None,
         dd = (px / peak - 1) * 100 if peak else 0.0
         mv += qty * px
         trail = _dynamic_trail(pnl_pct / 100)
-        tp = max(peak * (1 - trail), cost)  # P2：止盈线不低于成本（保本底线）
+        tp = peak * (1 - trail)
         sl = cost * 0.92
         days = 0
         if p.get("buy_date"):

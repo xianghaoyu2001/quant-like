@@ -25,7 +25,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 
 
-def _dropna_cols(df: pd.DataFrame) -> list[str]:
+def dropna_cols(df: pd.DataFrame) -> list[str]:
     """按样本量>阈值筛选特征列（避免全空列）。
 
     情绪事件类列（f_zt_*/f_lhb_*，覆盖率天然低——龙虎榜每天仅 ~30 只/全市场，
@@ -86,13 +86,10 @@ def _monotone_constraints(cols: list[str], caps: bool, monotone_cols: list[str] 
 
 
 def _gpu_available() -> bool:
-    """XGBoost GPU 是否可用（wheel 带 CUDA + 设备可达）。"""
+    """XGBoost GPU 是否可用（wheel 带 CUDA 编译即可，device=cuda 运行时再兜底）。"""
     try:
         import xgboost as _xgb
-        if not _xgb.build_info().get("USE_CUDA"):
-            return False
-        import xgboost.core as _core
-        return _core._pyxglib if hasattr(_core, "_pyxglib") else True
+        return bool(_xgb.build_info().get("USE_CUDA", False))
     except Exception:  # noqa: BLE001
         return False
 
@@ -144,7 +141,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           calibrate: bool = False,
           monotone_cols: list[str] | None = None,
           monotone_caps: bool = False,
-          engine: str = "auto") -> ModelArtifact:
+          engine: str = "auto",
+          industry_map: dict[str, str] | None = None) -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -169,14 +167,28 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     sort_keys = [c for c in rank_group_cols if c in train_df.columns]
     train_df = train_df.sort_values(sort_keys).reset_index(drop=True)
     valid_df = valid_df.sort_values(sort_keys).reset_index(drop=True)
-    cols = _dropna_cols(train_df)
-    train_x = train_df[cols]
-    valid_x = valid_df[cols]
+    cols = dropna_cols(train_df)
+    # P：入口强制 float32——上游任一列升成 float64 时，sklearn 会把整表升为
+    # float64（420 万行 × 90 列 = 2.8GB 一次分配），大表直接 OOM（8-3 重训事故）
+    train_x = train_df[cols].astype("float32")
+    valid_x = valid_df[cols].astype("float32")
 
     # 缩放器只在训练集 fit（防泄漏）
+    # P（2026-08-04 三路审计 H3）：类别列 f_industry_code 不进 scaler——中心化
+    # 产生负值，LGB categorical 收到负值转 NaN（训练日志反复出现
+    # "Met negative value in categorical features"），行业特征被静默丢弃。
+    scaler_cols = [c for c in cols if c != "f_industry_code"]
+    # P（2026-08-07 性能）：分块 partial_fit——StandardScaler.fit 内部把全矩阵
+    # 转 float64 副本（4.6M×89 = 3GB），本机 16GB 训练 OOM 的直接崩溃点
+    # （两次重训均死在 sklearn _incremental_mean_and_var）。分块后单块峰值
+    # ~0.7GB，统计结果与整表 fit 一致（incremental Welford 累积）。
     scaler = StandardScaler()
-    train_x = pd.DataFrame(scaler.fit_transform(train_x), columns=cols, index=train_df.index)
-    valid_x = pd.DataFrame(scaler.transform(valid_x), columns=cols, index=valid_df.index)
+    _CHUNK = 1_000_000
+    _sc = train_x[scaler_cols]
+    for _i in range(0, len(_sc), _CHUNK):
+        scaler.partial_fit(_sc.iloc[_i:_i + _CHUNK])
+    train_x[scaler_cols] = scaler.transform(_sc)
+    valid_x[scaler_cols] = scaler.transform(valid_x[scaler_cols])
     # 大表内存：float32（特征已 float32，scaler 输出 float64 会翻倍）
     train_x = train_x.astype("float32")
     valid_x = valid_x.astype("float32")
@@ -203,7 +215,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         y_train = train_df[target_col].astype(float)
         y_valid = valid_df[target_col].astype(float)
 
-    # 情绪事件类列缺失=无事件：fill 0（与 _dropna_cols 的 1% 阈值配套）
+    # 情绪事件类列缺失=无事件：fill 0（与 dropna_cols 的 1% 阈值配套）
     fillers = {}
     for c in cols:
         if train_x[c].isna().any():
@@ -214,7 +226,28 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     train_x = _fill(train_x, cols, fillers)
     valid_x = _fill(valid_x, cols, fillers)
 
-    fit_extra = {"categorical_feature": categorical_feature} if categorical_feature else {}
+    # P（2026-08-07 融合重写）：类别列不再用 categorical_feature 列名/索引参数——
+    # lightgbm 4.7 sklearn API 传列名被静默忽略（实证 booster.categorical_feature=None）
+    # → f_industry_code 整数值编码被当数值列学（行业名排序伪信号，新模型 13.3% 第一
+    # 重要性、OOS 失效的根因）。改用 category dtype + 显式 categories（训练全集编码），
+    # LGB 自动识别；推理侧同口径 cast（见 predict），codes 恒与训练一致。
+    cat_cols_ = [c for c in (categorical_feature or []) if c in cols]
+    cat_categories: dict[str, list] = {}
+    if cat_cols_:
+        for _c in cat_cols_:
+            if _c == "f_industry_code" and industry_map:
+                # P（2026-08-08）：类别全集 = 行业映射全集编码（0..n 含 unknown）
+                # ——不是训练样本唯一值！推理侧用固化 map 重算编码（见 predict），
+                # 值域覆盖训练窗口未出现的行业（新上市行业）；若 categories 只取
+                # 训练样本唯一值，推理出现训练未见类别 → LGB 报
+                # 'categorical_feature do not match'（140553 实证）。
+                _uniq = list(range(len(set(industry_map.values())) + 1))
+            else:
+                _uniq = sorted(set(train_x[_c].dropna().astype(int).tolist()))
+            if _uniq:
+                cat_categories[_c] = _uniq
+
+    fit_extra = {}
     # P1 单调约束
     mc = _monotone_constraints(cols, monotone_caps, monotone_cols)
     if mc:
@@ -233,23 +266,44 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         import xgboost as _xgb
         logger.info("ML 引擎: XGBoost (device=%s, ranker=%s)", xgb_device, use_ranker)
 
-    def _fit_one(p: dict, seed: int):
-        """训练单个模型（lgb 或 xgb），返回 (model, pred_valid)。"""
+    def _fit_one(p: dict, seed: int, force_lgb: bool = False):
+        """训练单个模型（lgb 或 xgb），返回 (model, pred_valid)。
+
+        force_lgb=True 时强制走 LightGBM 分支（blend 模式主循环用）：
+        blend 应集成 LGB+XGB 两个异质引擎，此前 use_xgb 对 blend 也为真，
+        主循环与集成分支各训了一组 XGB，实际是 XGB+XGB（无多样性、耗时双倍）。
+        """
         p = dict(p)
         p["seed"] = seed
-        if use_xgb:
+        if use_xgb and not force_lgb:
             xp = _xgb_params_from_lgb(p, cols)
             if xgb_device == "cuda":
                 xp["device"] = "cuda"
+            # P（2026-08-07）：xgboost 3.x 移除 fit() 的 early_stopping_rounds/
+            # callbacks 参数（此前每折报 TypeError → blend 永远回退纯 LGB，
+            # 双引擎失效）；早停只能走构造函数（XGBModel.__init__ 保留该参数）
+            xp["early_stopping_rounds"] = early_stop
             model = _make_xgb_model(use_ranker, xp, seed)
+            # P（审计 M1/M3）：XGB 补早停——旧实现 1000 棵全量训练（过拟合），
+            # 且早停用 NDCG@1（弱区分下噪声度量）；改为 rank IC 选模
             if use_ranker:
                 model.fit(train_x, y_train, group=groups_train,
-                          eval_set=[(valid_x, y_valid)], eval_group=[groups_valid])
+                          eval_set=[(valid_x, y_valid)], eval_group=[groups_valid],
+                          verbose=False)
             else:
                 model.fit(train_x, y_train,
                           eval_set=[(valid_x, y_valid)], verbose=False)
             return model, model.predict(valid_x)
-        # LightGBM
+        # LightGBM（类别列 category dtype；XGB 分支在上方用 float train_x 不变）
+        tl, vl = train_x, valid_x
+        if cat_cols_:
+            tl = train_x.copy()
+            vl = valid_x.copy()
+            for _c in cat_cols_:
+                _cats = cat_categories.get(_c)
+                if _cats:
+                    tl[_c] = tl[_c].astype(pd.CategoricalDtype(categories=_cats))
+                    vl[_c] = vl[_c].astype(pd.CategoricalDtype(categories=_cats))
         if use_ranker:
             model = lgb.LGBMRanker(
                 n_estimators=n_estimators, objective="lambdarank", verbose=-1,
@@ -259,39 +313,52 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                 n_estimators=n_estimators, objective="regression", verbose=-1,
                 early_stopping_rounds=early_stop, **p)
         if use_ranker:
-            model.fit(train_x, y_train, group=groups_train,
-                      eval_X=valid_x, eval_y=y_valid, eval_group=[groups_valid],
-                      eval_metric="ndcg",
+            # P（审计 M1）：早停/选模指标改截面 rank IC——NDCG@1 在按
+            # (date,board) 分组、组内 ~1700 只的弱区分下只关心"当日第一名是否
+            # 排对"，纯噪声度量（193622 best_iteration=4 实证）；IC 与优化
+            # 目标同向且可解释。sklearn 包装器 eval_metric callable 签名
+            # (y_true, y_pred)。
+            def _ic_feval(y_true, y_pred):
+                if len(y_pred) < 20 or np.std(y_pred) < 1e-12:
+                    return "rank_ic", 0.0, True
+                _ic, _ = spearmanr(y_pred, y_true)
+                return "rank_ic", float(_ic), True
+            model.fit(tl, y_train, group=groups_train,
+                      eval_X=vl, eval_y=y_valid, eval_group=[groups_valid],
+                      eval_metric=_ic_feval,
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
         else:
-            model.fit(train_x, y_train, eval_X=valid_x, eval_y=y_valid,
+            model.fit(tl, y_train, eval_X=vl, eval_y=y_valid,
                       eval_metric="mae",
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
-        return model, model.predict(valid_x)
+        return model, model.predict(vl)
 
     models: list = []
     pred_avg: np.ndarray | None = None
+    # blend 模式主循环训 LightGBM（force_lgb），XGB 由 blend 分支单独训一组
+    _force_lgb = engine == "blend"
     for si in range(n_seeds):
-        model, pred = _fit_one(params, base_seed + si)
+        model, pred = _fit_one(params, base_seed + si, force_lgb=_force_lgb)
         models.append(model)
         pred_avg = pred if pred_avg is None else pred_avg + pred
-    # blend 模式：同时训练 XGBoost（GPU 若可用），推理取两引擎均值（结合 LGB+XGB）
+    # blend 模式：主循环已训 LightGBM，此处训一组 XGBoost（GPU 若可用），
+    # 推理取两引擎均值（LGB+XGB 异质集成）
     xgb_model = None
     _lgb_avg = pred_avg / n_seeds
     if engine == "blend":
         try:
-            xb = _xgb_params_from_lgb(params, cols)
-            if _gpu_available():
-                xb["device"] = "cuda"
-            bpred = None
-            xm_final = None
-            for si in range(n_seeds):
-                xm, xp = _fit_one({**params, "seed": base_seed + si}, base_seed + si)
-                xm_final = xm
-                bpred = xp if bpred is None else bpred + xp
-            xgb_model = xm_final
-            pred_avg = (_lgb_avg + bpred / n_seeds) / 2.0
-            logger.info("blend: LightGBM + XGBoost 集成完成（n_seeds=%d）", n_seeds)
+            # P（审计 M3）：①XGB 固定单 seed——旧实现 n_seeds 个 XGB 验证取
+            # 均值但只保存最后一颗（部署组成≠验证组成，注册 IC 高估线上）；
+            # 单 seed 使验证/部署一致且省 2/3 算力；②两引擎分数各自 rank-
+            # normalize 再平均——裸分尺度语义不同（LGB 线性 gain vs XGB 指数
+            # gain），算术平均被大尺度引擎主导（08-04 全市场 median -0.46 负偏伪影）。
+            from scipy.stats import rankdata as _rankdata
+            xm, xp = _fit_one({**params, "seed": base_seed}, base_seed)
+            xgb_model = xm
+            _lgb_n = _rankdata(_lgb_avg) / len(_lgb_avg)
+            _xgb_n = _rankdata(xp) / len(xp)
+            pred_avg = (_lgb_n + _xgb_n) / 2.0
+            logger.info("blend: LightGBM + XGBoost 集成完成（rank-normalize, XGB 单 seed）")
         except Exception as e:  # noqa: BLE001
             logger.warning("blend XGBoost 训练失败（回退纯 LGB）: %s", e)
             xgb_model = None
@@ -336,8 +403,14 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "n_seeds": n_seeds,
                      "engine": "blend" if xgb_model is not None else (
                          "xgboost" if use_xgb else "lightgbm")}
-    if hasattr(models[0], "best_iteration_"):
-        metrics["best_iteration"] = int(models[0].best_iteration_)
+    # P（2026-08-07 HuntMlFeat）：XGBoost sklearn 属性名是 best_iteration（无
+    # 尾下划线，3.x），LightGBM 是 best_iteration_——原只查 LGB 名导致纯 XGB
+    # 引擎下 min_best_iteration 质量门静默失效（低迭代轮数模型照样注册）
+    _bi = getattr(models[0], "best_iteration_", None)
+    if _bi is None:
+        _bi = getattr(models[0], "best_iteration", None)
+    if _bi is not None:
+        metrics["best_iteration"] = int(_bi)
 
     # 二分类 AUC（在标签可用时）
     mask = valid_df[label_col].notna()
@@ -348,17 +421,36 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         except ValueError as e:
             logger.warning("AUC 计算失败（可能单类）: %s", e)
 
-    # P1 OOS 概率校准（isotonic）：分数 → P(买入后正收益)
+    # ---- P1 OOS 概率校准（重写，P）：校准器有效性由训练侧结构性保证 ----
+    # 旧实现（已废弃）：拟合后无条件保存、推理侧无条件应用 + 运行时退化检测
+    # 回退——坏校准器照样进 artifact，推理每次都要"检测兜底"，是补丁式演化。
+    # 根因：isotonic 在弱信号/标签不平衡下退化为常数映射（212932 模型实测
+    # 全市场同分 0.253=正样本率），区分度被抹平。
+    # 重写：拟合后必须同时通过两个门槛才保存 calibrator：
+    #   ① 输出非退化（唯一值 >= 50）
+    #   ② 与原始分高度单调（Spearman >= 0.95，保证"分数越高概率越高"语义）
+    # 不通过 → 不保存（artifact 里 calibrator=None），推理侧直接应用、零兜底。
     calibrator = None
     if calibrate:
         try:
             from sklearn.isotonic import IsotonicRegression
+            from scipy.stats import spearmanr as _sp
             cmask = valid_df[label_col].notna()
             if int(cmask.sum()) >= 50:
                 cal = IsotonicRegression(out_of_bounds="clip")
                 cal.fit(pred_avg[cmask], valid_df.loc[cmask, label_col].astype(float))
-                calibrator = cal
-                metrics["calibrated"] = True
+                _c = cal.predict(pred_avg[cmask])
+                _uniq = int(len(np.unique(np.round(_c, 6))))
+                _mono, _ = _sp(_c, pred_avg[cmask])
+                if _uniq >= 50 and (not np.isnan(_mono)) and _mono >= 0.95:
+                    calibrator = cal
+                    metrics["calibrated"] = True
+                else:
+                    metrics["calibrated"] = False
+                    metrics["calibrate_reject_reason"] = (
+                        f"未通过有效性门槛：唯一值{_uniq}(<50) 或 "
+                        f"单调性Spearman={float(_mono):.3f}(<0.95)")
+                    logger.warning("校准器不保存（%s）", metrics["calibrate_reject_reason"])
             else:
                 metrics["calibrated"] = False
         except Exception as e:  # noqa: BLE001
@@ -367,17 +459,38 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
 
     if save_artifact:
         model_dir.mkdir(parents=True, exist_ok=True)
+        # P：XGB 模型与主模型分离存储（lgb_<ver>_xgb.joblib）——推理端
+        # xgboost 库/DLL 缺失时只丢失 blend 增强，回退纯 LGB 而非整体瘫痪
+        # （部署验收发现：内嵌 XGBRanker 的 artifact 反序列化失败=ML 全链路降级）
+        _xgb_path = None
+        if xgb_model is not None:
+            _xgb_path = model_dir / f"lgb_{model_version}_xgb.joblib"
+            try:
+                joblib.dump(xgb_model, _xgb_path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("XGB 模型分离保存失败（回退内嵌）: %s", e)
+                _xgb_path = None
         for si, model in enumerate(models):
             path = model_dir / (f"lgb_{model_version}.joblib" if si == 0
                                 else f"lgb_{model_version}_seed{si}.joblib")
             joblib.dump({"model": model, "cols": cols, "scaler": scaler,
+                         "scaler_cols": scaler_cols,
                          "fillers": fillers,
                          "feature_version": train_df.attrs.get("feature_version", ""),
                          "seed": si, "calibrator": calibrator if si == 0 else None,
                          "n_seeds": n_seeds,
                          "engine": "blend" if xgb_model is not None else (
                              "xgboost" if use_xgb else "lightgbm"),
-                         "xgb_model": xgb_model if si == 0 else None}, path)
+                         "cat_cols": cat_cols_,
+                         "cat_categories": cat_categories,
+                         # P（2026-08-07 HuntMlFeat #3）：industry_map 随 artifact 固化——
+                         # f_industry_code 编码按"当期 map 全集排序"生成，若训练后
+                         # instrument.industry 更新（新增行业/改名），推理侧编码整体
+                         # 错位（类别 NaN 或数值指错行业）。推理时用固化 map 重算。
+                         "industry_map": dict(industry_map) if industry_map else None,
+                         "xgb_model": None,   # 不再内嵌（分离文件 lgb_<ver>_xgb.joblib）
+                         "xgb_path": str(_xgb_path) if (si == 0 and _xgb_path) else None,
+                         } , path)
         path = model_dir / f"lgb_{model_version}.joblib"
     else:
         path = ""
@@ -387,7 +500,59 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     return ModelArtifact(model_version=model_version, path=str(path), metrics=metrics)
 
 
-_PRED_CACHE: dict = {}
+_PRED_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _load_runtime(model_path: str) -> dict:
+    """加载/缓存模型运行时件（主模型+多 seed+双引擎+校准器）。
+
+    键 = 模型文件路径 + mtime：重训后路径不变但 mtime 变 → 自动失效。
+    walk-forward 回放每个决策日调一次 predict，无缓存时每次 joblib.load
+    （~1-3s × seed 数），480 个决策日累计可达分钟级。
+    """
+    try:
+        mtime = Path(model_path).stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cached = _PRED_CACHE.get(model_path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    art = joblib.load(model_path)
+    # P：blend XGB 模型优先读分离文件（lgb_<ver>_xgb.joblib）；旧格式内嵌
+    # xgb_model 兼容；分离文件缺失/加载失败 → 回退纯 LGB（不整体瘫痪）
+    xgb_model = art.get("xgb_model")
+    xgb_path = art.get("xgb_path")
+    if xgb_model is None and xgb_path:
+        try:
+            xgb_model = joblib.load(xgb_path)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("blend XGB 模型加载失败（回退纯 LGB）: %s", e)
+            xgb_model = None
+    rt: dict = {
+        "model": art["model"], "cols": art["cols"], "scaler": art["scaler"],
+        # P（2026-08-04 H3）：scaler 只作用于数值列（旧 artifact 无此字段 → 全列，向后兼容）
+        "scaler_cols": art.get("scaler_cols") or list(art["cols"]),
+        "fillers": art["fillers"], "calibrator": art.get("calibrator"),
+        "engine": str(art.get("engine", "lightgbm")),
+        "xgb_model": xgb_model, "n_seeds": int(art.get("n_seeds", 1) or 1),
+        "seed_models": [],
+        # P（2026-08-07）：类别列元数据（旧 artifact 无 → 空，保持数值行为兼容）
+        "cat_cols": list(art.get("cat_cols") or []),
+        "cat_categories": art.get("cat_categories") or {},
+    }
+    base = Path(model_path)
+    for si in range(1, rt["n_seeds"]):
+        sp = base.with_name(f"{base.stem}_seed{si}.joblib")
+        if not sp.exists():
+            continue
+        try:
+            rt["seed_models"].append(joblib.load(sp)["model"])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("seed %d 模型加载失败（跳过该 seed）: %s", si, e)
+    if len(_PRED_CACHE) >= 8:
+        _PRED_CACHE.clear()
+    _PRED_CACHE[model_path] = (mtime, rt)
+    return rt
 
 
 def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
@@ -396,47 +561,106 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     多 seed 集成（P1）：主 artifact 同目录存在 lgb_<ver>_seed*.joblib 时
     加载全部取均值；artifact 带校准器时输出映射为买入概率。
     列容错：模型训练列集与输入列集取交集，缺失列警告跳过。
+    模型文件缓存：_load_runtime 按 (path, mtime) 缓存，重训自动失效。
     """
     model_path = str(model_path)
-    art = joblib.load(model_path)
-    model, cols, scaler, fillers = art["model"], art["cols"], art["scaler"], art["fillers"]
+    rt = _load_runtime(model_path)
+    model, cols, scaler, fillers = (rt["model"], rt["cols"], rt["scaler"],
+                                    rt["fillers"])
     missing = [c for c in cols if c not in features.columns]
     if missing:
-        logger.warning("模型需要但输入缺失 %d 列（已跳过）: %s", len(missing),
-                       ",".join(missing[:10]))
-        cols = [c for c in cols if c in features.columns]
-    x = features[cols]
-    x = pd.DataFrame(scaler.transform(x), columns=cols, index=features.index).astype("float32")
+        # P：缺失列先以 NaN 建列，缩放后按训练填充值补全（HuntMlFeat：填充值
+        # 是缩放后空间统计量，先填会被 scaler 二次标准化 → 全行系统偏移）
+        logger.warning("模型需要但输入缺失 %d 列（缩放后用训练填充值补全）: %s",
+                       len(missing), ",".join(missing[:10]))
+        for _c in missing:
+            features[_c] = np.nan
+    x = features[cols].astype("float32")
+    # P（2026-08-07 HuntMlFeat #3）：推理用 artifact 固化的 industry_map 重算
+    # f_industry_code——当期 map 可能已变化（新增行业/改名），编码错位会让
+    # 行业特征静默失效（H3 修复的残留风险）。旧 artifact 无 map → 保持输入值。
+    _im = rt.get("industry_map")
+    if _im and "symbol" in features.columns and "f_industry_code" in x.columns:
+        try:
+            _uniq = sorted(set(_im.values()))
+            _codes = {n: i for i, n in enumerate(_uniq)}
+            _unk = len(_uniq)
+            _ind = features["symbol"].astype(str).map(_im).fillna("未知")
+            x["f_industry_code"] = _ind.map(
+                lambda s: _codes.get(s, _unk)).astype("float32")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("行业编码重算失败（保留输入值）: %s", _e)
+    # P（2026-08-04 H3）：scaler 只 transform 数值列——类别列（f_industry_code）
+    # 原样进模型（LGB categorical 需要非负整数 code；中心化负值会被转 NaN）
+    _sc = rt["scaler_cols"]
+    if _sc:
+        x[_sc] = scaler.transform(x[_sc]).astype("float32")
     x = _fill(x, cols, fillers)
 
-    n_seeds = int(art.get("n_seeds", 1) or 1)
-    base = Path(model_path)
-    engine = str(art.get("engine", "lightgbm"))
-    pred = model.predict(x)
-    if n_seeds > 1:
-        for si in range(1, n_seeds):
-            sp = base.with_name(f"{base.stem}_seed{si}.joblib")
-            if not sp.exists():
-                continue
-            try:
-                sart = joblib.load(sp)
-                pred = pred + sart["model"].predict(x)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("seed %d 模型加载/预测失败（跳过该 seed）: %s", si, e)
+    n_seeds = rt["n_seeds"]
+    # 类别列 cast 成与训练相同的 category dtype（显式 categories → codes 恒一致）；
+    # XGB 副引擎不用 category（保持 float x 原样）。
+    x_cat = x
+    if rt["cat_cols"]:
+        x_cat = x.copy()
+        for _c in rt["cat_cols"]:
+            _cats = rt["cat_categories"].get(_c)
+            if _c in x_cat.columns and _cats:
+                x_cat[_c] = x_cat[_c].astype(pd.CategoricalDtype(categories=_cats))
+    pred = model.predict(x_cat)
+    if rt["seed_models"]:
+        for sm in rt["seed_models"]:
+            pred = pred + sm.predict(x_cat)
         pred = pred / n_seeds
-    # 双引擎集成（blend）：XGBoost 分数与 LightGBM 平均（P：结合 LGB+XGB）
-    xm = art.get("xgb_model")
+    # 双引擎集成（blend）：XGBoost 分数与 LightGBM 平均（修复后=真 LGB+XGB）
+    xm = rt["xgb_model"]
+    _blend_ok = False
     if xm is not None:
         try:
-            pred = (pred + xm.predict(x)) / 2.0
+            # P（审计 M3）：两引擎分数各自 rank-normalize 再平均（与训练一致）——
+            # 裸分尺度语义不同（LGB 线性 vs XGB 指数 gain），算术平均被主导
+            from scipy.stats import rankdata as _rd
+            _l = _rd(pred) / len(pred)
+            _x = _rd(xm.predict(x)) / len(x)
+            pred = (_l + _x) / 2.0
+            _blend_ok = True
         except Exception as e:  # noqa: BLE001
             logger.warning("blend XGBoost 推理失败（回退纯 LGB）: %s", e)
     out = pd.Series(pred, index=features.index)
-    # P1 概率校准（isotonic）
-    cal = art.get("calibrator")
-    if cal is not None:
+    # P1 概率校准（isotonic）——校准器有效性由训练侧结构性保证
+    # （不通过门槛则不保存，见 train 校准段），此处直接应用、零运行时兜底。
+    # P（2026-08-07 HuntMlFeat）：blend 双引擎推理失败回退纯 LGB 时跳过校准——
+    # 校准器拟合于 rank-normalize 双引擎均值（量纲 [0,1]），对 LGB 原始分
+    # （±0.05）裁剪会把输出退化为近似常数。注意：判断基于"blend artifact 且
+    # 副引擎存在"而非 engine 标签——回退时 artifact engine 被标为 xgboost，
+    # 用标签判断会漏放；训练时 XGB 腿就失败的 blend artifact（xgb_model=None）
+    # 校准器拟合于 LGB 分，推理回退同样适用（保持校准）。
+    cal = rt["calibrator"]
+    _blend_artifact = (rt["engine"] == "blend" and rt["xgb_model"] is not None)
+    if cal is not None and (not _blend_artifact or _blend_ok):
         try:
-            out = pd.Series(cal.predict(pred), index=features.index)
+            pred = cal.predict(pred)
         except Exception as e:  # noqa: BLE001
             logger.warning("校准器应用失败（回退原始分）: %s", e)
+    out = pd.Series(pred, index=features.index)
     return out
+
+
+def predict_ensemble(model_paths: list[str], features: pd.DataFrame) -> pd.Series:
+    """多模型集成预测：各模型输出横截面 rank-normalize 后平均。
+
+    P（2026-08-07 混合推理）：不同模型（训练窗口/特征状态不同）裸分尺度不同，
+    直接平均会被大尺度模型主导——与 blend 双引擎同款 rankdata 处理（与训练侧
+    M3 审计一致的语义）。单模型时直接走 predict。
+    """
+    from scipy.stats import rankdata as _rd
+    if not model_paths:
+        return pd.Series(dtype=float)
+    if len(model_paths) == 1:
+        return predict(model_paths[0], features)
+    total = None
+    for _p in model_paths:
+        _s = predict(_p, features)
+        _r = _rd(_s) / len(_s)
+        total = _r if total is None else total + _r
+    return pd.Series(total / len(model_paths), index=features.index)

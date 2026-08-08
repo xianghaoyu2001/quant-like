@@ -34,6 +34,9 @@ def _fake_channel(pushed: list, monkeypatch) -> None:
 
 def test_close_summary_enhanced(tmp_path, monkeypatch):
     """收盘总结包含今日盈亏/累计收益（mock 微信通道）。"""
+    # P（2026-08-08）：mock 交易日历——close_summary 用真实 tz_now 判断，
+    # 周末/节假日跑测试会直接 return（非交易日），测试不得依赖当天为交易日
+    monkeypatch.setattr("aiq.common.calendar.is_trade_date", lambda d: True)
     db = SqliteStore(tmp_path / "test.db")
     yesterday = (now() - timedelta(days=1)).isoformat()
     db.execute(
@@ -53,6 +56,7 @@ def test_close_summary_enhanced(tmp_path, monkeypatch):
 
 def test_close_summary_no_history(tmp_path, monkeypatch):
     """无权益历史时按初始资金计算，不抛异常。"""
+    monkeypatch.setattr("aiq.common.calendar.is_trade_date", lambda d: True)
     pushed = []
     _fake_channel(pushed, monkeypatch)
     monkeypatch.setattr(jobs, "load_config", lambda: _cfg(tmp_path))

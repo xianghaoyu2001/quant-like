@@ -105,7 +105,19 @@ class WeixinChannel:
         """持久化最近入站会话（context_token + 发件人）。chat_id 变化时同步 .env。
 
         tmp + os.replace 原子写（P2-4）：避免并发读到半写文件。
+
+        P（2026-08-07 HuntSignals 修复）：白名单检查前移到写缓存**之前**——
+        原实现先无条件写缓存（send_message 的 to_id 优先读缓存 chat_id），
+        陌生人发消息即覆盖缓存为陌生会话、后续推送全部劫持，白名单只拦 .env
+        改写形同虚设。仅当已绑定为空（首次绑定）或 chat_id 与既有绑定一致
+        （正常刷新）才接受；陌生人消息只记录日志、不写任何状态。
         """
+        if chat_id and chat_id != (self.chat_id or ""):
+            if self.chat_id:
+                logger.warning("拒绝未授权 chat_id 劫持推送目标: %s（已绑定=%s）",
+                               chat_id, self.chat_id)
+                return
+            self.chat_id = chat_id
         try:
             self.context_file.parent.mkdir(parents=True, exist_ok=True)
             data = {"context_token": context_token,

@@ -113,6 +113,16 @@ def load_config() -> dict[str, Any]:
         with CONFIG_PATH.open(encoding="utf-8") as f:
             user_cfg = yaml.safe_load(f) or {}
         cfg = _deep_merge(cfg, user_cfg)
+    # P（2026-08-04 审计 Deploy）：schema 默认兜底在 yaml 之上——旧实现 _DEFAULTS
+    # 的过时值（rl.lambda_turnover=0.3 vs schema 0.05、backtest.benchmark=000688
+    # 撞码个股 vs schema 000300）在 yaml 缺键时压过 schema 默认。合并顺序改为
+    # _DEFAULTS → yaml → schema 默认（yaml 显式值仍优先）。
+    try:
+        from aiq.config_schema import AppConfig
+        schema_defaults = AppConfig().model_dump()
+        cfg = _deep_merge(schema_defaults, cfg)
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("schema 默认兜底失败（用旧合并）: %s", _e)
     # P0-5：pydantic schema 校验（未知 key 警告、类型/值错误启动即报错）
     try:
         from aiq.config_schema import validate_config

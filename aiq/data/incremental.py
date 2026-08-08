@@ -36,11 +36,14 @@ def prune_snapshots(store: SqliteStore, retention_days: int = 5) -> int:
             "FROM realtime_snapshot WHERE substr(ts,1,10)<?", (cutoff,))
         if rows:
             df = pd.DataFrame(rows)
+            # P（2026-08-07 HuntDataExec）：volume/amount 是当日累计值（东财 f5/f6），
+            # 求和会把日量放大 N 倍（30 分钟周期约 16 倍）——改取 last（收盘快照
+            # 的累计值即当日总量）
             agg = (df.groupby(["d", "symbol"]).agg(
                 open=("price", "first"), high=("price", "max"),
                 low=("price", "min"), close=("price", "last"),
-                avg_price=("price", "mean"), volume=("volume", "sum"),
-                amount=("amount", "sum"), n_snapshots=("price", "size"))
+                avg_price=("price", "mean"), volume=("volume", "last"),
+                amount=("amount", "last"), n_snapshots=("price", "size"))
                 .reset_index().rename(columns={"d": "trade_date"}))
             store.executemany(
                 "INSERT OR REPLACE INTO snapshot_daily_agg("
@@ -85,7 +88,9 @@ def _fetch_realtime_valuation() -> dict[str, dict]:
         sym = str(r.get("symbol", "")).zfill(6)
         out[sym] = {
             "pe": r.get("pe"), "pb": r.get("pb"),
-            "market_cap": r.get("market_cap"), "total_cap": r.get("float_cap"),
+            # P（2026-08-07 HuntDataExec）：total_cap 语义=总市值，原写 float_cap
+            # （f21 流通市值）→ 流通市值冒充总市值沉淀脏数据
+            "market_cap": r.get("market_cap"), "total_cap": r.get("market_cap"),
             "turnover_rate": r.get("turnover_rate"),
         }
     return out
@@ -114,8 +119,9 @@ def _normalize_bars(df: pd.DataFrame) -> pd.DataFrame:
                           == pd.to_numeric(g.get("close"), errors="coerce"))
             susp = (vol.isna() | (vol <= 0)) & same_price
             out.loc[g.index, "suspended"] = susp.astype(int)
-    out.loc[out["trade_date"] == out.groupby("symbol")["trade_date"].transform("min"),
-           ["limit_up", "limit_down"]] = None
+    # P（2026-08-04 审计 DL#2）：删除"窗口首根清空 limit_up/down"——增量更新时
+    # 窗口首根=库中已有交易日（upsert REPLACE 覆盖），显式置 NULL 会覆盖已有
+    # 正确值（库内实测 10334 行）；真正的首根（无前收盘）推导值天然为 NaN。
     return out
 
 
@@ -146,7 +152,12 @@ def update_daily_bars(store: SqliteStore, provider: DataProvider,
             df = provider.daily_hist(sym, start, end)
             if df is None or df.empty:
                 return 0
-            store.upsert_bars(_normalize_bars(df).to_dict("records"), data_version)
+            # P（2026-08-07 HuntDataExec）：真实 source 透传——provider 各降级
+            # 分支在 df.attrs 标记；upsert 的"不同源不覆盖"防护据此生效
+            # （sina_raw 不复权数据只补缺失窗口，不覆盖前复权行）
+            source = str(df.attrs.get("source", "eastmoney")) if hasattr(df, "attrs") else "eastmoney"
+            store.upsert_bars(_normalize_bars(df).to_dict("records"), data_version,
+                              source=source)
             return len(df)
         except Exception as e:  # noqa: BLE001
             logger.warning("日线更新失败 %s: %s", sym, e)
@@ -279,6 +290,7 @@ def update_fundamentals_sina(store: SqliteStore, symbols: list[str],
     数据（披露截止日分别为 4/30、4/30、8/31、10/31）。
     """
     import akshare as ak
+    from aiq.common.timezone import now as tz_now
     import numpy as np
 
     valuation = _fetch_realtime_valuation()
@@ -323,18 +335,25 @@ def update_fundamentals_sina(store: SqliteStore, symbols: list[str],
                        "pe": None, "pb": None, "market_cap": None, "total_cap": None,
                        "turnover_rate": None, "dividend_yield": None, "data_version": data_version}
                 rows.append(row)
-            # 用东财实时估值填充 pe/pb/市值（快照成功才有值，失败保持 None）。
-            # 注意防未来函数：实时估值只填"最新报告期"行——若填到所有历史行，
-            # 历史日期的 f_pe/f_pb 会用到今天才知道的估值（audit HIGH bug）。
-            # 特征按 announce_date<=asof 取最新行，故只给最新行填值即无泄漏。
+            # P（2026-08-07 HuntDataExec 修复）：实时估值不再填"最新报告期"行——
+            # 旧实现逐日 REPLACE 改写 announce_date=报告期+lag（过去日期）的行内容，
+            # 历史 as-of 查询可见 8 月 7 日的估值 → 回测/回放未来函数泄漏。
+            # 估值改为独立行：report_date=announce_date=写入日——历史 as-of（当天
+            # 之前）不可见，实盘当日 as-of 可见；同日重复运行 REPLACE 幂等。
             val = valuation.get(sym)
-            if val and rows:
-                latest = max(rows, key=lambda x: x["report_date"])
-                latest["pe"] = val["pe"]
-                latest["pb"] = val["pb"]
-                latest["market_cap"] = val["market_cap"]
-                latest["total_cap"] = val["total_cap"]
-                latest["turnover_rate"] = val["turnover_rate"]
+            if val and (val.get("pe") is not None or val.get("pb") is not None
+                        or val.get("market_cap") is not None):
+                _today = tz_now().strftime("%Y-%m-%d")
+                rows.append({"symbol": sym, "announce_date": _today,
+                             "report_date": _today,
+                             "roe": None, "net_profit_yoy": None,
+                             "revenue_yoy": None,
+                             "pe": val.get("pe"), "pb": val.get("pb"),
+                             "market_cap": val.get("market_cap"),
+                             "total_cap": val.get("total_cap"),
+                             "turnover_rate": val.get("turnover_rate"),
+                             "dividend_yield": None,
+                             "data_version": data_version})
             if rows:
                 store.executemany(
                     "INSERT OR REPLACE INTO fundamental(symbol, announce_date, report_date, pe, pb, "
@@ -446,8 +465,12 @@ def update_instruments(store: SqliteStore, snapshot: pd.DataFrame) -> int:
         is_st = 1 if ("ST" in name or "退" in name) else 0
         rows.append((sym, name, sym[:3], None, None, is_st, "active"))
     if rows:
+        # P（2026-08-04 审计 DL#4）：UPSERT 只更新可变字段——旧实现 INSERT OR
+        # REPLACE 全行覆盖，list_date/delist_date 每次被清成 NULL（库内 5533 行
+        # 全 NULL，上市日期信息永久丢失）。
         store.executemany(
-            "INSERT OR REPLACE INTO instrument(symbol, name, board, list_date, delist_date, "
-            "is_st, status) VALUES(?,?,?,?,?,?,?)",
-            [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows])
+            "INSERT INTO instrument(symbol, name, board, is_st, status) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(symbol) DO UPDATE SET name=excluded.name, board=excluded.board, "
+            "is_st=excluded.is_st, status=excluded.status",
+            [(r[0], r[1], r[2], r[5], r[6]) for r in rows])
     return len(rows)

@@ -60,6 +60,11 @@ def main() -> int:
     n, max_w = args.top_n, float(cfg["rl"]["max_weight"])
     closes, score_by_date = pool["closes"], pool["score_by_date"]
     market_by_date = pool["market_by_date"]
+    # P（2026-08-07 HuntSignals）：协议从本窗训练模型的 obs 维度反推（原实现
+    # 拼 2n+3 维对 2n+5 模型 predict 形状报错）；mkt_ret20/vol20 与训练一致
+    # 传 None（build_obs 落 0.0，env 训练同样全零）
+    _obs_dim = int(model.observation_space.shape[0])
+    protocol = 3 if _obs_dim == 2 * n + 5 else (2 if _obs_dim == 2 * n + 3 else 1)
 
     def rl_provider(date: str, broker):
         ranked = sorted(score_by_date.get(date, {}).items(),
@@ -81,13 +86,12 @@ def main() -> int:
                 w_cur[i + 1] = hold_val.get(s, 0.0) / total
         else:
             w_cur[0] = 1.0
-        mkt = np.array([market_by_date.get(date, 0.0)], dtype=np.float32)
-        obs_parts: list = [w_cur, sc, mkt]
-        # P1-2.8 新 obs 协议（奇数维度）含横截面离散度；旧模型兼容
-        if int(model.observation_space.shape[0]) % 2 == 1:
-            cs = float(np.std([sc_ for _, sc_ in ranked])) if len(ranked) > 1 else 0.0
-            obs_parts.append(np.array([cs], dtype=np.float32))
-        obs = np.concatenate(obs_parts).astype(np.float32)
+        # P（2026-08-07 HuntSignals）：改用 inference.build_obs 单点构造——
+        # 原内联只拼 2n+3 维（缺协议 3 的 mkt_ret20/mkt_vol20），对 2n+5 模型
+        # predict 形状报错；且市场动量/波动需与推理同源（000300）
+        from aiq.rl.inference import build_obs as _build_obs
+        cs = float(np.std([sc_ for _, sc_ in ranked])) if len(ranked) > 1 else 0.0
+        obs = _build_obs(protocol, n, w_cur, sc, market_by_date.get(date, 0.0), cs)
         action, _ = model.predict(obs, deterministic=True)
         w = decode_target_weights(action, n, max_w)
         return {s: float(w[i + 1]) for i, s in enumerate(syms)}

@@ -46,6 +46,7 @@ class UniverseConfig(BaseModel):
 
 class LgbParams(BaseModel):
     n_estimators: int = 1000
+    n_jobs: int = 8          # 多线程训练（默认单线程是训练慢主因，8 核机器）
     learning_rate: float = 0.05
     num_leaves: int = 31
     min_child_samples: int = 20
@@ -60,12 +61,17 @@ class LgbParams(BaseModel):
 
 class MlConfig(BaseModel):
     label_h: int = 5
+    ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
+    min_auc: float = 0.50     # 注册质量门：auc_y_buy 下限（弱信号模型结构门槛）
+    recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     label_threshold: float = 0.03
     train_years: int = 5
     retrain_weekly: bool = True
     use_ranker: bool = True
     ic_retrain_threshold: float = 0.02
     min_bars: int = 100
+    history_min_bars: int = 800             # 长历史门槛（RL 池/回放/评估统一）
+    feature_workers: int = 0                # 特征并行进程数（0=串行；远程大内存启用）
     lgb_params: LgbParams = Field(default_factory=LgbParams)
     cv_folds: int = 4
     n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
@@ -93,6 +99,7 @@ class MlConfig(BaseModel):
 
 class LlmConfig(BaseModel):
     enabled: bool = True
+    agent_chain_enabled: bool = False   # 5 角色辩论链（2026-08-04 重写默认关：与 ML 负相关噪声否决器）
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-v4-flash"
     thinking_mode: bool = True
@@ -113,15 +120,18 @@ class RlConfig(BaseModel):
     train_window_years: int = 2
     max_weight: float = 0.3
     lambda_drawdown: float = 1.0
-    lambda_turnover: float = 0.3
+    lambda_turnover: float = 0.05  # 换手惩罚（与 fee_rate 同量纲，0.3 会把隐性成本放大两个数量级）
     lambda_cvar: float = 0.2       # CVaR 尾部损失惩罚（P1-2.8）
     lambda_tracking: float = 0.0   # 跟踪误差惩罚（0=关闭）
     fee_rate: float = 0.0013
     adjust_threshold: float = 0.05
     seed: int = 42
     train_top_n: int = 20
-    train_timesteps: int = 60_000
-    oos_min_annual_return: float = 0.0  # OOS 回放评估门槛：不达标不覆盖旧模型
+    train_timesteps: int = 300_000
+    oos_min_annual_return: float = 0.0  # OOS 回放评估门槛（5 seed 中位数）：不达标不覆盖旧模型
+    n_envs: int = 8                     # 并行环境数（向量化训练）
+    n_steps: int = 1024                 # 每环境 rollout 步数
+    start_frac: float = 0.5             # 训练环境随机起点比例（评估从 0 确定性回放）
 
 
 class SignalsConfig(BaseModel):
@@ -131,6 +141,8 @@ class SignalsConfig(BaseModel):
     buy_threshold: float = 0.65
     sell_threshold: float = 0.35
     sell_ml_threshold: float = 0.25
+    sell_ml_raw_threshold: float = 0.15   # 绝对分守卫（未校准空头输出时失效，用 quantile 替代）
+    raw_threshold_quantile: float | None = 0.3  # 持仓风控 raw 守卫改用全市场分布分位（2026-08-04：模型输出漂移自适应）   # 持仓风控绝对分守卫（8-3 双条件）
     position_frac: float = 0.05
     max_frac: float = 0.15
     dynamic_threshold: bool = True      # 动态分位阈值（top_p 分位 → buy）
@@ -138,6 +150,16 @@ class SignalsConfig(BaseModel):
     sell_bottom_quantile: float = 0.05
     rl_mode: Literal["veto", "blend", "ignore"] = "veto"  # RL 与信号融合策略
     weight_calibrate_auto: bool = True  # 月度自动校准信号权重
+    # ---- P：牛熊 regime 参数表与聚合护栏 ----
+    regime: dict[str, dict] = Field(default_factory=dict)  # bull/neutral/bear 覆盖
+    news_clamp: float = 0.3             # 新闻分对最终分贡献 clamp（防一票否决）
+    sell_buy_cooldown_hours: float = 24  # 卖出→买入冷却
+    trend_filter: bool = True           # 买入趋势过滤（close>MA20 且 MA20>MA60）
+    momentum_blend_weight: float = 0.3  # 牛市档：模型分与 f_momentum_20_60 rank 平均权重（扫描最优 0.3，0=关）
+    bear_momentum_blend_weight: float = 0.5  # 熊市档：模型主导（2024 熊市模型 IC 0.047 vs 动量 0.005）
+    neutral_momentum_blend_weight: float = 0.4  # 中性档：折中
+    max_star_frac: float = 0.3          # 科创板候选占比上限
+    bear_width_halving: bool = True     # 熊市宽度 <40% 时基础仓位减半
 
     @model_validator(mode="after")
     def _weights_sum(self) -> "SignalsConfig":
@@ -157,6 +179,7 @@ class RiskRulesConfig(BaseModel):
     event_sell_threshold: float = -0.4  # 新闻情绪 ≤ -0.4 → 立即卖出
     max_industry_frac: float = 0.25 # 单行业持仓上限（0 = 不限制）
     max_positions: int = 8          # 持仓数上限
+    circuit_breaker_drawdown: float = 0.10  # 组合峰值回撤 >10% → 减半仓（0=关闭）
 
 
 class BacktestConfig(BaseModel):
@@ -167,7 +190,7 @@ class BacktestConfig(BaseModel):
     transfer_fee_rate: float = 0.00001
     slippage: float = 0.001
     fill_on: Literal["next_open", "same_close"] = "next_open"
-    benchmark: str = "000688"
+    benchmark: str = "000300"        # 基准指数（原 000688 是国城矿业个股——代码撞车，P 修复）
     walk_forward: bool = True   # 回测用当时最新模型（防样本内偏差）
 
 

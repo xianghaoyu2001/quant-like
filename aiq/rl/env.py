@@ -27,11 +27,18 @@ class PortfolioEnv(gym.Env):
                  lambda_drawdown: float = 1.0, lambda_turnover: float = 0.3,
                  fee_rate: float = 0.0013, seed: int = 42,
                  lambda_cvar: float = 0.2, lambda_tracking: float = 0.0,
-                 dd_window: int = 60, cvar_window: int = 20):
+                 dd_window: int = 60, cvar_window: int = 20,
+        start_frac: float = 0.5,
+                 mkt_ret20: np.ndarray | None = None,
+                 mkt_vol20: np.ndarray | None = None):
         """returns: (T, n) 每只候选股日收益；scores: (T, n) 每日评分；
         market_ret: (T,) 市场收益。fee_rate: 单边交易费用率（佣金+滑点近似）。
         lambda_cvar: 尾部损失惩罚系数；lambda_tracking: 跟踪误差惩罚系数；
-        dd_window: 滚动回撤窗口；cvar_window: CVaR 样本窗口。"""
+        dd_window: 滚动回撤窗口；cvar_window: CVaR 样本窗口。
+        start_frac: >0 时 reset 从 [0, T*start_frac) 随机起点开始（向量化训练
+        样本多样性用；评估保持 start_frac=0 从 0 开始确定性回放）。
+        mkt_ret20/mkt_vol20: (T,) 市场 20 日动量/波动（牛熊 regime 观测；
+        P 重写后为必选语义——缺失传零数组即可，不再提供"兼容默认"）。"""
         super().__init__()
         self.returns = np.asarray(returns, dtype=np.float32)
         self.scores = np.asarray(scores, dtype=np.float32)
@@ -42,9 +49,14 @@ class PortfolioEnv(gym.Env):
         self.fee_rate = fee_rate
         self.dd_window = dd_window
         self.cvar_window = cvar_window
+        self.start_frac = float(start_frac)
+        self.mkt_ret20 = (np.zeros(self.T, dtype=np.float32) if mkt_ret20 is None
+                          else np.asarray(mkt_ret20, dtype=np.float32))
+        self.mkt_vol20 = (np.zeros(self.T, dtype=np.float32) if mkt_vol20 is None
+                          else np.asarray(mkt_vol20, dtype=np.float32))
 
-        n_feat = self.n + 1  # 权重(含现金) + 评分 + 市场因子 + 横截面离散度
-        obs_dim = (self.n + 1) + self.n + 2
+        n_feat = self.n + 1  # 权重(含现金) + 评分 + 市场因子 + 横截面离散度 + 市场动量/波动
+        obs_dim = (self.n + 1) + self.n + 2 + 2
         self.observation_space = spaces.Box(low=-10, high=10, shape=(obs_dim,), dtype=np.float32)
         self.action_space = spaces.Box(low=0.0, high=max_weight, shape=(self.n,), dtype=np.float32)
 
@@ -59,7 +71,12 @@ class PortfolioEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        self.t = 0
+        if self.start_frac > 0 and self.T > 10:
+            # 向量化训练：每次 reset 随机起点（避免所有并行 env 跑同一段轨迹）
+            hi = max(1, int(self.T * self.start_frac))
+            self.t = int(self.rng.integers(0, hi))
+        else:
+            self.t = 0
         self.weights = np.zeros(self.n + 1, dtype=np.float32)
         self.weights[0] = 1.0
         self.nav = 1.0
@@ -73,7 +90,10 @@ class PortfolioEnv(gym.Env):
         m = np.array([self.market[self.t] if self.t < self.T else 0.0], dtype=np.float32)
         # 横截面离散度：当日候选池评分 std（推理侧用全市场涨跌 std 代理）
         cs = float(np.std(s)) if self.t < self.T else 0.0
-        return np.concatenate([self.weights, s, m, [cs]]).astype(np.float32)
+        # 市场 20 日动量/波动（P：牛熊 regime 观测；训练=沪深300，推理同源）
+        mr = float(self.mkt_ret20[self.t]) if self.t < self.T else 0.0
+        mv = float(self.mkt_vol20[self.t]) if self.t < self.T else 0.0
+        return np.concatenate([self.weights, s, m, [cs], [mr], [mv]]).astype(np.float32)
 
     def step(self, action: np.ndarray):
         assert self.t < self.T - 1, "env 已终止"
@@ -124,9 +144,15 @@ class PortfolioEnv(gym.Env):
 def evaluate_policy(model, returns: np.ndarray, scores: np.ndarray,
                     market_ret: np.ndarray, max_weight: float,
                     fee_rate: float = 0.0013, seed: int = 42) -> dict:
-    """OOS 确定性回放评估（P1-2.8 训练门槛用）：返回净值指标。"""
+    """OOS 确定性回放评估（P1-2.8 训练门槛用）：返回净值指标。
+
+    P（2026-08-07 HuntSignals）：显式 start_frac=0——构造默认 0.5 会让评估从
+    随机起点起步：5 seed 评 5 个不同随机子段，中位数年化失真、训练门槛判定
+    不可信（自述"评估保持从 0 确定性回放"此前未生效）。
+    """
     env = PortfolioEnv(returns=returns, scores=scores, market_ret=market_ret,
-                       max_weight=max_weight, fee_rate=fee_rate, seed=seed)
+                       max_weight=max_weight, fee_rate=fee_rate, seed=seed,
+                       start_frac=0.0)
     obs, _ = env.reset()
     navs = [1.0]
     done = False

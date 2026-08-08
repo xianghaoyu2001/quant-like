@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from aiq.common.timezone import now
@@ -55,36 +56,12 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
         _wp(cfg, "backtest", phase, pct, msg, status=status, error=error)
 
     prog("准备", 5, f"回测窗口 {start} ~ {end}")
-    # 预热窗口：特征需 65 根 bar 预热（technical.MIN_BARS），往前多拉 200 天
-    warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
-    symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
-    bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
-    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
-    fund_by_symbol = {}
-    for sym in bars_by_symbol:
-        f = pd.DataFrame(store.query("SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
-        if not f.empty:
-            fund_by_symbol[sym] = f
-
-    # 必须传 index_bars（沪深300）：否则 f_rel_ret_5/20/60 列不生成，
-    # 而模型是用带 index_bars 的训练数据训练的，predict 时会 KeyError（audit HIGH bug）
-    idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
-    index_bars = None
-    if len(idx_rows) >= 100:
-        index_bars = pd.DataFrame(idx_rows)
-        index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
-    from aiq.data.industry import load_industry_map
-    from aiq.features.pipeline import _load_sentiment_by_date
-    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "bt",
-                                     index_bars=index_bars,
-                                     industry_map=load_industry_map(store),
-                                     sentiment_by_date=_load_sentiment_by_date(store))
-    if features.empty:
-        raise RuntimeError("特征表为空，无法回测")
-    # 信号只取回测窗口内（预热段不产生信号）
-    features = features[features["date"].astype(str) >= start]
-    prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
-
+    # P（重写）：数据准备单点（backtest/replay 共享 bt_data.prepare_bt_data）——
+    # 含 benchmark 注入（000300）、指数相对收益列、市场状态列的完整一致性。
+    from aiq.pipeline.bt_data import prepare_bt_data
+    prep = prepare_bt_data(store, cfg, start, end, dv, tag="bt", prog=prog)
+    bars_by_symbol, fund_by_symbol = prep["bars_by_symbol"], prep["fund_by_symbol"]
+    features, index_bars = prep["features"], prep["index_bars"]
     labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"], cfg["ml"]["label_threshold"])
     prog("标签", 40, f"标签生成 {len(labeled)} 行")
 
@@ -121,12 +98,77 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
     result = bt_engine(cfg=bt_cfg, signals=signals, bars_lookup=bars_by_symbol,
                        benchmark=bars_by_symbol.get(cfg["backtest"]["benchmark"]),
                        top_k=top_k, min_score=min_score, run_id=registry.gen_run_id())
+    # P：0 信号路径——引擎提前返回空指标；基准收益/牛熊分段仍要报告
+    # （"空仓躲过熊市 X%、踏空牛市 Y%"对照，供用户判断模型覆盖率之外的行情背景）
+    if not result.metrics:
+        b0 = bars_by_symbol.get("000300")
+        if b0 is not None and len(b0) >= 2:
+            w = b0.copy()
+            w["trade_date"] = w["trade_date"].astype(str)
+            w = w[(w["trade_date"] >= start) & (w["trade_date"] <= end)]
+            if len(w) >= 2:
+                wc = w["close"].astype(float)
+                result.metrics["benchmark_return"] = float(wc.iloc[-1] / wc.iloc[0] - 1)
+                result.metrics["n_days_window"] = int(len(w))
+                result.benchmark_curve = wc.tolist()
+                result.dates = w["trade_date"].tolist()
     prog("落库", 90, "回测结果落库")
 
     run_id = result.run_id
     curve = {"dates": [str(d) for d in result.dates],
              "equity": [float(v) for v in result.equity_curve],
              "bench": [float(v) for v in (result.benchmark_curve or [])]}
+    # P：牛熊分段评估——按沪深300 vs MA20 把净值曲线分段（牛市段/熊市段各自收益），
+    # 避免"熊市段难看、牛市段虚高"混在一起误导（6-7 月高波动熊市背景）
+    try:
+        idx = bars_by_symbol.get("000300")
+        if idx is not None and len(idx) >= 21:
+            ic = idx.copy()
+            ic["trade_date"] = ic["trade_date"].astype(str)
+            ic = ic.set_index("trade_date")["close"].astype(float)
+            ma20 = ic.rolling(20).mean()
+            seg: dict[str, str] = {}
+            cur = None
+            for d in result.dates:
+                if d in ic.index and not np.isnan(ma20[d]):
+                    cur = "bull" if ic[d] > ma20[d] else "bear"
+                seg[d] = cur or "neutral"
+            eq_by_seg: dict[str, list[float]] = {}
+            for d, v in zip(result.dates, result.equity_curve):
+                eq_by_seg.setdefault(seg[d], []).append(v)
+            regime_split = {}
+            for r, vals in eq_by_seg.items():
+                if len(vals) >= 2:
+                    regime_split[r] = {"days": len(vals),
+                                       "ret": float(vals[-1] / vals[0] - 1)}
+            # P：0 信号路径（空仓）——用基准指数分段报告牛/熊市指数表现
+            # （"空仓躲过熊市 X%、踏空牛市 Y%"对照，keys 用 bench_ 前缀区分）
+            if not regime_split:
+                b0 = bars_by_symbol.get("000300")
+                if b0 is not None and len(b0) >= 12:
+                    bb = b0.copy()
+                    bb["trade_date"] = bb["trade_date"].astype(str)
+                    bb = bb[(bb["trade_date"] >= start) & (bb["trade_date"] <= end)]
+                    if len(bb) >= 4:
+                        bc = bb["close"].astype(float)
+                        # 短窗口用 MA10 分段（MA20 在 <20 日窗口全 NaN）
+                        bma = bc.rolling(min(10, max(2, len(bc) // 2))).mean()
+                        bsegs: dict[str, list[float]] = {}
+                        for d, c, ma in zip(bb["trade_date"], bc, bma):
+                            if np.isnan(ma):
+                                continue
+                            r = "bull" if c > ma else "bear"
+                            bsegs.setdefault(r, []).append(c)
+                        for r, vals in bsegs.items():
+                            if len(vals) >= 2:
+                                regime_split[f"bench_{r}"] = {
+                                    "days": len(vals),
+                                    "ret": float(vals[-1] / vals[0] - 1)}
+            if regime_split:
+                result.metrics["regime_split"] = regime_split
+                logger.info("回测 regime 分段: %s", regime_split)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("regime 分段统计失败（不影响回测）: %s", e)
     meta = {"walk_forward": walk_forward, "timeline": timeline}
     store.insert_backtest_run({
         "run_id": run_id, "config_json": json.dumps(cfg, ensure_ascii=False),

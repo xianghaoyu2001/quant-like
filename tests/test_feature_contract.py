@@ -1,0 +1,151 @@
+"""特征列契约测试：compute_features_bulk 输出列 ⊇ 当前注册模型 cols。
+
+根因防护：仓库曾缺列（14 列）导致 predict 崩溃 → 0 预测 → 0 信号；
+本测试用与实盘相同的管线入口（含情绪/市场状态/快照/行业）验证列集，
+模型文件存在时生效，否则 skip。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+
+from aiq.features.pipeline import (build_market_state, compute_features_bulk,
+                                   compute_features_cached, load_sentiment_by_date)
+from tests.conftest import DATA_VERSION, seed_store
+
+MODEL_PATH = Path(r"E:/aiq-portable/data/models/lgb_lgb_20260804_193622.joblib")
+
+
+def _model_cols() -> list[str] | None:
+    if not MODEL_PATH.exists():
+        return None
+    return list(joblib.load(MODEL_PATH)["cols"])
+
+
+def _seed_sentiment(store) -> None:
+    d = "2024-08-01"
+    store.executemany(
+        "INSERT OR REPLACE INTO lhb_record(trade_date, symbol, name, change_pct, "
+        "close_price, net_buy, buy_amt, sell_amt) VALUES(?,?,?,?,?,?,?,?)",
+        [(d, "688981", "A", 10.0, 50.0, 3e8, 5e8, 2e8),
+         (d, "688001", "B", 8.0, 40.0, 1e8, 2e8, 1e8),
+         (d, "600519", "C", 5.0, 1500.0, 2e8, 3e8, 1e8)])
+    store.executemany(
+        "INSERT OR REPLACE INTO limit_up_pool(trade_date, symbol, change_pct, "
+        "latest_price, turnover_rate, first_limit_time, last_limit_time, "
+        "open_times, limit_stat, flow_amt, is_zt) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        [(d, "688981", 10.0, 50.0, 3.0, "092500", "093000", 2, "2/2", 8e7, 1),
+         (d, "688001", 10.0, 40.0, 2.0, "092500", "100000", 1, "1/1", 5e7, 1)])
+    store.executemany(
+        "INSERT OR REPLACE INTO fund_flow_daily(trade_date, symbol, main_net, "
+        "super_large_net, large_net, change_pct, turnover_rate, amount) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        [(d, "688981", -1e7, -5e6, -3e6, 2.5, 1.2, 5e8),
+         (d, "600519", 2e7, 1e7, 5e6, 0.5, 0.3, 3e8)])
+
+
+def _seed_fundamentals(store) -> None:
+    rows = [("688981", 15.0, 0.10), ("688001", 12.0, 0.05), ("600519", 25.0, 0.20)]
+    for sym, roe, rev in rows:
+        store.execute(
+            "INSERT OR REPLACE INTO fundamental(symbol, announce_date, report_date, pe, pb, "
+            "roe, net_profit_yoy, revenue_yoy, data_version) VALUES(?,?,?,?,?,?,?,?,?)",
+            (sym, "2024-08-01", "2024-06-30", 30.0 + roe, 3.0, roe, rev, rev, DATA_VERSION))
+
+
+def _with_breakout_day(synth_bars):
+    """把 688981 换成确定性上行 + 情绪日放量：保证 f_breakout_20 有非 0 值
+    （否则横截面秩副本整列为常数被跳过，契约测试漏检 f_cs_f_breakout_20）。"""
+    dates = pd.bdate_range("2024-01-02", periods=200)
+    target = pd.Timestamp("2024-08-01")
+    idx = int(np.flatnonzero(dates == target)[0])
+    n = len(dates)
+    closes = [100.0 + i for i in range(n)]
+    vols = [1e6] * n
+    vols[idx] = 5e6                                # 情绪日放量（量比 > 1）
+    df = pd.DataFrame({
+        "symbol": "688981",
+        "trade_date": dates.strftime("%Y-%m-%d"),
+        "open": closes, "high": closes, "low": closes, "close": closes,
+        "volume": vols, "amount": None,
+        "limit_up": [c * 1.2 for c in closes], "limit_down": [c * 0.8 for c in closes],
+        "suspended": 0,
+    })  # 科创板 ±20%：与 600519 主板 ±10% 制造 f_limit_up_dist 截面差异（cs 列可生成）
+    return {**synth_bars, "688981": df}
+
+
+def test_feature_contract_covers_model_cols(store, synth_bars):
+    """compute_features_bulk 列集 ⊇ 注册模型所需列（缺列 → predict 必炸）。"""
+    cols = _model_cols()
+    if cols is None:
+        pytest.skip("模型文件不存在，跳过特征契约测试")
+    synth_bars = _with_breakout_day(synth_bars)
+    seed_store(store, synth_bars, DATA_VERSION)
+    _seed_sentiment(store)
+    _seed_fundamentals(store)
+
+    index_bars = synth_bars["688981"].copy()          # 200 根 ≥ 70（市场状态腿）
+    sentiment = load_sentiment_by_date(store)
+    market_state = build_market_state(index_bars, bars_by_symbol=synth_bars,
+                                      sentiment_by_date=sentiment)
+    fund_by_symbol = {}
+    for sym in synth_bars:
+        f = pd.DataFrame(store.query(
+            "SELECT * FROM fundamental WHERE symbol=? AND data_version=?",
+            (sym, DATA_VERSION)))
+        if not f.empty:
+            fund_by_symbol[sym] = f
+    industry_map = {"688981": "半导体", "688001": "半导体", "600519": "白酒"}
+    snap = pd.DataFrame([
+        {"symbol": "688981", "price": 50.0, "change_pct": 1.0, "turnover_rate": 1.0},
+        {"symbol": "688001", "price": 40.0, "change_pct": -1.0, "turnover_rate": 0.5},
+        {"symbol": "600519", "price": 1500.0, "change_pct": 0.5, "turnover_rate": 0.2},
+    ])
+    df = compute_features_bulk(
+        synth_bars, fund_by_symbol, "test", index_bars=index_bars,
+        sentiment_by_date=sentiment, industry_map=industry_map,
+        market_state_by_date=market_state, snapshot=snap)
+    assert not df.empty
+    missing = [c for c in cols if c not in df.columns]
+    assert not missing, f"MISSING {len(missing)} 列: {missing}"
+
+
+def test_feature_contract_cached_path_keeps_cs_cols(store, synth_bars, tmp_path):
+    """训练路径（compute_features_cached）列集与实盘一致：f_cs_* 不得被链式断点丢弃。
+
+    回归：后处理链二次赋值从 raw 重新开始会静默丢 f_cs_*（训练 66 列 vs 实盘 111 列）。
+    """
+    cols = _model_cols()
+    if cols is None:
+        pytest.skip("模型文件不存在，跳过特征契约测试")
+    synth_bars = _with_breakout_day(synth_bars)
+    seed_store(store, synth_bars, DATA_VERSION)
+    _seed_sentiment(store)
+    _seed_fundamentals(store)
+
+    index_bars = synth_bars["688981"].copy()
+    sentiment = load_sentiment_by_date(store)
+    market_state = build_market_state(index_bars, bars_by_symbol=synth_bars,
+                                      sentiment_by_date=sentiment)
+    fund_by_symbol = {}
+    for sym in synth_bars:
+        f = pd.DataFrame(store.query(
+            "SELECT * FROM fundamental WHERE symbol=? AND data_version=?",
+            (sym, DATA_VERSION)))
+        if not f.empty:
+            fund_by_symbol[sym] = f
+    industry_map = {"688981": "半导体", "688001": "半导体", "600519": "白酒"}
+    df = compute_features_cached(
+        synth_bars, fund_by_symbol, tmp_path / "feat_cache.pkl", index_bars=index_bars,
+        sentiment_by_date=sentiment, industry_map=industry_map,
+        market_state_by_date=market_state)
+    assert not df.empty
+    assert "f_cs_f_breakout_20" in df.columns, "f_cs_* 列被训练路径丢弃（链式断点回归）"
+    assert "f_cs_f_ret_1" in df.columns
+    missing = [c for c in cols if c not in df.columns]
+    assert not missing, f"训练路径 MISSING {len(missing)} 列: {missing}"

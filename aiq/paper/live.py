@@ -7,6 +7,7 @@ import logging
 import pandas as pd
 
 from aiq.backtest.broker import BarInfo
+from aiq.common.timezone import now
 from aiq.paper.account import PaperAccount
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ def execute_recommendations(account: PaperAccount, recommendations: list[dict],
             logger.warning("模拟盘无 %s 报价，跳过", sym)
             continue
         bar = (bar_info or {}).get(sym) or BarInfo(open=price)
+        # P：成交时间戳缺省回退当前时间（原为空串入库，排序/展示错乱）
+        ts = str(rec.get("ts") or now().isoformat())
         try:
             if rec["action"] == "buy":
                 tq = rec.get("target_qty")
@@ -45,12 +48,17 @@ def execute_recommendations(account: PaperAccount, recommendations: list[dict],
                 order_qty = max(0.0, float(tq) - (cur.qty if cur else 0))
                 if order_qty <= 0:
                     continue
-                trade = account.broker.buy(rec.get("ts", ""), sym, order_qty, bar)
+                trade = account.broker.buy(ts, sym, order_qty, bar)
             elif rec["action"] == "sell":
-                # 目标清仓：卖出当前全部可卖数量
+                # 清仓/部分卖出：target_qty 指定时按目标数量（熔断减半等），
+                # 否则卖出当前全部可卖数量
                 cur = account.broker.positions.get(sym)
-                qty = cur.available_qty if cur else 0
-                trade = account.broker.sell(rec.get("ts", ""), sym, qty, bar)
+                avail = cur.available_qty if cur else 0
+                if avail <= 0:
+                    continue
+                tq = rec.get("target_qty")
+                qty = avail if not tq else int(min(float(tq), avail))
+                trade = account.broker.sell(ts, sym, qty, bar)
             else:
                 continue
         except Exception as e:  # noqa: BLE001

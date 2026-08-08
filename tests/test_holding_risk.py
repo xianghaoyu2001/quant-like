@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aiq.pipeline.stages import _holding_risk_sell
+from aiq.signals.risk_rules import holding_risk_sell as _holding_risk_sell
 
 
 def _recs() -> list[dict]:

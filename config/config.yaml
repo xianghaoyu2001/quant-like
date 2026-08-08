@@ -34,6 +34,7 @@ ml:
     lambda_l1: 0.1
     lambda_l2: 0.1
     early_stopping_rounds: 100
+    n_jobs: 8                    # 8 核并行（默认单线程是训练慢的主因）
     seed: 42
 
 llm:
@@ -132,6 +133,20 @@ signals:
   sell_bottom_quantile: 0.05
   rl_mode: veto              # veto / blend / ignore（RL 与信号融合策略）
   weight_calibrate_auto: true  # 月度自动校准信号权重
+  # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
+  regime:
+    bull:
+      position_frac: 0.08           # 牛市放大基础仓位
+      max_positions: 10             # 持仓数上限放宽
+      trailing_stop_pct: 0.15       # 移动止盈放宽（让利润奔跑）
+      buy_top_quantile: 0.90        # 候选分位放宽（更多候选）
+    neutral: {}
+    bear:
+      position_frac: 0.03           # 熊市缩仓
+      max_positions: 6
+      trailing_stop_pct: 0.08       # 止损收紧
+      buy_top_quantile: 0.97        # 候选更严
+  trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因）
 
 risk_rules:
   enabled: true
@@ -142,6 +157,7 @@ risk_rules:
   event_sell_threshold: -0.4 # 新闻情绪 ≤ -0.4 → 立即卖出
   max_industry_frac: 0.25    # 单行业持仓上限（0=不限制）
   max_positions: 8           # 持仓数上限
+  circuit_breaker_drawdown: 0.10   # 组合峰值回撤 >10% → 减半仓（D 配置）
 
 push:
   alert_drop_pct: 3.0        # 持仓盘中跌幅 ≥ 此值（%）即时告警

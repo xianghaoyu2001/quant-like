@@ -40,12 +40,14 @@ def test_model_for_date():
         {"model_version": "m2", "trained_at": "2026-03-01T00:00:00+08:00",
          "train_end_date": "2026-02-27"},
     ]
-    # 2026-01-15：m1 可用（train_end+buffer <= 2026-01-15）
+    # 2026-01-15：m1 可用（train_end 下一交易日 <= 决策日，P 语义：T 收盘即可对 T+1 决策）
     assert model_for_date(models, "2026-01-15", 10)["model_version"] == "m1"
     # 2026-03-10：m2 更新
     assert model_for_date(models, "2026-03-10", 10)["model_version"] == "m2"
-    # 2026-01-05：m1 的 train_end+buffer(10 天) = 1-10 > 1-05，无可用
-    assert model_for_date(models, "2026-01-05", 10) is None
+    # 2026-01-05：m1 train_end=2025-12-31 的下一交易日（01-02）<= 01-05 → 可用
+    assert model_for_date(models, "2026-01-05", 10)["model_version"] == "m1"
+    # 训练日当天不可用（train_end_date 是最后含标签日，次日才可决策）
+    assert model_for_date(models, "2025-12-31", 10) is None
     # 空列表
     assert model_for_date([], "2026-03-10", 10) is None
 

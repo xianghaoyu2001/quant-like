@@ -13,25 +13,54 @@ import numpy as np
 import pandas as pd
 
 
+def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
+                    cost_rate: float = 0.0) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """前向收益口径单点（P 重写）：{symbol: (bar_dates, ret_fwd, vol20)}。
+
+    ret_fwd = close_{t+1+h} / open_{t+1} - 1 - cost_rate（T 收盘信号 → T+1 开盘入场
+    → T+1+h 收盘出场）。旧实现 auto.compute_ic 独立复制了该口径（漂移风险）；
+    现统一由本函数提供，labels.make_labels 与 compute_ic 共用。
+    """
+    out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for sym, b in bars_by_symbol.items():
+        if b is None or b.empty:
+            continue
+        bb = b.sort_values("trade_date")
+        dates = pd.to_datetime(bb["trade_date"]).values
+        closes = bb["close"].astype(float).to_numpy()
+        opens = bb["open"].astype(float).to_numpy()
+        n = len(dates)
+        ret = np.full(n, np.nan, dtype=float)
+        if n > h + 1:
+            # ret[p] = closes[p+1+h] / opens[p+1] - 1（决策日 p，T+1 开盘入场）
+            entry = opens[1: n - h]        # 决策日 0..n-h-2 的入场价
+            exit_ = closes[1 + h:]         # 对应出场价
+            prev = closes[:n - h - 1]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                gap = entry / prev - 1.0
+                r = exit_ / entry - 1.0 - cost_rate
+            ok = (entry != 0) & (np.abs(gap) <= 0.21)
+            ret[:n - h - 1] = np.where(ok, r, np.nan)
+        lr = np.diff(np.log(np.where(closes > 0, closes, np.nan)))
+        roll = pd.Series(lr).rolling(20).std().to_numpy()
+        vol20 = np.full(n, np.nan, dtype=float)
+        vol20[20:] = roll[19:]
+        out[sym] = (dates, ret, vol20)
+    return out
+
+
 def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
                 h: int, threshold: float, cost_rate: float = 0.0) -> pd.DataFrame:
     """为特征表附加 ret_fwd 与 y_buy 标签列。
 
     cost_rate: 双边交易成本（佣金+印花税+滑点）从收益中扣除；0 表示不扣。
+    P（重写）：前向收益口径由 forward_returns 单点提供，不再在组内循环重复实现。
     """
     out = features.copy()
     ret = np.full(len(out), np.nan, dtype=float)
     vol20 = np.full(len(out), np.nan, dtype=float)
 
-    # 预构建每只股票的 (日期数组, 收盘数组, 开盘数组)
-    sym_bars: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    for sym, b in bars_by_symbol.items():
-        if b is None or b.empty:
-            continue
-        bb = b.sort_values("trade_date")
-        sym_bars[sym] = (pd.to_datetime(bb["trade_date"]).values,
-                         bb["close"].astype(float).values,
-                         bb["open"].astype(float).values)
+    sym_bars = forward_returns(bars_by_symbol, h, cost_rate)
 
     date_vals = pd.to_datetime(out["date"]).values
     symbols = out["symbol"].values
@@ -43,38 +72,15 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
         bars = sym_bars.get(sym)
         if bars is None:
             continue
-        bar_dates, closes, opens = bars
+        bar_dates, sym_ret, sym_vol = bars
         idxs = np.asarray(idxs, dtype=int)
         d = date_vals[idxs]
         pos = np.searchsorted(bar_dates, d, side="right") - 1   # 最近 <= d 的 bar
         valid = pos >= 0
         if not valid.any():
             continue
-        # T+1 开盘入场（信号 T 收盘产生，与回测一致）；出场 T+1+h 收盘
-        entry = np.full(len(idxs), np.nan)
-        entry_pos = pos + 1
-        entry_ok = entry_pos < len(opens)
-        entry[entry_ok] = opens[np.clip(entry_pos, 0, len(opens) - 1)][entry_ok]
-        exit_pos = pos + 1 + h
-        has_future = exit_pos < len(closes)
-        close_exit = closes[np.clip(exit_pos, 0, len(closes) - 1)]
-        r = np.full(len(idxs), np.nan)
-        m = valid & entry_ok & has_future & (entry != 0)
-        # P0-3 除权跳变守卫：前复权数据在除权日 T+1 开盘相对 T 收盘的 gap
-        # 会异常跳变（超过所有板块涨跌停幅度 20%），此类样本剔除，防止
-        # 除权/拆股污染训练标签。
-        prev_close = closes[np.clip(pos, 0, len(closes) - 1)]
-        gap = np.full(len(idxs), np.nan)
-        gap[m] = entry[m] / prev_close[m] - 1.0
-        m &= np.abs(gap) <= 0.21
-        r[m] = close_exit[m] / entry[m] - 1.0 - cost_rate
-        ret[idxs] = r
-        # 已实现波动率 vol20[t] = std(log收益[t-20..t-1])（只用 <=T 数据，P1-8）
-        lr = pd.Series(np.diff(np.log(closes)))
-        roll = lr.rolling(20).std().to_numpy()
-        v = np.full(len(closes), np.nan)
-        v[20:] = roll[19:]
-        vol20[idxs] = v[pos]
+        ret[idxs] = np.where(valid, np.where(pos < len(sym_ret), sym_ret[np.clip(pos, 0, len(sym_ret) - 1)], np.nan), np.nan)
+        vol20[idxs] = np.where(valid, np.where(pos < len(sym_vol), sym_vol[np.clip(pos, 0, len(sym_vol) - 1)], np.nan), np.nan)
 
     out["ret_fwd"] = ret.astype("float32")
     out["ret_vol20"] = vol20.astype("float32")

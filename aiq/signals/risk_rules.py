@@ -16,24 +16,31 @@ logger = logging.getLogger(__name__)
 
 
 def compute_hold_days(buy_date: str | None, today: str) -> int:
-    """持仓交易日数（粗算：自然日→交易日折算按 5/7；精确用交易日历由调用方传）。"""
+    """持仓交易日数。P（重写）：优先交易日历精确计数（calendar.count_trade_days）；
+    日历不可用时回退 5/7 自然日近似。"""
     if not buy_date:
         return 0
     try:
         from datetime import datetime
-        d0 = datetime.strptime(str(buy_date)[:10], "%Y-%m-%d").date()
-        d1 = datetime.strptime(str(today)[:10], "%Y-%m-%d").date()
-        return int((d1 - d0).days * 5 / 7)
+        d0 = str(buy_date)[:10]
+        d1 = str(today)[:10]
+        from aiq.common.calendar import count_trade_days
+        n = count_trade_days(d0, d1)
+        if n is not None:
+            return max(0, n - 1)  # 不含买入当日
+        days = (datetime.strptime(d1, "%Y-%m-%d").date()
+                - datetime.strptime(d0, "%Y-%m-%d").date()).days
+        return int(days * 5 / 7)
     except ValueError:
         return 0
 
 
-def _ma(bars: pd.DataFrame | None, period: int) -> float | None:
-    """收盘价 MA(period)（取 bars 最后一行；as-of 已保证无未来数据）。"""
-    if bars is None or bars.empty or len(bars) < period:
+def _ma(bars: pd.DataFrame | None, period: int, offset: int = 0) -> float | None:
+    """收盘价 MA(period)（offset=0 取最后一行；offset=1 取前一交易日——趋势方向判定用）。"""
+    if bars is None or bars.empty or len(bars) < period + offset:
         return None
     closes = bars["close"].astype(float)
-    return float(closes.rolling(period).mean().iloc[-1])
+    return float(closes.rolling(period).mean().iloc[-1 - offset])
 
 
 def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
@@ -83,14 +90,24 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         # 移动止盈：峰值回撤
         peak = meta.get("peak_price")
         if peak and last and peak > 0 and last > avg_cost:
+            pnl_pct2 = last / avg_cost - 1.0
+            # P（2026-08-05 高位抛售）：动态止盈线——盈利越厚越紧（涨 10% 回撤
+            # 10% 才卖=白涨；涨 40% 回撤 5% 就该锁利）。原固定 trailing 在
+            # 高波动市场要么被噪声打掉要么回吐一半（历史 0 次触发）
+            dyn_trail = max(0.05, trailing * (1.0 - min(max(pnl_pct2, 0.0), 0.4)))
             dd = last / peak - 1.0
-            if dd <= -trailing:
-                reasons.append(f"峰值回撤 {dd:.1%}（移动止盈线 -{trailing:.0%}）")
-        # 技术止损：跌破均线（当日买入冷却期内不触发）
-        if not bought_today and bars_lookup is not None:
+            if dd <= -dyn_trail:
+                reasons.append(f"峰值回撤 {dd:.1%}（动态止盈 -{dyn_trail:.0%}，浮盈 {pnl_pct2:.0%}）")
+        # 技术止损：跌破均线（当日买入冷却 + 最小持有期 2 交易日）
+        # P（2026-08-05）：加趋势方向条件——仅当 MA20 走平或向上时跌破才卖；
+        # 下跌趋势中价格长期在 MA 下方是常态（暴跌反弹股 688307：83→35 后现价
+        # < MA20 是必然），无方向条件的 "现价<MA" 会把抄底持仓误杀（001309 案例）
+        if not bought_today and days >= 2 and bars_lookup is not None:
             ma = _ma(bars_lookup.get(sym), ma_period)
-            if ma and last and last < ma:
-                reasons.append(f"跌破 MA{ma_period}")
+            ma_prev = _ma(bars_lookup.get(sym), ma_period, offset=1)
+            if ma and last and last < ma and ma_prev is not None \
+                    and ma >= ma_prev * 0.995:
+                reasons.append(f"跌破 MA{ma_period}（{ma:.2f}，均线走平/向上）")
         # 事件止损：强利空新闻
         ns = news_scores.get(sym)
         if ns is not None and ns <= event_thr:
@@ -108,12 +125,40 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
     return out
 
 
+def holding_risk_sell(recs: list[dict], holdings: set[str],
+                      threshold: float = 0.25,
+                      raw_threshold: float = 0.15) -> list[dict]:
+    """持仓风控：ML 相对分垫底的持仓股强制给卖出建议（不依赖 LLM 裁定）。
+
+    双条件（防归一化漂移误杀，8-3 事故修复）：归一化分垫底 AND 原始分绝对低——
+    归一化分位随全市场分布漂移（早盘/午盘整体分变化导致 0.998→0.006 假信号），
+    原始分稳定（实测 605566 两时点原始分完全一致 0.2529）。
+    实盘（stages）与回放（replay）共用本实现（P：防逻辑漂移）。
+    """
+    out = list(recs)
+    for r in out:
+        if r["symbol"] in holdings and r["action"] != "sell":
+            ml = r.get("ml_score")
+            raw = r.get("raw_score")
+            if ml is not None and ml < threshold and (raw is None or raw < raw_threshold):
+                r["action"] = "sell"
+                r["confidence"] = min(r.get("confidence", 0.0), 0.3)
+                r["reasons"].append(
+                    f"持仓风控：ML 分 {ml:.2f} 垫底且原始分 "
+                    + (f"{raw:.3f} 低于 {raw_threshold}" if raw is not None
+                       else "低于绝对门槛"))
+    return out
+
+
 def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                            industry_map: dict[str, str] | None,
                            cfg_rules: dict) -> list[dict]:
-    """组合层约束：单行业持仓上限、持仓数上限（超出则抑制新买入）。
+    """组合层约束：单行业持仓上限（按市值占比）、持仓数上限（超出则抑制新买入）。
 
-    返回 recs（对超限的新买入降级为 hold，并附加原因）。
+    P：max_industry_frac 原实现为"行业已有持仓即禁买"的二值判断，配置的占比
+    从未生效；现改为按持仓市值占比（qty×last_price）计算行业仓位，并同步
+    扣减本批已放行新买的预估占比（同批多个同行业新买互查）。
+    holdings_meta 需含 qty（由调用方 _holdings_meta 提供）。
     """
     rules = cfg_rules or {}
     max_ind = float(rules.get("max_industry_frac", 0.0))
@@ -121,6 +166,21 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
     if max_ind <= 0 and max_pos <= 0:
         return recs
     n_hold = len(holdings_meta)
+
+    # 行业当前市值占比（qty × last_price，无价格时用 avg_cost 兜底）
+    ind_val: dict[str, float] = {}
+    total_val = 0.0
+    for sym, meta in holdings_meta.items():
+        qty = float(meta.get("qty") or 0)
+        px = float(meta.get("last_price") or meta.get("avg_cost") or 0)
+        v = qty * px
+        total_val += v
+        if industry_map:
+            ind_val[industry_map.get(sym, "未知")] = ind_val.get(industry_map.get(sym, "未知"), 0.0) + v
+    total_val = total_val or 1.0
+    # 新买预估名义占比（与 signals.position_frac 同量级，用于同批互查）
+    nominal = min(max(0.05, max_ind / 3 if max_ind > 0 else 0.05), 0.2)
+
     out = []
     for r in recs:
         sym = str(r["symbol"]).zfill(6)
@@ -130,11 +190,45 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
         if max_pos > 0 and n_hold >= max_pos:
             r["action"] = "hold"
             r["reasons"].append(f"持仓数已达上限 {max_pos}")
-        elif max_ind > 0 and industry_map:
+            continue
+        if max_pos > 0:
+            # P（2026-08-05 审计 C12 修复）：批内放行递增——原实现 n_hold 循环外
+            # 只算一次，同周期多个候选全部放行（实测 5 旧持仓 + 4 新买 = 9 只
+            # 超 max_positions=8）
+            n_hold += 1
+        if max_ind > 0 and industry_map:
             ind = industry_map.get(sym, "未知")
-            ind_hold = [s for s in holdings_meta if industry_map.get(s, "未知") == ind]
-            if ind_hold:
+            cur_share = ind_val.get(ind, 0.0) / total_val
+            if cur_share + nominal > max_ind:
+                # P（2026-08-07 HuntSignals）：行业否决的买入不得占用持仓名额——
+                # 原实现 n_hold 已在前面 +1，被拒后名额污染，同批后续有效买入
+                # 会被误拒为"持仓数已达上限"（组合欠配）
+                if max_pos > 0:
+                    n_hold -= 1
                 r["action"] = "hold"
-                r["reasons"].append(f"行业 {ind} 已有持仓，超行业上限")
+                r["reasons"].append(
+                    f"行业 {ind} 仓位 {cur_share:.0%}（+本次预估 {nominal:.0%}）超上限 {max_ind:.0%}")
+                continue
+            # 本批已放行新买计入行业仓位（同批互查）
+            ind_val[ind] = ind_val.get(ind, 0.0) + nominal * total_val
         out.append(r)
     return out
+
+
+def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float) -> bool:
+    """组合熔断判定：历史峰值回撤超阈值 → 当日减半仓（日级去风险动作）。
+
+    阈值取 cfg["risk_rules"]["circuit_breaker_drawdown"]，≤0 关闭。
+    峰值 = paper_equity 历史 MAX(total_asset)，WHERE ts<? 排除当日行
+    （当日行含本轮未落库快照时峰值会自我抬高，阈值失去意义）。
+    无历史峰值（空库/未启动）不触发。
+    """
+    thr = float((cfg.get("risk_rules") or {}).get("circuit_breaker_drawdown", 0.0))
+    if thr <= 0:
+        return False
+    row = store.query_one(
+        "SELECT MAX(total_asset) AS peak FROM paper_equity WHERE ts<?", (today,))
+    peak = float(row["peak"]) if row and row["peak"] is not None else 0.0
+    if peak <= 0:
+        return False
+    return (peak - total_asset) / peak > thr

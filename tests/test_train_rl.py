@@ -47,14 +47,14 @@ def test_scores_normalized_by_rank():
 # ---------------- OOS 评分窗口（P1-2） ----------------
 
 def test_rl_oos_start(store):
-    """OOS 起点 = 训练截止日之后 label_h+embargo 个交易日。"""
+    """OOS 起点 = 训练集最后一个含标签交易日（end 往前第 h+1 个交易日）次日。"""
     from aiq.pipeline.train import _rl_oos_start
     dates = pd.bdate_range("2024-01-02", periods=30).strftime("%Y-%m-%d").tolist()
     rows = [{"symbol": "600519", "trade_date": d, "open": 10.0, "high": 10.0,
              "low": 10.0, "close": 10.0, "volume": 1000, "amount": None,
              "limit_up": 11.0, "limit_down": 9.0, "suspended": 0} for d in dates]
     store.upsert_bars(rows, "v1")
-    # end=2024-01-12(第 9 个交易日)，label_h=5 → 起点 = 其后第 6 个交易日（跳过 5 天标签窗）
-    assert _rl_oos_start(store, "2024-01-12", 5) == "2024-01-22"
-    # 窗口不足返回 None（数据末尾 02-08 之后仅 2 个交易日 < 7）
-    assert _rl_oos_start(store, "2024-02-08", 5) is None
+    # end=2024-01-12（第 9 个交易日），label_h=5 → 有效标签截止第 5 日（01-05），起点 01-08
+    assert _rl_oos_start(store, "2024-01-12", 5) == "2024-01-08"
+    # 数据不足（end 前不足 label_h+1 个交易日）→ None
+    assert _rl_oos_start(store, "2024-01-05", 5) is None

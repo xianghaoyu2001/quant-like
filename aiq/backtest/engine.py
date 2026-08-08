@@ -75,8 +75,6 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                                            ("initial_capital", "commission_rate", "min_commission",
                                             "stamp_tax_rate", "transfer_fee_rate", "slippage")}))
     decision_dates = sorted(signals.keys())
-    if not decision_dates:
-        return BacktestResult(run_id, [], [], [], {}, {})
 
     bar_frames: dict[str, dict[str, dict]] = {}
     for sym, df in bars_lookup.items():
@@ -106,68 +104,68 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             if df is not None and not df.empty:
                 all_dates.update(df["trade_date"].astype(str))
         trade_dates = sorted(all_dates)
-    exec_by_date = {d: i + 1 for i, d in enumerate(trade_dates[:-1])}
-    for T in decision_dates:
-        if target_provider is not None:
-            target = target_provider(T, broker)
-        else:
-            target = _top_k_weights(signals[T], top_k, min_score)
-        exec_idx = exec_by_date.get(T)
-        exec_date = trade_dates[exec_idx] if exec_idx is not None else None
-        if exec_date is None:
-            # 末日信号无 T+1 执行日：仅按 T 收盘估值，不成交（防未来函数）
-            closes = _closes_by_date(broker.positions, bars_lookup, T)
-            equity_curve.append(broker.total_asset(closes))
-            dates_out.append(T)
-            pos_snapshots.append({s: p.qty for s, p in broker.positions.items()})
-            continue
-
-        # T+1 开盘执行再平衡：目标权重 vs 当前持仓，差额超过阈值才调仓
-        total = broker.total_asset({})
-        threshold_v = rebalance_threshold * total
-        for sym in set(broker.positions.keys()) - set(target.keys()):
-            bar = _bar(sym, exec_date)
-            if bar.suspended or np.isnan(bar.open):
-                continue
-            pos = broker.positions.get(sym)
-            if pos and pos.available_qty > 0:
-                t = broker.sell(exec_date, sym, pos.available_qty, bar)
+    # P（2026-08-04 审计 B#5/#6）：主循环按交易日推进——每个交易日都估值标记净值
+    # （旧实现只在决策执行日标记 → 曲线稀疏 → metrics 年化/夏普按 252/len 指数放大）；
+    # 再平衡目标用执行日市值（旧实现 total_asset({}) 按 avg_cost 估值 → 浮盈被当
+    # 现金、组合不复合）。
+    signal_of_exec = {i + 1: d for i, d in enumerate(trade_dates[:-1]) if d in signals}
+    for i, date in enumerate(trade_dates):
+        T = signal_of_exec.get(i)  # 当日要执行的信号日（None=纯估值日）
+        if T is not None:
+            if target_provider is not None:
+                target = target_provider(T, broker)
+            else:
+                target = _top_k_weights(signals[T], top_k, min_score)
+            exec_date = date
+            closes = _closes_by_date(broker.positions, bars_lookup, exec_date)
+            total = broker.total_asset(closes)
+            threshold_v = rebalance_threshold * total
+            for sym in set(broker.positions.keys()) - set(target.keys()):
+                bar = _bar(sym, exec_date)
+                if bar.suspended or np.isnan(bar.open):
+                    continue
+                pos = broker.positions.get(sym)
+                if pos and pos.available_qty > 0:
+                    t = broker.sell(exec_date, sym, pos.available_qty, bar)
+                    if t:
+                        all_trades.append(t.__dict__)
+            for sym, w in target.items():
+                bar = _bar(sym, exec_date)
+                if bar.suspended or np.isnan(bar.open):
+                    continue
+                price = bar.open
+                if not price or price <= 0:
+                    continue
+                cur = broker.positions.get(sym)
+                cur_val = cur.qty * price if cur else 0.0
+                diff_val = total * min(w, max_position) - cur_val
+                if abs(diff_val) < threshold_v:
+                    continue
+                if diff_val > 0:
+                    t = broker.buy(exec_date, sym, diff_val / price, bar)
+                else:
+                    qty = min(int(-diff_val / price), cur.available_qty if cur else 0)
+                    t = broker.sell(exec_date, sym, qty, bar)
                 if t:
                     all_trades.append(t.__dict__)
-        for sym, w in target.items():
-            bar = _bar(sym, exec_date)
-            if bar.suspended or np.isnan(bar.open):
-                continue
-            price = bar.open
-            if not price or price <= 0:
-                continue
-            cur = broker.positions.get(sym)
-            cur_val = cur.qty * price if cur else 0.0
-            diff_val = total * min(w, max_position) - cur_val
-            if abs(diff_val) < threshold_v:
-                continue
-            if diff_val > 0:
-                t = broker.buy(exec_date, sym, diff_val / price, bar)
-            else:
-                qty = min(int(-diff_val / price), cur.available_qty if cur else 0)
-                t = broker.sell(exec_date, sym, qty, bar)
-            if t:
-                all_trades.append(t.__dict__)
-
-        broker.next_day()
-        # 收盘标记
-        closes = _closes_by_date(broker.positions, bars_lookup, exec_date)
+            broker.next_day()
+        # 每日收盘估值（含非执行日——空仓也标记，0 信号路径可对照）
+        closes = _closes_by_date(broker.positions, bars_lookup, date)
         equity_curve.append(broker.total_asset(closes))
-        dates_out.append(exec_date)
+        dates_out.append(date)
         pos_snapshots.append({s: p.qty for s, p in broker.positions.items()})
 
     bench_curve = None
     if benchmark is not None and not benchmark.empty:
         bm = benchmark.copy()
         bm["trade_date"] = bm["trade_date"].astype(str)
-        bm = bm[bm["trade_date"].isin(dates_out)].sort_values("trade_date")
-        if len(bm) >= len(equity_curve):
-            bench_curve = bm["close"].astype(float).tolist()[:len(equity_curve)]
+        # P：0 信号路径（空仓）也用整窗基准曲线——空仓躲跌/踏空是有价值对照
+        bm = bm[bm["trade_date"].isin(dates_out if dates_out else trade_dates)]\
+            .sort_values("trade_date")
+        if len(bm) >= 2:
+            bench_curve = bm["close"].astype(float).tolist()
+            if dates_out:
+                bench_curve = bench_curve[:len(equity_curve)]
 
     metrics = compute_metrics(np.array(equity_curve), all_trades,
                               np.array(bench_curve) if bench_curve else None)

@@ -22,7 +22,10 @@ def _fmt_ctx(ctx: dict) -> str:
     if bars is not None and len(bars):
         last = bars.iloc[-1]
         out.append(f"最新收盘：{last.get('close')}（{last.get('trade_date')}）")
-        out.append(f"近60日涨跌：{(float(bars.iloc[-1]['close']) / float(bars.iloc[0]['close']) - 1) * 100:.1f}%")
+        # P：近 60 日涨跌应取最近 60 根（原 iloc[0] 是上市首日，长期持仓股的
+        # "近 60 日" 实际是上市以来累计涨跌，误导智能体）
+        base = bars.iloc[-60] if len(bars) >= 60 else bars.iloc[0]
+        out.append(f"近60日涨跌：{(float(bars.iloc[-1]['close']) / float(base['close']) - 1) * 100:.1f}%")
     if ctx.get("fundamentals") is not None and len(ctx["fundamentals"]):
         f0 = ctx["fundamentals"].iloc[-1].to_dict()
         out.append(f"基本面(公告日{ctx['fundamentals'].iloc[-1].get('announce_date')})：{f0}")

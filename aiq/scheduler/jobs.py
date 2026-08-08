@@ -48,6 +48,11 @@ def _parse_retrain_time(value: str, default: str = "sun 20:00") -> tuple[str, in
 
 
 def close_summary() -> None:
+    # P（2026-08-04 审计 Deploy）：非交易日跳过（节假日不推误导收盘总结）
+    from aiq.common.calendar import is_trade_date
+    from aiq.common.timezone import now as tz_now
+    if not is_trade_date(tz_now().strftime("%Y-%m-%d")):
+        return
     cfg = load_config()
     store = _store(cfg)
     try:
@@ -70,21 +75,69 @@ def close_summary() -> None:
             pnl = (p["last_price"] - p["avg_cost"]) * p["qty"]
             pos_lines.append(f"{p['symbol']} {pnl:+,.0f}")
         title = f"AI量化收盘总结 {now().strftime('%Y-%m-%d')}"
-        text = (f"总资产 {total:,.0f} 元（现金 {s.cash:,.0f} + 市值 {s.market_value:,.0f}）\n"
-                f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
-                f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
-                + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
-                + f"持仓 {len(s.positions)} 只")
-        WeixinChannel().push(title, text)
+        # P（2026-08-05 用户要求）：收盘总结推**详细持仓报告**（含建议/打分/止盈
+        # 止损线）——原简版只有总资产/盈亏。
+        try:
+            from aiq.notify.report import build_holdings_report
+            detail = build_holdings_report(store, cfg)
+            text = (f"📊 AI量化收盘总结 {now().strftime('%Y-%m-%d')}\n"
+                    f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    + detail)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("详细收盘报告生成失败（回退简版）: %s", _e)
+            text = (f"AI量化收盘总结 {now().strftime('%Y-%m-%d')}\n"
+                    f"总资产 {total:,.0f} 元（现金 {s.cash:,.0f} + 市值 {s.market_value:,.0f}）\n"
+                    f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
+                    f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
+                    + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
+                    + f"持仓 {len(s.positions)} 只")
+        r = WeixinChannel().push(title, text)
+        # P（2026-08-07 HuntSignals）：微信失败时邮件兜底（原返回值被丢弃，
+        # 微信会话失效后收盘总结静默丢失）
+        if not r.ok:
+            try:
+                from aiq.notify.email_channel import send_email
+                ok, detail = send_email(title, text)
+                logger.warning("收盘总结微信推送失败（邮件兜底 %s）: %s / %s",
+                               "成功" if ok else "失败", r.detail, detail)
+            except Exception as _em:  # noqa: BLE001
+                logger.warning("收盘总结邮件兜底失败: %s", _em)
     except Exception as e:  # noqa: BLE001
         logger.exception("收盘总结失败: %s", e)
 
 
 def daily_update() -> None:
+    # P（2026-08-04 审计 Deploy）：互斥锁 + 交易日判断——旧实现无锁无判断：
+    # 调度器重启/手动触发可并发双写；节假日（非交易日）也跑全量抓取并可能
+    # 推误导收盘总结。
+    from aiq.common.calendar import is_trade_date
+    from aiq.common.timezone import now as tz_now
+    from aiq.common.task_lock import acquire_task_lock
+    _today = tz_now().strftime("%Y-%m-%d")
+    if not is_trade_date(_today):
+        logger.info("非交易日 %s，跳过 daily_update", _today)
+        return
+    from aiq.common.task_lock import acquire_task_lock, release_task_lock
+    _cfg = load_config()
+    if not acquire_task_lock(_cfg["paths"]["data_dir"], "daily_update"):
+        logger.warning("已有 daily_update 在运行（锁占用），跳过本次")
+        return
+    try:
+        _daily_update_impl()
+    finally:
+        release_task_lock(_cfg["paths"]["data_dir"], "daily_update")
+
+
+def _daily_update_impl() -> None:
     cfg = load_config()
     store = _store(cfg)
     provider = DataProvider()
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
+    # P：指数日线必须随增量更新（000300 不在 instrument 表——个股比指数多 1 天时
+    # f_rel_ret_* 缺失 → 模型推理特征名不匹配 → ML 降级 0 信号，部署验收发现）
+    symbols = list(dict.fromkeys([*symbols, "000300",
+                                  str(cfg["backtest"].get("benchmark", "000300"))]))
     if not symbols:
         try:
             symbols = provider.all_symbols()
@@ -142,29 +195,40 @@ def weight_calibrate() -> None:
 
 
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
+    """APScheduler 版作业表（dev 用；spec 唯一来源 = scheduler/specs.py，
+    与 exe 的 SimpleScheduler 共享同一清单，P）。"""
     cfg = cfg or load_config()
-    from aiq.pipeline.auto import resolve_intraday_times
+    from aiq.scheduler.specs import build_job_specs
     job_defaults = {"coalesce": True, "max_instances": 1, "misfire_grace_time": 300}
     sched = BackgroundScheduler(
         timezone=cfg["schedule"]["timezone"],
         job_defaults=job_defaults,
         executors={"default": ThreadPoolExecutor(4),
                    "train": ThreadPoolExecutor(1)})   # 训练/回测独占单 worker（P3-4）
-    for t in resolve_intraday_times(cfg):
-        hh, mm = t.split(":")
-        sched.add_job(run_cycle, CronTrigger(day_of_week="mon-fri", hour=int(hh), minute=int(mm)),
-                      id=f"intraday_{t.replace(':','')}", args=[None, False])
-    summary_h, summary_m = _parse_time(cfg["push"].get("close_summary_time"), "15:05")
-    sched.add_job(close_summary, CronTrigger(day_of_week="mon-fri", hour=summary_h, minute=summary_m),
-                  id="close_summary")
-    daily_h, daily_m = _parse_time(cfg["schedule"].get("daily_update"), "15:30")
-    sched.add_job(daily_update, CronTrigger(day_of_week="mon-fri", hour=daily_h, minute=daily_m),
-                  id="daily_update")
-    retrain_day, retrain_h, retrain_m = _parse_retrain_time(cfg["schedule"].get("retrain_check"))
-    sched.add_job(retrain_check, CronTrigger(day_of_week=retrain_day, hour=retrain_h, minute=retrain_m),
-                  id="retrain_check", executor="train")
-    # P1-2.7 信号权重自动校准（月度，周日早晨）
-    cal_day, cal_h, cal_m = _parse_retrain_time(cfg["schedule"].get("weight_calibrate", "sun 06:00"))
-    sched.add_job(weight_calibrate, CronTrigger(day_of_week=cal_day, hour=cal_h, minute=cal_m),
-                  id="weight_calibrate")
+    for sp in build_job_specs(cfg):
+        if sp.job_id.startswith("intraday_"):
+            hh, mm = sp.spec.split(":")
+            sched.add_job(run_cycle, CronTrigger(day_of_week="mon-fri",
+                                                  hour=int(hh), minute=int(mm)),
+                          id=sp.job_id, args=[None, False])
+        elif sp.job_id == "close_summary":
+            hh, mm = _parse_time(sp.spec, "15:05")
+            sched.add_job(close_summary, CronTrigger(day_of_week="mon-fri",
+                                                     hour=hh, minute=mm),
+                          id=sp.job_id)
+        elif sp.job_id == "daily_update":
+            hh, mm = _parse_time(sp.spec, "15:30")
+            sched.add_job(daily_update, CronTrigger(day_of_week="mon-fri",
+                                                    hour=hh, minute=mm),
+                          id=sp.job_id)
+        elif sp.job_id == "retrain_check":
+            day, hh, mm = _parse_retrain_time(sp.spec)
+            sched.add_job(retrain_check, CronTrigger(day_of_week=day,
+                                                     hour=hh, minute=mm),
+                          id=sp.job_id, executor="train")
+        else:  # weight_calibrate
+            day, hh, mm = _parse_retrain_time(sp.spec)
+            sched.add_job(weight_calibrate, CronTrigger(day_of_week=day,
+                                                        hour=hh, minute=mm),
+                          id=sp.job_id)
     return sched

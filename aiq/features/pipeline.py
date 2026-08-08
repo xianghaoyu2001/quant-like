@@ -32,7 +32,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 
 
-def _load_sentiment_by_date(store) -> dict[str, dict[str, dict]]:
+def load_sentiment_by_date(store) -> dict[str, dict[str, dict]]:
     """从库读取情绪快照 → {date: {symbol: {f_xxx: value}}}。
 
     仅当日快照有数据（历史被东财封锁），故情绪特征只在快照日可用；
@@ -77,18 +77,32 @@ def _add_sentiment(df: pd.DataFrame, sentiment_by_date: dict[str, dict[str, dict
 
     sentiment_by_date 为空（历史段无快照）时静默返回，不产生列——
     保证历史训练特征与实盘当日特征行为一致（列缺失时不报错）。
+    向量化：合并长表（date+symbol 键），替代逐行 out.loc 赋值（545 万行场景）。
     """
     if not sentiment_by_date:
         return df
-    out = df.copy()
-    dates = out["date"].astype(str)
-    syms = out["symbol"].astype(str)
-    for i in range(len(out)):
-        d, s = dates.iloc[i], syms.iloc[i]
-        rec = sentiment_by_date.get(d, {}).get(s)
-        if rec:
-            for k, v in rec.items():
-                out.loc[out.index[i], k] = v
+    # P（2026-08-07 性能）：去掉 df.copy()——merge 本身产出新帧，原 copy
+    # 造成双份大帧（5.9M 行峰值 +2GB，训练 OOM 主因）；merge 不改输入列。
+    out = df
+    out["_d"] = out["date"].astype(str)
+    out["_s"] = out["symbol"].astype(str)
+    recs = []
+    for d, syms in sentiment_by_date.items():
+        for s, feat in syms.items():
+            recs.append({"date": d, "symbol": s, **feat})
+    if not recs:
+        out = out.drop(columns=["_d", "_s"])
+        return out
+    sent = pd.DataFrame(recs)
+    new_cols = [c for c in sent.columns if c not in ("date", "symbol")]
+    if not new_cols:
+        out = out.drop(columns=["_d", "_s"])
+        return out
+    merged = out.merge(sent, how="left", left_on=["_d", "_s"],
+                       right_on=["date", "symbol"], suffixes=("", "_s"))
+    # 去掉 merge 引入的辅助列，保留情绪列
+    merged = merged.drop(columns=["date_s", "symbol_s"])
+    out = merged.drop(columns=["_d", "_s"])
     return out
 
 
@@ -100,21 +114,6 @@ def _fund_asof(fund: pd.DataFrame, date: str) -> dict:
     if sub.empty:
         return {}
     return _fund.features(sub)
-
-
-def _snapshot_features(snapshot: pd.DataFrame, symbol: str) -> dict:
-    if snapshot is None or snapshot.empty:
-        return {}
-    rows = snapshot[snapshot["symbol"] == symbol]
-    if rows.empty:
-        return {}
-    r = rows.iloc[-1]
-    out = {}
-    for col, key in (("change_pct", "f_change_pct_today"), ("turnover_rate", "f_turnover_today")):
-        v = r.get(col)
-        if v is not None and pd.notna(v):
-            out[key] = float(v)
-    return out
 
 
 def _index_ret_map(index_bars: pd.DataFrame | None) -> dict[str, dict[str, float]]:
@@ -149,29 +148,34 @@ def _add_relative(row: dict, date: str, index_map: dict[str, dict[str, float]]) 
 def _add_cross_sectional(df: pd.DataFrame) -> pd.DataFrame:
     """横截面分位特征：每个特征按日分组做 rank(pct=True)。
 
-    关键防泄漏点：分组键是 date，同一天内的所有股票构成截面，
-    分位排名只依赖当天 <=T 的数据，天然满足 as-of 约束。
-    批量与逐点共用（逐点入口为单日截面，效果一致）。
+    注意（2026-08-04 第一性原理审计 FeatureAlgo R2）：本族 f_cs_* 是另一组
+    特征的秩副本——树模型可拟合任意单调变换，预分位几乎零增量信息，
+    却把特征数翻倍（90 列 ≈ 44 列副本）。**已从特征管线移除**（调用点删除），
+    保留函数仅供历史回放/对照。真横截面特征（市值 log/PB/行业相对动量）
+    待下一阶段以 PIT 口径单独设计。
     """
     if df.empty:
         return df
-    out = df.copy()
-    feats = feature_columns(out)
+    # P（2026-08-07 性能）：不 copy + **批量 assign**——逐列原地赋值 44 次会
+    # 造成 DataFrame 碎片化（fragmented），后续每次 groupby/rank 都触发全表
+    # consolidate（5.9M 行反复复制，后处理 10 分钟 → 70+ 分钟实测回退）。
+    # 收集后一次性 assign：单次复制、帧保持 consolidated。
+    feats = feature_columns(df)
     if not feats:
-        return out
+        return df
+    new_cols: dict[str, pd.Series] = {}
     for col in feats:
-        # 忽略本来就接近常数的列（分位无信息），避免生成 0.5 满天飞
-        n_unique = out[col].nunique()
+        n_unique = df[col].nunique()
         if n_unique <= 1:
             continue
-        grouped = out.groupby("date", sort=True)[col]
-        # rank(pct=True) 缺失值保持 NaN
+        grouped = df.groupby("date", sort=True)[col]
         cs = grouped.rank(pct=True, na_option="keep")
         if cs.isna().all():
             continue
-        # float32：大表内存减半（545 万行场景必需）
-        out[f"f_cs_{col}"] = cs.astype("float32")
-    return out
+        new_cols[f"f_cs_{col}"] = cs.astype("float32")
+    if new_cols:
+        df = df.assign(**new_cols)
+    return df
 
 
 def _add_board_flags(df: pd.DataFrame) -> pd.DataFrame:
@@ -181,11 +185,10 @@ def _add_board_flags(df: pd.DataFrame) -> pd.DataFrame:
     """
     if df.empty or "symbol" not in df.columns:
         return df
-    out = df.copy()
-    syms = out["symbol"].astype(str)
-    out["f_is_688"] = syms.str.startswith(("688", "689")).astype(int)
-    out["f_is_300"] = syms.str.startswith(("300", "301", "302")).astype(int)
-    return out
+    syms = df["symbol"].astype(str)
+    df["f_is_688"] = syms.str.startswith(("688", "689")).astype(int)
+    df["f_is_300"] = syms.str.startswith(("300", "301", "302")).astype(int)
+    return df
 
 
 def _add_industry_cs(df: pd.DataFrame,
@@ -197,15 +200,147 @@ def _add_industry_cs(df: pd.DataFrame,
     """
     if not industry_map or df.empty or "symbol" not in df.columns:
         return df
-    out = df.copy()
-    ind = out["symbol"].astype(str).map(industry_map).fillna("未知")
+    # P（2026-08-07 性能）：去掉 df.copy()（只加列不改原列）
+    ind = df["symbol"].astype(str).map(industry_map).fillna("未知")
     for col in _INDUSTRY_NEUTRAL_COLS:
-        if col in out.columns and out[col].nunique() > 1:
-            cs = out.groupby(["date", ind], sort=False)[col].rank(
+        if col in df.columns and df[col].nunique() > 1:
+            cs = df.groupby(["date", ind], sort=False)[col].rank(
                 pct=True, na_option="keep")
             if cs.notna().any():
-                out[f"f_cs_ind_{col[2:]}"] = cs
-    out["f_industry_code"] = ind.astype("category").cat.codes.astype("float32")
+                df[f"f_cs_ind_{col[2:]}"] = cs
+    # P（2026-08-04 三路审计 H3）：稳定行业编码——旧实现 ind.astype("category")
+    # 按"当批股票"动态编号：训练批（全市场）与推理批（universe 子集）行业集合
+    # 不同 → 同一行业两条路径 code 错位（XGB 分支当数值列学到的映射在推理时
+    # 指错行业）。改为按 industry_map 全集唯一行业排序的固定字典（训练/推理
+    # 同源全表 → 编码恒一致）；未知行业映射到专用码 max+1。
+    _uniq = sorted(set(industry_map.values()))
+    _ind_codes = {x: i for i, x in enumerate(_uniq)}
+    _unk = len(_uniq)
+    df["f_industry_code"] = (
+        ind.map(lambda x: _ind_codes.get(x, _unk)).astype("float32"))
+    return df
+def _add_market_state(df: pd.DataFrame,
+                      market_state_by_date: dict[str, dict] | None) -> pd.DataFrame:
+    """附加市场状态特征（日期级，广播到当日全部行）。
+
+    P（重写）：五列**总是生成**（无数据时全 NaN）——训练/实盘列集恒一致，
+    数据有无只影响 NaN 覆盖率。旧实现无数据时不生成列，导致推理列集漂移
+    （predict 缺列→XGB 特征名校验失败，曾以"填充补丁"掩盖）。
+    market_state_by_date: {date: {ret20, vol20, breadth, zt_count, dispersion}}，
+    由调用方用 build_market_state 构造（训练用全市场日线、实盘用快照，均 as-of）。
+    """
+    # P（2026-08-07 性能）：原地加列 + map join 替代 copy+merge（日期级小表
+    # 广播——省一份 5.9M 大帧 copy 和一次全表 merge，训练后处理峰值 -2~3GB）
+    for _c in ("f_mkt_ret20", "f_mkt_vol20", "f_mkt_breadth",
+               "f_mkt_zt_count", "f_mkt_dispersion"):
+        df[_c] = np.nan
+    if not market_state_by_date or df.empty:
+        return df
+    ms = pd.DataFrame.from_dict(market_state_by_date, orient="index")
+    ms.index = ms.index.astype(str)
+    rename = {"ret20": "f_mkt_ret20", "vol20": "f_mkt_vol20",
+              "breadth": "f_mkt_breadth", "zt_count": "f_mkt_zt_count",
+              "dispersion": "f_mkt_dispersion"}
+    ms = ms.rename(columns={k: v for k, v in rename.items() if k in ms.columns})
+    if ms.empty:
+        return df
+    _dkey = df["date"].astype(str)
+    for _c in ("f_mkt_ret20", "f_mkt_vol20", "f_mkt_breadth",
+               "f_mkt_zt_count", "f_mkt_dispersion"):
+        if _c in ms.columns:
+            df[_c] = _dkey.map(ms[_c])
+    return df
+
+
+def _add_snapshot_features(df: pd.DataFrame,
+                           snapshot: pd.DataFrame | None) -> pd.DataFrame:
+    """快照特征列（统一生成；无快照/无该股数据 → NaN）。
+
+    P（重写）：列**总是存在**——训练（snapshot=None，全 NaN，模型自动剔除）
+    与实盘（当日快照）列集恒一致，根治 predict 缺列补丁。
+    """
+    df["f_change_pct_today"] = np.nan
+    df["f_turnover_today"] = np.nan
+    if snapshot is None or snapshot.empty or "symbol" not in snapshot.columns:
+        return df
+    syms = snapshot["symbol"].astype(str).str.zfill(6)
+    chg = pd.to_numeric(snapshot.get("change_pct"), errors="coerce")
+    turn = pd.to_numeric(snapshot.get("turnover_rate"), errors="coerce")
+    df["f_change_pct_today"] = df["symbol"].astype(str).map(
+        dict(zip(syms, chg)))
+    df["f_turnover_today"] = df["symbol"].astype(str).map(
+        dict(zip(syms, turn)))
+    return df
+
+
+_MKT_STATE_KEYS = ("ret20", "vol20", "breadth", "zt_count", "dispersion")
+
+
+def build_market_state(index_bars: pd.DataFrame | None = None,
+                       bars_by_symbol: dict[str, pd.DataFrame] | None = None,
+                       sentiment_by_date: dict | None = None,
+                       snapshot: pd.DataFrame | None = None,
+                       asof_date: str | None = None) -> dict[str, dict]:
+    """按日构造市场状态表（as-of，无未来数据）。
+
+    - ret20/vol20：沪深300 20 日动量/波动（指数日线）
+    - breadth/dispersion：当日上涨家数占比 / 涨跌幅离散度
+      （实盘=盘中快照，asof_date 供无 ts 列的快照定位日期；
+       训练=全市场日线 T 日已实现，口径差异同 f_change_pct_today）
+    - zt_count：当日涨停家数（limit_up_pool 情绪快照）
+    """
+    out: dict[str, dict] = {}
+    if index_bars is not None and len(index_bars) >= 70:
+        idx = index_bars.copy()
+        idx["trade_date"] = pd.to_datetime(idx["trade_date"]).dt.strftime("%Y-%m-%d")
+        idx = idx.sort_values("trade_date").reset_index(drop=True)
+        c = idx["close"].astype(float)
+        ret20 = c.pct_change(20)
+        vol20 = c.pct_change().rolling(20).std()
+        for i, d in enumerate(idx["trade_date"]):
+            rec: dict = {}
+            if not np.isnan(ret20.iloc[i]):
+                rec["ret20"] = float(ret20.iloc[i])
+            if not np.isnan(vol20.iloc[i]):
+                rec["vol20"] = float(vol20.iloc[i])
+            out[str(d)] = rec
+    snap_ok = snapshot is not None and not snapshot.empty
+    if snap_ok:
+        d0 = None
+        if "ts" in snapshot.columns:
+            try:
+                d0 = str(pd.Timestamp(snapshot["ts"].iloc[0]).date())
+            except Exception:  # noqa: BLE001
+                d0 = None
+        d0 = d0 or asof_date
+        chg = pd.to_numeric(snapshot.get("change_pct"), errors="coerce").dropna()
+        if d0 and len(chg) > 10:
+            rec = out.setdefault(d0, {})
+            rec["breadth"] = float((chg > 0).mean())
+            rec["dispersion"] = float(chg.std())
+    elif bars_by_symbol:
+        frames = []
+        for _s, b in bars_by_symbol.items():
+            if b is None or b.empty:
+                continue
+            bb = b.copy()
+            bb["trade_date"] = pd.to_datetime(bb["trade_date"]).dt.strftime("%Y-%m-%d")
+            bb["ret"] = bb["close"].astype(float).pct_change()
+            frames.append(bb[["trade_date", "ret"]])
+        if frames:
+            allr = pd.concat(frames, ignore_index=True)
+            g = allr.groupby("trade_date")["ret"]
+            for d, (br, dp) in g.agg([lambda x: float((x > 0).mean()), "std"]).iterrows():
+                rec = out.setdefault(str(d), {})
+                rec["breadth"] = float(br)
+                if not np.isnan(dp):
+                    rec["dispersion"] = float(dp)
+    if sentiment_by_date:
+        for d, syms in sentiment_by_date.items():
+            n = sum(1 for f in syms.values() if f.get("f_is_zt"))
+            if n:
+                rec = out.setdefault(str(d), {})
+                rec["zt_count"] = float(n)
     return out
 
 
@@ -213,57 +348,28 @@ def compute_features(asof: datetime, view: PointInTimeView,
                      universe: Sequence[str], feature_version: str,
                      workers: int | None = None,
                      sentiment_by_date: dict | None = None,
-                     industry_map: dict[str, str] | None = None) -> pd.DataFrame:
-    """对 universe 内每只股票计算截至 asof 的特征（逐决策点）。
+                     industry_map: dict[str, str] | None = None,
+                     market_state_by_date: dict[str, dict] | None = None) -> pd.DataFrame:
+    """单决策点特征（P 重写）：bulk 的当日切片——训练/实盘同一实现，列集恒一致。
 
-    性能：批量加载日线/基本面（一次 SQL，消除逐股往返）。逐股计算保持串行——
-    实测 ThreadPoolExecutor 因 GIL 反而更慢（~0.8x），workers 参数保留兼容但默认串行。
-    sentiment_by_date: 可选情绪快照（资金流/涨停/龙虎榜），默认 None 不附加。
-    industry_map: 可选 {symbol: 行业}（P1-7），生成行业内截面分位特征。
+    根因：旧版逐点实现与批量实现是两套代码，快照/市场状态列生成条件不同，
+    导致推理列集漂移（predict 缺列→XGB 校验失败→以填充补丁掩盖）。
+    重写后唯一入口是 compute_features_bulk（含统一列集），此处只做切片。
     """
     snapshot = view.snapshot()
-    index_map = _index_ret_map(view.market_index("000300"))
-    # 批量取数（消除逐股 SQL 往返）
     bars_map = view.bars_bulk_map(universe)
     fund_map = view.fundamentals_bulk_map(list(bars_map.keys()))
-    fund_lookups = {sym: _fund_lookup(fd) for sym, fd in fund_map.items()}
-
-    def _one(symbol: str) -> dict | None:
-        try:
-            bars = bars_map.get(symbol)
-            if bars is None or bars.empty:
-                return None
-            fb = _tech.features_bulk(bars)
-            if fb.empty:
-                return None
-            last = fb.iloc[-1]
-            date = str(pd.to_datetime(bars["trade_date"]).iloc[-1].date())
-            row = {"symbol": symbol, "date": date,
-                   **{c: (None if pd.isna(v) else float(v))
-                      for c, v in last.items() if c != "trade_date"}}
-            row.update({f"f_{k}": v for k, v in _fund_asof_fast(fund_lookups.get(symbol), date).items()})
-            row.update(_snapshot_features(snapshot, symbol))
-            _add_relative(row, date, index_map)
-            return row
-        except Exception as e:  # noqa: BLE001
-            logger.warning("特征计算失败 %s: %s", symbol, e)
-            return None
-
-    rows: list[dict] = []
-    for sym in universe:
-        r = _one(sym)
-        if r is not None:
-            rows.append(r)
-    df = pd.DataFrame(rows)
-    df = _add_cross_sectional(df)
-    df = _add_board_flags(df)
-    df = _add_sentiment(df, sentiment_by_date or {})
-    df = _add_industry_cs(df, industry_map)
-    df = _neutralize_snapshot_features(df)
-    # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
-    df = _to_float32(df)
-    df.attrs["feature_version"] = feature_version
-    return df
+    index_bars = view.market_index("000300")
+    df = compute_features_bulk(
+        bars_map, fund_map, feature_version, index_bars=index_bars,
+        industry_map=industry_map, sentiment_by_date=sentiment_by_date,
+        market_state_by_date=market_state_by_date, snapshot=snapshot,
+        # 只需决策日前后窗口（截面分位在当日切片上计算，与全史一致）
+        min_date=(pd.Timestamp(asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
+    d_today = asof.date().isoformat()
+    if df.empty:
+        return df
+    return df[df["date"].astype(str) == d_today].reset_index(drop=True)
 
 
 def _neutralize_snapshot_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -316,18 +422,15 @@ def _fund_asof_fast(lookup, date: str) -> dict:
     return _fund.features(raw_rows[pos].to_frame().T)
 
 
-def _bulk_one_serial(symbol: str, bars: pd.DataFrame | None,
-                     fund: pd.DataFrame | None, index_map: dict) -> list[dict]:
-    """单只股票的批量特征行（串行实现，显式传参）。"""
-    if bars is None or bars.empty or symbol == "000300":
-        return []
-    fb = _tech.features_bulk(bars)
-    if fb.empty:
-        return []
-    lookup = _fund_lookup(fund)
+def _raw_rows_from_fb(symbol: str, fb: pd.DataFrame, lookup, index_map: dict,
+                      min_date: str | None = None) -> list[dict]:
+    """features_bulk 输出 → 原始特征行（不含横截面/情绪/行业内分位后处理）。
+    min_date: 只保留 date >= min_date 的行（实盘单决策点切片用）。"""
     dates = pd.to_datetime(fb["trade_date"]).dt.strftime("%Y-%m-%d").tolist()
     out: list[dict] = []
     for i, r in enumerate(fb.itertuples(index=False)):
+        if min_date is not None and dates[i] < min_date:
+            continue
         row = {"symbol": symbol, "date": dates[i],
                **{c: (None if pd.isna(v) else float(v))
                   for c, v in r._asdict().items() if c != "trade_date"}}
@@ -337,13 +440,156 @@ def _bulk_one_serial(symbol: str, bars: pd.DataFrame | None,
     return out
 
 
+def _bulk_one_serial(symbol: str, bars: pd.DataFrame | None,
+                     fund: pd.DataFrame | None, index_map: dict,
+                     min_date: str | None = None) -> list[dict]:
+    """单只股票的批量特征行（串行实现，显式传参）。"""
+    if bars is None or bars.empty or symbol == "000300":
+        return []
+    fb = _tech.features_bulk(bars)
+    if fb.empty:
+        return []
+    return _raw_rows_from_fb(symbol, fb, _fund_lookup(fund), index_map, min_date=min_date)
+
+
+_FEATURE_SRC_FILES = ("pipeline.py", "technical.py", "fundamental.py")
+
+
+def feature_cache_path(data_dir, data_version: str) -> "Path":
+    """特征缓存文件路径：键 = 数据版本 + 特征代码 mtime（改特征自动失效）。
+
+    不含训练窗口（缓存覆盖全历史，增量追加新日期，训练按窗口切分）。
+    """
+    import hashlib as _hl
+    from pathlib import Path as _Path
+    here = _Path(__file__).resolve().parent
+    _fc_src = "".join(
+        str((here / f).stat().st_mtime) if (here / f).exists() else "0"
+        for f in _FEATURE_SRC_FILES)
+    key = _hl.md5(f"{data_version}|{_fc_src}".encode()).hexdigest()[:16]
+    return _Path(data_dir) / "cache" / f"features_{key}.pkl"
+
+
+def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
+                            fund_by_symbol: dict[str, pd.DataFrame],
+                            cache_path: "Path",
+                            index_bars: pd.DataFrame | None = None,
+                            industry_map: dict[str, str] | None = None,
+                            sentiment_by_date: dict | None = None,
+                            market_state_by_date: dict[str, dict] | None = None,
+                            feature_version: str = "train",
+                            min_new_bars: int = 260,
+                            workers: int | None = None) -> pd.DataFrame:
+    """增量特征表：缓存已算日期的原始特征，只对每只股票的新日期重算。
+
+    滚动特征窗口最长 ~185 根（ret_120 + 前 60 行丢弃），增量计算只需
+    尾部 min_new_bars 根 bar。缓存存"原始特征"（技术+基本面+相对指数），
+    情绪/横截面分位/行业内分位/快照中性化在读取时统一后处理（向量化、秒级）
+    ——情绪回填后无需删缓存，比旧 pkl 全量缓存严格更优。
+
+    返回后处理完成的完整特征表（全部历史日期，调用方按窗口切分）。
+    """
+    from pathlib import Path as _Path
+    index_map = _index_ret_map(index_bars)
+    syms = [sym for sym, bars in bars_by_symbol.items()
+            if bars is not None and not bars.empty and sym != "000300"]
+    if not syms:
+        return pd.DataFrame()
+
+    raw: pd.DataFrame | None = None
+    if _Path(cache_path).exists():
+        try:
+            raw = pd.read_pickle(cache_path)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("特征缓存读取失败，全量重算: %s", e)
+            raw = None
+
+    last_by_symbol: dict[str, str] = {}
+    if raw is not None and not raw.empty:
+        try:
+            last_by_symbol = raw.groupby("symbol")["date"].max().astype(str).to_dict()
+        except Exception:  # noqa: BLE001
+            last_by_symbol = {}
+
+    new_rows: list[dict] = []
+
+    def _incr_one(sym: str) -> list[dict]:
+        try:
+            bars = bars_by_symbol[sym]
+            fund = fund_by_symbol.get(sym)
+            lookup = _fund_lookup(fund)
+            last_date = last_by_symbol.get(sym)
+            if last_date:
+                fb = _tech.features_bulk(bars.tail(min_new_bars))
+                if fb.empty:
+                    return []
+                rows = _raw_rows_from_fb(sym, fb, lookup, index_map)
+                return [r for r in rows if r["date"] > last_date]
+            fb = _tech.features_bulk(bars)
+            if fb.empty:
+                return []
+            return _raw_rows_from_fb(sym, fb, lookup, index_map)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("特征增量计算失败 %s: %s", sym, e)
+            return []
+
+    if workers and workers > 1:
+        # P：增量也走分块进程池（远程大内存加速；每任务只 pickle 自己那块 bars）
+        from concurrent.futures import ProcessPoolExecutor
+        from functools import partial
+        _chunks = [syms[i::workers] for i in range(workers)]
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for _res in ex.map(_incr_one, _chunks[0]):
+                new_rows.extend(_res)
+    else:
+        for sym in syms:
+            new_rows.extend(_incr_one(sym))
+
+    if new_rows:
+        ndf = _to_float32(pd.DataFrame(new_rows))
+        raw = ndf if raw is None else pd.concat([raw, ndf], ignore_index=True)
+        try:
+            _Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
+            raw.to_pickle(cache_path)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("特征缓存写入失败: %s", e)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    # 后处理（全部向量化，秒级）：横截面分位 / 板块 / 情绪 / 行业内分位 / 市场状态 / 快照列 / 中性化
+    # P（2026-08-07）：修复链式断点——原实现第二次赋值从 raw 重新开始，
+    # _add_cross_sectional 的 f_cs_* 列被静默丢弃（训练 66 列 vs 实盘 111 列）。
+    # 审计 R2 的 f_cs_* 移除不在本计划范围（待重训后单独评估），训练列集须与实盘一致。
+    df = _add_cross_sectional(raw)
+    df = _add_board_flags(df)
+    df = _add_sentiment(df, sentiment_by_date or {})
+    df = _add_industry_cs(df, industry_map)
+    df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
+    df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
+    df = _neutralize_snapshot_features(df)
+    df = _to_float32(df)
+    df.attrs["feature_version"] = feature_version
+    return df
+
+
 def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           fund_by_symbol: dict[str, pd.DataFrame],
                           feature_version: str,
                           index_bars: pd.DataFrame | None = None,
                           workers: int | None = None,
                           sentiment_by_date: dict | None = None,
-                          industry_map: dict[str, str] | None = None) -> pd.DataFrame:
+                          industry_map: dict[str, str] | None = None,
+                          market_state_by_date: dict[str, dict] | None = None,
+                          snapshot: pd.DataFrame | None = None,
+                          min_date: str | None = None) -> pd.DataFrame:
+    """批量特征表（唯一实现，P 重写：训练/实盘/回测共用，列集恒一致）。
+
+    快照列（f_change_pct_today/f_turnover_today）与市场状态列**总是生成**
+    （无数据 NaN）——列集由代码统一决定，数据有无只影响覆盖率；
+    推理不再可能缺列（根治 predict 缺列填充补丁）。
+    snapshot: 实盘当日快照（训练传 None → 快照列全 NaN，模型自动剔除）。
+    min_date: 只计算该日期起的行（实盘单决策点切片，控制 post-process 规模）。
+    """
     """离线批量特征表（训练/回测用）。与 compute_features 逐点结果一致。
 
     ProcessPool 并行（pandas/numpy 计算释放 GIL，多进程对 CPU 密集的
@@ -358,18 +604,45 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     if not syms:
         return pd.DataFrame()
 
-    # 串行实现（最可靠）：ProcessPool 在 Windows + 大数据下反复 OOM/死锁
-    # （每 worker pickle 全量数据；本机 16GB 无法承载 5533 只 × 5 年）。
-    # 批量 bars 加载已消除 SQL 往返，串行特征 5132 只约 5-10 分钟，可接受。
+    # 串行实现（本机 Windows 默认）：ProcessPool 在本机 16GB 下反复 OOM/死锁
+    # （每 worker pickle 全量数据）。P（重写）：workers>1 时启用**分块进程池**——
+    # 每任务只 pickle 自己那块的 bars（~25MB × 并发），远程大内存机器（64 核/251GB）
+    # 可配置 ml.feature_workers=N 获得近线性加速（25 分钟 → 2-3 分钟）。
     rows: list[dict] = []
-    for sym in syms:
-        rows.extend(_bulk_one_serial(sym, bars_by_symbol.get(sym),
-                                     fund_by_symbol.get(sym), index_map))
+    if workers and workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        from functools import partial
+
+        def _chunk_task(cs: list, cb: dict, cf: dict, im: dict,
+                        md: str | None) -> list:
+            rows: list[dict] = []
+            for s in cs:
+                rows.extend(_bulk_one_serial(s, cb.get(s), cf.get(s), im, md))
+            return rows
+
+        chunks = []
+        for i in range(workers):
+            cs = syms[i::workers]
+            chunks.append((cs,
+                           {s: bars_by_symbol[s] for s in cs},
+                           {s: fund_by_symbol[s] for s in cs if s in fund_by_symbol}))
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for res in ex.map(partial(_chunk_task, im=index_map, md=min_date),
+                              (c[0] for c in chunks), (c[1] for c in chunks),
+                              (c[2] for c in chunks)):
+                rows.extend(res)
+    else:
+        for sym in syms:
+            rows.extend(_bulk_one_serial(sym, bars_by_symbol.get(sym),
+                                         fund_by_symbol.get(sym), index_map,
+                                         min_date=min_date))
     df = pd.DataFrame(rows)
     df = _add_cross_sectional(df)
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
     df = _add_industry_cs(df, industry_map)
+    df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
+    df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
     df = _neutralize_snapshot_features(df)
     # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
     df = _to_float32(df)

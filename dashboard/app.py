@@ -5,8 +5,14 @@
 
 from __future__ import annotations
 
+import json
+import glob
+import os
+import subprocess
 import sys
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -23,19 +29,24 @@ cfg = load_config()
 store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
 
 # schema 健康检查：旧进程（缓存旧模块）或旧库缺新表时，立即给出明确指引
-try:
-    _tabs = {r["name"] for r in store.query(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    _need = ["llm_cost_daily", "alert_log", "snapshot_daily_agg", "forecast_event"]
-    _miss = [t for t in _need if t not in _tabs]
-    if _miss:
-        _nl = chr(10)
-        st.error("数据库缺少新功能所需表：" + ", ".join(_miss)
-                 + "。原因：面板进程使用了旧版代码（或数据库由旧版程序维护）。"
-                 + _nl + "修复：1) 完全关闭本面板窗口后重新启动（streamlit run dashboard/app.py）；"
-                 + _nl + "2) 若仍报错，运行 python scripts/migrate_schema.py 迁移数据库。")
-except Exception as _e:  # noqa: BLE001
-    st.warning("schema 检查跳过: %s" % _e)
+@st.cache_data(ttl=600)
+def _schema_check() -> None:
+    try:
+        _tabs = {r["name"] for r in store.query(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        _need = ["llm_cost_daily", "alert_log", "snapshot_daily_agg", "forecast_event"]
+        _miss = [t for t in _need if t not in _tabs]
+        if _miss:
+            _nl = chr(10)
+            st.error("数据库缺少新功能所需表：" + ", ".join(_miss)
+                     + "。原因：面板进程使用了旧版代码（或数据库由旧版程序维护）。"
+                     + _nl + "修复：1) 完全关闭本面板窗口后重新启动（streamlit run dashboard/app.py）；"
+                     + _nl + "2) 若仍报错，运行 python scripts/migrate_schema.py 迁移数据库。")
+    except Exception as _e:  # noqa: BLE001
+        st.warning("schema 检查跳过: %s" % _e)
+
+
+_schema_check()
 
 
 ACTION_CN = {"buy": "买入", "sell": "卖出", "hold": "观望"}
@@ -54,8 +65,119 @@ CALC_NOTES = """
 """
 
 
+def _dt_today():
+    """今天日期（手动交易表单默认值）。"""
+    from datetime import date as _d
+    return _d.today()
+
+
+def _record_manual_trade(store, side: str, symbol: str, qty: int, price: float,
+                         fee: float, date: str) -> None:
+    """手动交易记账（合入 paper_position + 同步模拟现金）。
+    买入=累加（加权平均成本）+扣现金；卖出=减仓+已实现盈亏+回现金；清仓时峰值/买入日期
+    存档（position_archive）——重买（记账还原）时恢复（P：防峰值丢失→止盈线失真）。
+    P2（2026-08-06 用户要求）：总资产必须反映真实盈亏（100 万本金+赚的）——
+    手动买卖同步 paper_account.cash（买入扣/卖出加），否则手动持仓市值白送/蒸发，
+    总资产数字失真。隔离的是"自动交易触发"（手动买卖不进入系统信号/周期推荐），
+    不是账目。"""
+    import time as _t
+    from aiq.common.timezone import now as _tz
+    ts = _tz().isoformat()
+    cid = f"manual_{_t.time():.0f}"
+    sym = str(symbol).zfill(6)
+    row = store.query_one("SELECT * FROM paper_position WHERE symbol=?", (sym,))
+    if side == "buy":
+        amt = qty * price + fee
+        store.execute("UPDATE paper_account SET cash=cash-?", (round(amt, 2),))
+        if row:
+            old_qty = int(row["qty"])
+            old_cost = float(row["avg_cost"])
+            new_qty = old_qty + qty
+            avg = (old_cost * old_qty + price * qty) / new_qty
+            peak = max(float(row["peak_price"] or 0), price)
+            store.execute(
+                "UPDATE paper_position SET qty=?, available_qty=qty, avg_cost=?, "
+                "last_price=?, peak_price=?, buy_date=COALESCE(buy_date,?) "
+                "WHERE symbol=?", (new_qty, round(avg, 4), price, peak, date, sym))
+        else:
+            # P：重买恢复存档（记账还原场景——峰值/买入日期保留真实持仓期）
+            arch = store.query_one(
+                "SELECT peak_price, buy_date FROM position_archive WHERE symbol=?", (sym,))
+            if arch and (arch["peak_price"] or arch["buy_date"]):
+                peak = max(float(arch["peak_price"] or 0), price)
+                bd = arch["buy_date"] or date
+                store.execute(
+                    "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
+                    "realized_pnl, buy_date, peak_price) VALUES(?,?,?,?,?,0,?,?)",
+                    (sym, qty, qty, price, price, bd, peak))
+                store.execute("DELETE FROM position_archive WHERE symbol=?", (sym,))
+            else:
+                store.execute(
+                    "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
+                    "realized_pnl, buy_date, peak_price) VALUES(?,?,?,?,?,0,?,?)",
+                    (sym, qty, qty, price, price, date, price))
+        store.execute(
+            "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
+            "realized_pnl, cycle_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            (ts, sym, side, qty, price, fee, None, None, cid))
+    else:  # sell
+        if not row:
+            return
+        old_qty = int(row["qty"])
+        avg = float(row["avg_cost"])
+        sell_qty = min(qty, old_qty)
+        pnl = (price - avg) * sell_qty - fee
+        amt = sell_qty * price - fee
+        store.execute("UPDATE paper_account SET cash=cash+?", (round(amt, 2),))
+        new_qty = old_qty - sell_qty
+        if new_qty <= 0:
+            # P：清仓前存档峰值/买入日期（供重买恢复）
+            store.execute(
+                "INSERT OR REPLACE INTO position_archive(symbol, peak_price, buy_date, closed_at) "
+                "VALUES(?,?,?,?)",
+                (sym, row.get("peak_price"), row.get("buy_date"), ts))
+            store.execute("DELETE FROM paper_position WHERE symbol=?", (sym,))
+        else:
+            store.execute(
+                "UPDATE paper_position SET qty=?, available_qty=qty, "
+                "realized_pnl=realized_pnl+? WHERE symbol=?",
+                (new_qty, round(pnl, 2), sym))
+        store.execute(
+            "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
+            "realized_pnl, cycle_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            (ts, sym, side, sell_qty, price, fee, None, round(pnl, 2), cid))
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _live_prices(symbols: tuple[str, ...]) -> dict[str, float]:
+    """实时价（腾讯批量行情，30 秒缓存）——面板信号/持仓实时价列。
+    失败返回空 dict（列显示 None，不阻断页面）。"""
+    if not symbols:
+        return {}
+    try:
+        from aiq.data.provider import TencentProvider
+        df = TencentProvider().spot(list(symbols))
+        return {str(r["symbol"]).zfill(6): float(r["price"])
+                for _, r in df.iterrows() if r.get("price")}
+    except Exception as _e:  # noqa: BLE001
+        return {}
+
+
+@st.cache_data(ttl=300)
 def _names() -> dict[str, str]:
+    """instrument 代码→名称映射（5 分钟缓存；原每帧 3 次全表查询）。"""
     return {r["symbol"]: r["name"] for r in store.query("SELECT symbol, name FROM instrument")}
+
+
+@st.cache_data(ttl=300)
+def _cached_ic(model_version: str, label_h: int) -> dict | None:
+    """样本外 IC/ICIR（5 分钟缓存；原顶部 KPI 与控制台各算一次，单帧最多 3 次
+    全表扫 prediction + 日线大表）。"""
+    from aiq.pipeline.auto import compute_ic
+    try:
+        return compute_ic(store, model_version, label_h)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _universe_search(q: str, names: dict[str, str]) -> None:
@@ -92,7 +214,10 @@ def _universe_search(q: str, names: dict[str, str]) -> None:
 def latest_cycle() -> str | None:
     # 按周期运行时刻排序（cycle_id 内嵌运行时间 cyc_YYYYMMDD_HHMMSS）；
     # 不能用 signal.ts：as-of 回放周期的 ts 是决策时刻（可能早于老周期），字符串排序会选出过时周期
-    rows = store.query("SELECT DISTINCT cycle_id FROM signal ORDER BY cycle_id DESC LIMIT 1")
+    # P：只认标准周期（cyc_ 前缀），排除 smoke/replay 等测试周期污染展示
+    rows = store.query(
+        "SELECT DISTINCT cycle_id FROM signal WHERE cycle_id LIKE 'cyc_%' "
+        "ORDER BY cycle_id DESC LIMIT 1")
     return rows[0]["cycle_id"] if rows else None
 
 
@@ -171,12 +296,8 @@ def _overview_kpis() -> None:
         m = store.latest_model("lgb")
         ic_txt = "-"
         if m:
-            try:
-                from aiq.pipeline.auto import compute_ic
-                ic = compute_ic(store, m["model_version"], cfg["ml"]["label_h"])
-                ic_txt = f"{ic['ic_mean']:.3f}" if ic else "样本不足"
-            except Exception:  # noqa: BLE001
-                pass
+            ic = _cached_ic(m["model_version"], cfg["ml"]["label_h"])
+            ic_txt = f"{ic['ic_mean']:.3f}" if ic else "样本不足"
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("总资产", f"{row['total_asset']:,.0f}" if row else "-")
         k2.metric("持仓", f"{pos_n['n']} 只" if pos_n else "-")
@@ -212,8 +333,8 @@ _auto_refresh = st.sidebar.checkbox("自动刷新（每 60 秒）", value=False,
                                     help="阅读时建议关闭；开启后每 60 秒应用内刷新一次（不重载页面）")
 st.sidebar.button("🔄 立即刷新", help="手动刷新当前数据")
 
-tab_sig, tab_sent, tab_debate, tab_console, tab_bt, tab_paper, tab_cost, tab_log = st.tabs(
-    ["实时信号", "行情情绪", "多智能体辩论报告", "控制台", "回测", "模拟盘", "成本与状态", "运行日志"])
+tab_sig, tab_sent, tab_debate, tab_console, tab_bt, tab_paper, tab_manual, tab_cost, tab_log = st.tabs(
+    ["实时信号", "行情情绪", "多智能体辩论报告", "控制台", "回测", "模拟盘", "手动交易", "成本与状态", "运行日志"])
 
 with tab_sig:
     cid = latest_cycle()
@@ -242,6 +363,11 @@ with tab_sig:
         hold_mask = df["symbol"].map(vaction) == "hold"
         llm_disp = llm_disp.astype(object).where(~hold_mask, other="观望")
         df["LLM分"] = llm_disp
+        # P（2026-08-05 显示修正）：买入候选的 LLM"观望"改"无异议"——低确信 hold
+        # 不否决 ML 排名（新汇总规则），"观望"并排"买入"易误读为矛盾
+        _buy_syms = set(df[df["action"] == "buy"]["symbol"])
+        df.loc[(df["LLM分"].astype(str) == "观望") & df["symbol"].isin(_buy_syms),
+               "LLM分"] = "无异议"
         df["最终分"] = df["final_score"].round(3)
 
         # RL（PPO）仓位建议：rl_weight 非零 = 建议增持/减持（结合组合再平衡目标）
@@ -253,9 +379,11 @@ with tab_sig:
         # 持仓标注（可读性）：持仓股显示名加 📌 前缀 + 独立"持仓"列
         holdings = {r["symbol"] for r in store.query("SELECT symbol FROM paper_position")}
         df["持仓"] = df["symbol"].isin(holdings).map({True: "📌 持仓", False: ""})
+        # P（2026-08-05 用户要求）：不筛选——全量信号展示（含池外 hold 行），
+        # 用户可用搜索/筛选器自行过滤。原 _keep 过滤池外常数行被移除。
         df["显示名"] = df["symbol"] + " " + df["名称"]
-        df["显示名"] = df.apply(
-            lambda r: ("📌 " if r["symbol"] in holdings else "") + r["显示名"], axis=1)
+        df["显示名"] = df["显示名"].where(
+            ~df["symbol"].isin(holdings), "📌 " + df["显示名"])
 
         # 股票搜索：先搜当前周期信号；无结果则全市场搜索（instrument + 最近行情 + 历史信号）
         q = st.text_input("🔍 搜索股票（代码或名称，如 600519 / 茅台）", "")
@@ -273,10 +401,40 @@ with tab_sig:
             df = df[df["action"] == "sell"]
         elif _filter == "仅观望":
             df = df[df["action"] == "hold"]
-        show = df[["显示名", "持仓", "推荐度", "算法分", "LLM分", "RL建议", "最终分"]].rename(
+        # P（2026-08-05 用户要求）：现价列——关键行（候选/买卖/持仓）抓腾讯实时，
+        # 其余行用最新快照价（全市场覆盖；全量实时抓取 URL 超长不可行）
+        try:
+            _key = df[(df["is_candidate"].fillna(0) == 1) | (df["action"] != "hold")
+                      | (df["symbol"].isin(holdings))]
+            _lp = _live_prices(tuple(_key["symbol"].unique())) if not _key.empty else {}
+            _snap = {r["symbol"]: r["price"] for r in store.query(
+                "SELECT symbol, price FROM realtime_snapshot "
+                "WHERE ts=(SELECT MAX(ts) FROM realtime_snapshot)")}
+            df["现价"] = df["symbol"].map(lambda s: _lp.get(s) or _snap.get(s))
+        except Exception:
+            df["现价"] = None
+        # P（2026-08-05 用户要求）：卖出参考价——持仓行显示动态止盈线/成本止损线
+        # （与持仓 tab/微信简报同口径：浮盈越厚线越紧，max(5%, 10%×(1-min(浮盈,40%)))）
+        def _sell_ref(sym: str) -> str:
+            if sym not in holdings:
+                return ""
+            r = store.query_one(
+                "SELECT avg_cost, peak_price FROM paper_position WHERE symbol=?", (sym,))
+            if not r:
+                return ""
+            cost = float(r["avg_cost"] or 0)
+            peak = float(r["peak_price"] or cost)
+            px = df.loc[df["symbol"] == sym, "现价"]
+            px = float(px.iloc[0]) if len(px) and pd.notna(px.iloc[0]) else 0.0
+            pnl = px / cost - 1 if cost and px else 0.0
+            trail = max(0.05, 0.10 * (1 - min(max(pnl, 0.0), 0.4)))
+            return f"止盈 {peak * (1 - trail):.2f} / 止损 {cost * 0.92:.2f}"
+        df["卖出参考"] = df["symbol"].map(_sell_ref)
+        show = df[["显示名", "持仓", "推荐度", "算法分", "LLM分", "RL建议", "现价", "卖出参考", "最终分"]].rename(
             columns={"显示名": "股票"})
         st.subheader(f"最近周期 {cid}（信号 {len(df)} 条）")
-        st.caption("RL建议 = PPO 仓位调整（正增持/负减持，组合再平衡视角，仅研究参考）；与算法分、LLM 裁定共同构成最终推荐依据。")
+        st.caption("现价 = 腾讯实时行情（30 秒缓存，候选/持仓行）+ 周期快照（其余行）；"
+                   "卖出参考 = 持仓行动态止盈线/成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）。")
         if (df["news_score"].fillna(0) == 0).all() and not df.empty:
             st.caption("注：本周期新闻/公告情绪为空（个别公告源不可达），LLM 分来自多智能体辩论裁定。")
         st.dataframe(
@@ -412,10 +570,26 @@ with tab_debate:
                         st.code(r["context"][:2500], language=None)
 
 with tab_console:
-    import threading as _threading
-    import subprocess as _subprocess
     from aiq.pipeline.auto import is_paused, set_paused, should_retrain
     from aiq.scheduler import manager as _sched
+
+    _ROOT = Path(__file__).resolve().parent.parent
+
+    def _launch(argv: list[str]) -> int:
+        """后台子进程执行 CLI（P：原线程内 run_cycle/run_training 与 UI 同进程
+        抢 CPU/GPU 并共享 store._lock，长任务会卡住面板查询）。
+        冻结版（aiq-dashboard.exe）调用同目录 aiq.exe；开发版调 python -m aiq.cli。"""
+        if getattr(sys, "frozen", False):
+            exe = Path(sys.executable).resolve().parent / "aiq.exe"
+            cmd, cwd = [str(exe), *argv], str(exe.parent)
+        else:
+            cmd, cwd = [sys.executable, "-m", "aiq.cli", *argv], str(_ROOT)
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        p = subprocess.Popen(cmd, cwd=cwd, env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return p.pid
 
     # ---- 调度器控制 ----
     st.subheader("调度器（全自动运行）")
@@ -426,6 +600,40 @@ with tab_console:
     sc2.metric("暂停状态", "暂停中" if is_paused(store) else "运行中")
     m = store.latest_model("lgb")
     sc3.metric("当前模型", m["model_version"][-8:] if m else "无")
+    # P：市场状态（regime）展示——牛/中性/熊，附当日宽度
+    _regime = None
+    try:
+        from aiq.signals.regime import current_regime
+        _regime = current_regime(store)
+    except Exception:  # noqa: BLE001
+        pass
+    _REGIME_CN = {"bull": "🐂 牛", "neutral": "⚪ 中性", "bear": "🐻 熊"}
+    rc1, rc2 = st.columns(2)
+    rc1.metric("市场状态", _REGIME_CN.get(_regime, "-"))
+    rc2.metric("信号参数档", ("regime 覆盖" if _regime in ("bull", "bear") else "基础档"))
+    # D 配置：组合熔断状态展示——峰值/净值/回撤 + 当日是否已触发减半
+    cb1, cb2, cb3 = st.columns(3)
+    try:
+        _peak_row = store.query_one("SELECT MAX(total_asset) AS peak FROM paper_equity")
+        _peak = float(_peak_row["peak"]) if _peak_row and _peak_row["peak"] else 0.0
+        _last_row = store.query_one(
+            "SELECT total_asset FROM paper_equity ORDER BY ts DESC LIMIT 1")
+        _last = float(_last_row["total_asset"]) if _last_row else 0.0
+        _dd = (_peak - _last) / _peak if _peak > 0 else 0.0
+        cb1.metric("组合峰值", f"{_peak / 1e4:.1f}万" if _peak else "-")
+        cb2.metric("当前净值", f"{_last / 1e4:.1f}万" if _last else "-")
+        cb3.metric("峰值回撤", f"{_dd:.1%}" if _peak > 0 else "-")
+    except Exception:  # noqa: BLE001
+        pass
+    _cb_row = store.query_one("SELECT v FROM app_state WHERE k='circuit_breaker_date'")
+    _cb_date = _cb_row["v"] if _cb_row else ""
+    cb4, cb5 = st.columns(2)
+    cb4.metric("熔断阈值",
+               f"{float((cfg.get('risk_rules') or {}).get('circuit_breaker_drawdown', 0.10)):.0%}")
+    cb5.metric("熔断状态",
+               (f"今日已减半（{_cb_date}）"
+                if _cb_date == pd.Timestamp.now().strftime("%Y-%m-%d")
+                else (f"最近触发 {_cb_date}" if _cb_date else "未触发")))
     sb1, sb2 = st.columns(2)
     if sched_state == "运行中":
         if sb1.button("停止调度器"):
@@ -461,6 +669,12 @@ with tab_console:
         st.caption(f"自训练检查：{'需要重训 - ' if need else '正常 - '}{reason}；"
                    f"触发条件：IC < {cfg['ml'].get('ic_retrain_threshold', 0.02)} 或模型超 7 天或每周日；"
                    "OOS 走前验证：python scripts/eval_oos.py")
+        # 样本外 IC/ICIR（与自训练触发同口径；缓存 5 分钟，不再单独整块重复）
+        ic_info = _cached_ic(m["model_version"], cfg["ml"]["label_h"])
+        ic1, ic2 = st.columns(2)
+        ic1.metric("样本外IC（近30日）",
+                   f"{ic_info['ic_mean']:.3f}" if ic_info else "待样本积累")
+        ic2.metric("样本外ICIR", f"{ic_info['icir']:.2f}" if ic_info else "-")
 
         # ---- 算法模型实时信息（LGB + RL + 预测分布）----
         st.subheader("算法模型实时信息")
@@ -488,10 +702,13 @@ with tab_console:
             rc3.metric("RL 候选数", "-")
             st.caption("无 PPO 模型——RL 仓位建议未启用。可运行 python scripts/train_rl.py 训练。")
         # 当前周期预测区分度（防模型退化监控）
+        # P（2026-08-05）：用 raw_score（模型原始分）——原用 ml_score（池内归一化
+        # 分，90%+ 池外行恒为 0.5 常数）→ 唯一值被稀释 → 误报"区分度过低"
         lcid = latest_cycle()
         if lcid:
             sig = store.query(
-                "SELECT count(*) AS n, count(DISTINCT ml_score) AS d FROM signal WHERE cycle_id=?",
+                "SELECT count(*) AS n, count(DISTINCT raw_score) AS d FROM signal "
+                "WHERE cycle_id=? AND raw_score IS NOT NULL",
                 (lcid,))
             if sig:
                 sd1, sd2 = st.columns(2)
@@ -503,79 +720,29 @@ with tab_console:
                     st.caption(f"预测区分度 {sig[0]['d']}/{sig[0]['n']}（>0.5% 为健康）")
         # RL 仓位建议已并入「实时信号」页签（RL建议 列），此处不再重复展示
 
-    # ---- 立即执行 ----
+    # ---- 立即执行（子进程运行，不占面板进程；进度经 progress 文件回传）----
     st.subheader("立即执行")
     if "task_msg" not in st.session_state:
         st.session_state.task_msg = ""
     tb1, tb2, tb3 = st.columns(3)
     if tb1.button("立即跑一个周期"):
-        def _cyc():
-            from aiq.pipeline.cycle import run_cycle
-            try:
-                r = run_cycle(force=True)
-                st.session_state.task_msg = f"周期完成：{r}"
-            except Exception as e:  # noqa: BLE001
-                st.session_state.task_msg = f"周期失败：{e}"
-        _threading.Thread(target=_cyc, daemon=True).start()
-        st.info("周期已启动（约 10-20 分钟，含智能体分析；有新信号会推送微信）")
+        pid = _launch(["cycle", "--force"])
+        st.session_state.task_msg = f"周期已启动（PID {pid}，约 10-20 分钟，含智能体分析；有新信号会推送微信）"
+        st.info(st.session_state.task_msg)
     if tb2.button("立即训练模型"):
-        def _tr():
-            from aiq.pipeline.train import run_training
-            try:
-                v = run_training()
-                st.session_state.task_msg = f"训练完成：{v}"
-            except Exception as e:  # noqa: BLE001
-                st.session_state.task_msg = f"训练失败：{e}"
-        _threading.Thread(target=_tr, daemon=True).start()
-        st.info("训练已启动（约 30-60 分钟）")
+        pid = _launch(["train"])
+        st.session_state.task_msg = f"训练已启动（PID {pid}，约 30-60 分钟；LGB GPU + PPO GPU）"
+        st.info(st.session_state.task_msg)
     if tb3.button("运行回测"):
-        def _bt():
-            from aiq.pipeline.backtest import run_offline_backtest
-            try:
-                r = run_offline_backtest()
-                st.session_state.task_msg = f"回测完成：{r.metrics}"
-            except Exception as e:  # noqa: BLE001
-                st.session_state.task_msg = f"回测失败：{e}"
-        _threading.Thread(target=_bt, daemon=True).start()
-        st.info("回测已启动（约 10-30 分钟）")
+        pid = _launch(["backtest"])
+        st.session_state.task_msg = f"回测已启动（PID {pid}，约 10-30 分钟）"
+        st.info(st.session_state.task_msg)
     if st.session_state.task_msg:
         st.code(st.session_state.task_msg, language=None)
     # 后台任务进度监控（按钮/调度器触发均显示；running 时每 3 秒自动刷新）
     _task_progress_ui("cycle", "周期进度")
     _task_progress_ui("train", "训练进度")
     _task_progress_ui("backtest", "回测进度")
-
-    st.subheader("模型算法状态（自动进化）")
-    if m:
-        import json as _json
-        try:
-            metrics = _json.loads(m["metrics_json"] or "{}")
-        except Exception:  # noqa: BLE001
-            metrics = {}
-        from datetime import datetime as _dt
-        try:
-            age = (pd.Timestamp.now() - pd.Timestamp(m["trained_at"])).days
-        except Exception:  # noqa: BLE001
-            age = None
-        # 实际 IC/ICIR（与自训练触发同口径，可读性）
-        ic_info = None
-        try:
-            from aiq.pipeline.auto import compute_ic
-            ic_info = compute_ic(store, m["model_version"], cfg["ml"]["label_h"])
-        except Exception:  # noqa: BLE001
-            pass
-        mc1, mc2, mc3, mc4 = st.columns(4)
-        mc1.metric("样本外IC（近30日）",
-                   f"{ic_info['ic_mean']:.3f}" if ic_info else "待样本积累",
-                   delta=None)
-        mc2.metric("样本外ICIR",
-                   f"{ic_info['icir']:.2f}" if ic_info else "-",
-                   delta=None)
-        mc3.metric("验证集IC", f"{metrics.get('ic_valid', '-'):.3f}" if metrics.get("ic_valid") is not None else "-")
-        mc4.metric("验证集AUC", f"{metrics.get('auc_y_buy', '-'):.3f}" if metrics.get("auc_y_buy") else "-")
-        st.caption(f"模型年龄 {age} 天；自训练触发：IC < {cfg['ml'].get('ic_retrain_threshold', 0.02)} "
-                   f"或 ICIR < {cfg['ml'].get('icir_retrain_threshold', 0.15)} 或超 7 天；"
-                   "每周日自动重训，新模型自动生效，旧模型留档可回溯。")
 
     st.subheader("计算频率（推送/筛选周期）")
     import yaml
@@ -598,24 +765,23 @@ with tab_console:
     st.subheader("手动更新")
     st.caption("说明：全市场增量更新较慢（数千只股票，约 10-60 分钟），已改为后台执行，可在'运行日志'查看进度；"
                "新闻/公告只更新当前候选池，较快。")
-    import threading
-    if "update_thread" not in st.session_state:
-        st.session_state.update_thread = None
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
     b1, b2 = st.columns(2)
     if b1.button("更新行情数据（日线+财务，后台）"):
-        if st.session_state.update_thread and st.session_state.update_thread.is_alive():
+        if st.session_state.get("update_pid") and _pid_alive(st.session_state["update_pid"]):
             st.warning("已有更新任务在运行，请稍候")
         else:
-            def _run():
-                from aiq.scheduler.jobs import daily_update
-                try:
-                    daily_update()
-                except Exception as e:  # noqa: BLE001
-                    st.session_state.update_error = str(e)
-            st.session_state.update_thread = threading.Thread(target=_run, daemon=True)
-            st.session_state.update_thread.start()
-            st.success("后台更新已启动（全市场增量，约 10-60 分钟），请到'运行日志'查看进度")
-    if st.session_state.update_thread and st.session_state.update_thread.is_alive():
+            pid = _launch(["fetch"])
+            st.session_state.update_pid = pid
+            st.success(f"后台更新已启动（PID {pid}，全市场增量，约 10-60 分钟），请到'运行日志'查看进度")
+    if st.session_state.get("update_pid") and _pid_alive(st.session_state["update_pid"]):
         st.info("⏳ 行情更新进行中...")
     if b2.button("更新新闻/公告（当前候选池）"):
         with st.spinner("正在抓取候选池公告..."):
@@ -689,25 +855,31 @@ with tab_bt:
                                            max_value=1.0, value=0.0, step=0.05)
             submitted = st.form_submit_button("运行回测（约 10-30 分钟）")
         if submitted:
-            def _bt():
-                from aiq.pipeline.backtest import run_offline_backtest
-                try:
-                    r = run_offline_backtest(
-                        start=bt_start.strftime("%Y-%m-%d"),
-                        end=bt_end.strftime("%Y-%m-%d"),
-                        top_k=int(bt_topk),
-                        min_score=float(bt_min_score) or None)
-                    st.session_state.task_msg = f"回测完成：{r.metrics}"
-                except Exception as e:  # noqa: BLE001
-                    st.session_state.task_msg = f"回测失败：{e}"
-            _threading.Thread(target=_bt, daemon=True).start()
-            st.info("回测已启动（约 10-30 分钟）")
+            args = ["backtest", "--start", bt_start.strftime("%Y-%m-%d"),
+                    "--end", bt_end.strftime("%Y-%m-%d"), "--top-k", str(int(bt_topk))]
+            if bt_min_score:
+                args += ["--min-score", str(float(bt_min_score))]
+            pid = _launch(args)
+            st.info(f"回测已启动（PID {pid}，约 10-30 分钟）")
         _task_progress_ui("backtest", "回测进度")
     runs = store.query("SELECT * FROM backtest_run ORDER BY start DESC LIMIT 5")
     if not runs:
         st.info("暂无回测结果（python -m aiq.cli backtest）")
     for r in runs:
         st.subheader(f"回测 {r['run_id'][-12:]}  {r['start']} ~ {r['end']}")
+        # P：识别样本内回测（旧版单模型格式或显式 walk_forward=false）并醒目警告——
+        # 这类回测用"训练覆盖历史区间的最新模型"打分，收益/夏普全面虚高
+        _mv = str(r.get("model_version") or "")
+        _wf_on = True
+        try:
+            _meta = json.loads(_mv)
+            _wf_on = bool(_meta.get("walk_forward", True))
+        except Exception:  # noqa: BLE001
+            _wf_on = False  # 旧版纯模型串 = 单模型样本内
+        if not _wf_on:
+            st.warning("⚠ 本次回测为单模型样本内模式（walk_forward=false 或旧版记录）："
+                       "用覆盖回测区间的最新模型对全部历史打分，收益率/夏普显著虚高，"
+                       "仅供功能验证，不可作为策略评估依据。")
         try:
             metrics = json.loads(r["metrics_json"])
         except Exception:  # noqa: BLE001
@@ -732,9 +904,14 @@ with tab_bt:
                     "回测净值": pd.Series(curve["equity"]),
                     "基准": pd.Series(curve.get("bench") or []),
                 })
-                eq["回测净值"] = eq["回测净值"] / eq["回测净值"].iloc[0]
+                # P：首值 0 时防御（原直接除首值会除零）
+                _base = eq["回测净值"].iloc[0]
+                if _base and _base > 0:
+                    eq["回测净值"] = eq["回测净值"] / _base
                 if eq["基准"].notna().any():
-                    eq["基准"] = eq["基准"] / eq["基准"].dropna().iloc[0]
+                    _bb = eq["基准"].dropna().iloc[0]
+                    if _bb and _bb > 0:
+                        eq["基准"] = eq["基准"] / _bb
                 st.line_chart(eq, height=300)
                 st.caption(f"净值曲线（初始归一化=1），共 {len(curve['dates'])} 个交易日"
                            + ("，含基准对比" if curve.get("bench") else ""))
@@ -766,12 +943,30 @@ with tab_paper:
         c2.metric("现金", f"{row['cash']:,.0f}")
         c3.metric("市值", f"{row['market_value']:,.0f}")
         st.caption("费用已计入：佣金 0.025%（最低 5 元）+ 印花税 0.05%（仅卖出）+ 过户费 0.001% + 滑点 0.1%")
-        pos = pd.DataFrame(store.query("SELECT * FROM paper_position"))
+        pos = pd.DataFrame(store.query("SELECT * FROM paper_position WHERE qty>0"))
         if not pos.empty:
-            pos["市值"] = pos["qty"] * pos["last_price"]
-            pos["浮动盈亏"] = (pos["last_price"] - pos["avg_cost"]) * pos["qty"]
-            pos["盈亏%"] = (pos["last_price"] / pos["avg_cost"] - 1) * 100
-            pos["峰值回撤"] = (pos["last_price"] / pos["peak_price"] - 1) * 100
+            # P（2026-08-05 用户要求）：持仓加实时价（腾讯行情）——last_price 是
+            # 周期快照价（30 分钟级），实时价用于盘中决策
+            try:
+                _lp = _live_prices(tuple(pos["symbol"]))
+                pos["实时价"] = pos["symbol"].map(lambda s: _lp.get(s))
+                _px = pos["实时价"].fillna(pos["last_price"])
+            except Exception:
+                _px = pos["last_price"]
+            pos["市值"] = pos["qty"] * _px
+            pos["浮动盈亏"] = (_px - pos["avg_cost"]) * pos["qty"]
+            pos["盈亏%"] = (_px / pos["avg_cost"] - 1) * 100
+            pos["峰值回撤"] = (_px / pos["peak_price"] - 1) * 100
+            # P（2026-08-05 用户要求）：卖出参考价（动态止盈线 + 成本止损线）
+            def _sell_ref(row):
+                cost = float(row["avg_cost"])
+                peak = float(row["peak_price"] or _px.iloc[0])
+                pnl = _px.iloc[0] / cost - 1 if cost else 0
+                trail = max(0.05, 0.10 * (1 - min(max(pnl, 0), 0.4)))
+                tp = peak * (1 - trail)
+                sl = cost * 0.92
+                return f"止盈 {tp:.2f} / 止损 {sl:.2f}"
+            pos["卖出参考"] = pos.apply(_sell_ref, axis=1)
             # P0-4 持仓天数（自然日近似）
             try:
                 from datetime import datetime as _dt
@@ -781,9 +976,10 @@ with tab_paper:
                     if b else None)
             except Exception:  # noqa: BLE001
                 pos["持仓天数"] = None
-            st.dataframe(pos[["symbol", "qty", "avg_cost", "last_price", "市值",
-                              "浮动盈亏", "盈亏%", "峰值回撤", "持仓天数", "buy_date"]],
+            st.dataframe(pos[["symbol", "qty", "avg_cost", "实时价", "市值",
+                              "浮动盈亏", "盈亏%", "峰值回撤", "卖出参考", "持仓天数", "buy_date"]],
                          use_container_width=True)
+            st.caption("实时价 = 腾讯行情（30 秒缓存）；卖出参考 = 动态止盈线 / 成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）。")
         trades = pd.DataFrame(store.query("SELECT * FROM paper_trade ORDER BY ts DESC LIMIT 50"))
         if not trades.empty:
             st.subheader("最近成交（含手续费）")
@@ -832,6 +1028,81 @@ with tab_paper:
                            f"市值 {row['market_value']:,.0f}）；旧数据无权益历史，曲线为现金轨迹")
     else:
         st.info("模拟盘未初始化")
+
+with tab_manual:
+    """手动交易：记录真实持仓（买入/卖出/价格/日期）——合入 paper_position，
+    自动享受系统规则监控（止损/止盈/MA/信号推送），不碰模拟盘现金。"""
+    st.subheader("手动交易（真实持仓记账）")
+    st.caption("买入/卖出录入后自动进入系统监控：动态止盈/成本止损/MA 趋势方向/事件止损，"
+               "卖出信号推送微信。不修改模拟盘现金（真实资金在券商管理）。")
+    names = _names()
+    c1, c2 = st.columns(2)
+
+    with c1:
+        st.markdown("#### 记录买入")
+        with st.form("manual_buy"):
+            sym_in = st.text_input("代码（6 位，如 688307）", "", max_chars=6)
+            sym = sym_in.strip().zfill(6) if sym_in.strip() else ""
+            if sym:
+                nm = names.get(sym, "")
+                if nm:
+                    st.caption(f"{sym} {nm}")
+                else:
+                    st.warning("代码不在 instrument 表（请确认 6 位代码）")
+            qty = st.number_input("数量（股）", min_value=100, step=100, value=100)
+            price = st.number_input("价格（元）", min_value=0.01, step=0.01, value=10.0)
+            fee = st.number_input("费用（元，可选）", min_value=0.0, step=1.0, value=0.0)
+            bdate = st.date_input("买入日期", value=None)
+            if st.form_submit_button("记录买入"):
+                if not sym or sym not in names:
+                    st.error("请输入有效的 6 位股票代码")
+                elif qty <= 0 or price <= 0:
+                    st.error("数量与价格必须为正")
+                else:
+                    bd = (bdate or _dt_today()).strftime("%Y-%m-%d")
+                    _record_manual_trade(store, "buy", sym, qty, price, fee, bd)
+                    st.success(f"已记录买入 {sym} {qty}股 @{price}（{bd}）")
+                    st.rerun()
+
+    with c2:
+        st.markdown("#### 记录卖出")
+        pos_rows = store.query(
+            "SELECT symbol, qty, avg_cost FROM paper_position WHERE qty>0 ORDER BY symbol")
+        if not pos_rows:
+            st.info("无持仓可卖（先记录买入）")
+        else:
+            with st.form("manual_sell"):
+                opts = {f"{p['symbol']} {names.get(p['symbol'], '')} (持仓{p['qty']})": p
+                        for p in pos_rows}
+                pick = st.selectbox("选择持仓", list(opts.keys()))
+                p = opts[pick]
+                # 小持仓（<100 股，如熔断减半后的零股）时下限动态收窄，否则
+                # value < min_value 渲染报错（StreamlitValueBelowMinError）
+                _qty = int(p["qty"])
+                sqty = st.number_input("卖出数量", min_value=min(100, _qty),
+                                       max_value=_qty, step=100, value=_qty)
+                sprice = st.number_input("卖出价格（元）", min_value=0.01, step=0.01,
+                                         value=round(float(p["avg_cost"]), 2))
+                sfee = st.number_input("卖出费用（元，可选）", min_value=0.0, step=1.0,
+                                       value=0.0)
+                sdate = st.date_input("卖出日期", value=None)
+                if st.form_submit_button("记录卖出"):
+                    sd = (sdate or _dt_today()).strftime("%Y-%m-%d")
+                    _record_manual_trade(store, "sell", p["symbol"], sqty, sprice, sfee, sd)
+                    st.success(f"已记录卖出 {p['symbol']} {sqty}股 @{sprice}（{sd}）")
+                    st.rerun()
+
+    st.markdown("#### 手动交易历史")
+    mt = pd.DataFrame(store.query(
+        "SELECT ts, symbol, side, price, qty, fee, realized_pnl FROM paper_trade "
+        "WHERE cycle_id LIKE 'manual%' ORDER BY ts DESC LIMIT 50"))
+    if not mt.empty:
+        mt["方向"] = mt["side"].map({"buy": "买入", "sell": "卖出"})
+        mt["盈亏"] = mt["realized_pnl"].round(0)
+        st.dataframe(mt[["ts", "symbol", "方向", "price", "qty", "fee", "盈亏"]],
+                     use_container_width=True)
+    else:
+        st.caption("暂无手动交易记录")
 
 with tab_cost:
     st.subheader("LLM 成本（按日累计，P1 预算熔断）")

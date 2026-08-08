@@ -21,13 +21,13 @@ def test_obs_at_t_has_no_future():
     obs, _ = env.reset()
     env.t = 10
     obs = env._obs()
-    # 观测维度 = 权重(n+1) + 评分(n) + 市场(1) + 横截面离散度(1)（P1-2.8）
-    assert obs.shape == (env.n + 1 + env.n + 2,)
+    # 观测维度 = 权重(n+1) + 评分(n) + 市场(1) + 离散度(1) + 市场动量/波动(2)（协议 3）
+    assert obs.shape == (env.n + 1 + env.n + 4,)
     # 评分部分必须来自 t=10（不是 t+1 的评分）
     score_part = obs[env.n + 1: env.n + 1 + env.n]
     assert np.allclose(score_part, scores[10])
     # 离散度 = 当日评分 std（<=T 数据）
-    cs = obs[-1]
+    cs = obs[2 * env.n + 2]
     assert np.isclose(cs, float(np.std(scores[10])), atol=1e-6)
 
 

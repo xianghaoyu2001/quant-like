@@ -43,6 +43,13 @@ class PaperAccount:
                 (self.name, self.broker.cash, self.broker.cash, now().isoformat()))
         self._last_settle_date = self._load_last_settle()
         self._pos_meta = {}
+        # P（审计 PaperOrders F1）：从库恢复 last_price——旧实现置空后 _persist
+        # 用 avg_cost 覆盖（每次构造 PaperAccount 都触发：cmd_paper/close_summary/
+        # 调度器重启 → 面板浮动盈亏=0、风控止损 pnl_pct 恒 0 失明）
+        self._last_prices = {
+            p["symbol"]: float(p["last_price"])
+            for p in self.store.query("SELECT symbol, last_price FROM paper_position")
+            if p["last_price"] is not None}
         self._load_pos_meta()
         self._persist_positions()
 
@@ -51,21 +58,28 @@ class PaperAccount:
         return row["v"] if row else None
 
     def _persist_positions(self) -> None:
-        self.store.execute("DELETE FROM paper_position")
+        # P（2026-08-07 HuntDataExec）：全表重写包进单事务——原实现 DELETE 与
+        # INSERT 分开自动提交：并发读者（dashboard/另一进程）在窗口内读空表，
+        # 进程在窗口内崩溃则持仓状态永久丢失（明细仍在但持仓错乱）。
         rows = []
         for p in self.broker.positions.values():
             meta = self._pos_meta.get(p.symbol, {})
             rows.append({"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
-                         "avg_cost": p.avg_cost, "last_price": p.avg_cost,
+                         "avg_cost": p.avg_cost,
+                         # P：last_price 用最近一次 mark_to_market 的市价（原写 avg_cost，
+                         # 面板浮动盈亏恒为 0 且风控止损按成本误判）
+                         "last_price": (self._last_prices.get(p.symbol) or p.avg_cost),
                          "realized_pnl": p.realized_pnl,
                          "buy_date": meta.get("buy_date"),
                          "peak_price": meta.get("peak_price")})
-        if rows:
-            self.store.executemany(
-                "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
-                "realized_pnl, buy_date, peak_price) "
-                "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
-                ":realized_pnl,:buy_date,:peak_price)", rows)
+        with self.store.transaction():
+            self.store.execute("DELETE FROM paper_position")
+            if rows:
+                self.store.executemany(
+                    "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
+                    "realized_pnl, buy_date, peak_price) "
+                    "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
+                    ":realized_pnl,:buy_date,:peak_price)", rows)
 
     def _load_pos_meta(self) -> None:
         """持仓附加元信息（buy_date/peak_price）——风险规则（P0-4）需要。"""
@@ -117,7 +131,8 @@ class PaperAccount:
             self._persist_positions()
 
     def mark_to_market(self, prices: dict[str, float], ts: str) -> PaperSnapshot:
-        # 更新峰值价（移动止盈需要）
+        # 更新峰值价（移动止盈需要）与最新价（last_price 持久化，P）
+        self._last_prices = {str(s): float(p) for s, p in prices.items() if p}
         for sym, p in self.broker.positions.items():
             px = prices.get(sym)
             if px:

@@ -27,6 +27,40 @@ def rank_normalize(scores: dict[str, float]) -> dict[str, float]:
     return {k: float(n) for k, n in zip(scores.keys(), norm)}
 
 
+def _normalize_pool(scores: dict[str, float],
+                    holdings: set[str] | None = None,
+                    top_k: int = 5,
+                    board_map: dict[str, str] | None = None) -> dict[str, float]:
+    """池内分位归一化：仅 top-K + 持仓 池内 rank(pct)，池外给中性 0.5。
+
+    8-3 事故修复：全市场归一化分随整体分布漂移（605566 归一化 0.998→0.006
+    而原始分 0.2529 不变）；池内归一化让分数语义稳定。board_map 时按板块分池。
+    """
+    if not scores:
+        return {}
+    if board_map:
+        out: dict[str, float] = {}
+        for b in dict.fromkeys(board_map.values()):
+            sub = {s: v for s, v in scores.items() if board_map.get(s) == b}
+            out.update(_normalize_pool(sub, holdings, top_k, None))
+        return out
+    ranked = sorted(scores, key=lambda s: scores[s], reverse=True)
+    pool = set(ranked[:top_k]) | (holdings or set())
+    vals = np.array([scores[s] for s in ranked if s in pool], dtype=float)
+    if len(vals) == 0:
+        return {s: 0.5 for s in scores}
+    out = {}
+    for s in scores:
+        if s not in pool:
+            out[s] = 0.5
+            continue
+        below = int(np.sum(vals < scores[s]))
+        eq = int(np.sum(vals == scores[s]))
+        rank = below + (eq + 1) / 2.0          # pandas average-rank（升序）
+        out[s] = rank / len(vals)
+    return out
+
+
 def combine(ml_scores: dict[str, float],
             news_scores: dict[str, float] | None = None,
             agent_verdicts: dict[str, dict] | None = None,
@@ -37,30 +71,22 @@ def combine(ml_scores: dict[str, float],
             board_map: dict[str, str] | None = None,
             dynamic_buy_threshold: float | None = None,
             require_llm_for_candidate: bool = True,
-            min_raw_score: float = 0.15) -> list[dict]:
-    # min_raw_score：候选买入的模型原始分绝对下限——归一化分位随全市场
-    # 分布漂移（早盘/午盘整体分变化），绝对分稳定，防"模型分没变但排名剧变"的假信号
-    """返回按 final_score 降序的推荐列表：
-    [{symbol, ml_score, news_score, agent_action, final_score, action, confidence, reasons}]
+            min_raw_score: float = 0.15,
+            news_clamp: float = 0.3) -> list[dict]:
+    """（2026-08-04 第一性原理重写）信号融合：final = ML 池内分位（唯一决策量）。
 
-    top_k_recommend：把评分最高的前 K 名（final_score >= min_recommend_score）标为
-    "buy 候选"——弱模型/无新闻源场景下的务实输出（相对排名，置信度如实反映强度）。
-    dynamic_buy_threshold：当日 final_score 分位阈值（P1-7 动态阈值）：高于该值
-    且 >= min_recommend_score 的股票即使低于绝对 buy_threshold 也可进入候选买入。
-    require_llm_for_candidate=True（默认）：候选兜底买入要求该股有 LLM 信息
-    （agent 裁定或新闻情绪）——否则纯 ML 高分但未经 LLM 复核的股票不会被兜底买入
-    （用户纪律：买入必须有 LLM 辩论/新闻记录；防"池外股票被兜底买入"错位）。
-    board_map: {symbol: 板块} 时 ML 分按板块分别归一化；None 时全市场归一化。
+    删除旧实现的三处结构性错误（审计 SignalPipeline R1-R4）：
+    ① news/agent 线性加权——news 已进 ML 特征表（同源三重计数），且 signal 表
+       news 覆盖率仅 0.5%；agent 裁定与 ML 排名系统性负相关（sell 裁定组 raw 分
+       最高 0.374）——加权两份负相关噪声 = 噪声；
+    ② 绝对阈值（buy 0.65/sell 0.35）——量纲不可加（ml 分位 vs news/agent [-1,1]），
+       final 上限 0.79 使阈值结构上难达；
+    ③ 动态分位阈值 + LLM 复核门——模型退化时把噪声摊成 [0,1] 引发"买入潮"
+       （07-31 事故：80 买），LLM 池=买入池耦合使任一层退化归零整条链。
+    news/agent 仅保留为 reasons 信息字段（可解释性），不影响分数与动作。
+    买入 = ML 排名前 top_k_recommend；卖出 = 仅由风控硬规则在 stages 层触发。
     """
-    if board_map:
-        by_board: dict[str, dict[str, float]] = {}
-        for sym, s in ml_scores.items():
-            by_board.setdefault(board_map.get(sym, "other"), {})[sym] = s
-        ml_norm = {}
-        for sub in by_board.values():
-            ml_norm.update(rank_normalize(sub))
-    else:
-        ml_norm = rank_normalize(ml_scores)
+    ml_norm = _normalize_pool(ml_scores, holdings, top_k_recommend, board_map)
     news_scores = news_scores or {}
     agent_verdicts = agent_verdicts or {}
 
@@ -68,82 +94,26 @@ def combine(ml_scores: dict[str, float],
     for symbol, ml in ml_norm.items():
         news = news_scores.get(symbol)
         verdict = agent_verdicts.get(symbol)
-        final = w_ml * ml
-        reasons = []
-        news_negative = news is not None and news <= -0.15
+        reasons: list[str] = []
         if news is not None:
-            # 正负都计入：利好加分、利空减分（利空可直接压低到卖出区）
-            final += w_news * news
-            if news > 0.15:
-                reasons.append(f"新闻偏利好({news:.2f})")
-            elif news_negative:
-                reasons.append(f"新闻偏利空({news:.2f})")
-        agent_sig = 0.0
+            reasons.append(f"新闻({news:+.2f})")
         if verdict:
-            # P1-7 连续信号：动作×确信度全额计入（含负值），不再 max(0,·) 截断——
-            # 智能体卖出/负面裁定应压分，观望保持中性。
-            agent_sig = ACTION_SCORE.get(verdict["action"], 0.0) * verdict["conviction"]
-            final += w_agent * agent_sig
-            if verdict["action"] == "sell":
-                final -= w_agent * 0.3  # 强卖出信号额外压制
-            if verdict.get("reasoning"):
-                reasons.append(verdict["reasoning"][:60])
-        if ml > 0.75:
-            reasons.append(f"ML分{ml:.2f}")
-
-        if final >= buy_threshold:
-            action = "buy"
-        elif final <= sell_threshold and (
-                (verdict and verdict["action"] == "sell")
-                or (holdings and symbol in holdings and news_negative)):
-            # 卖出：LLM 裁定卖出；或持仓股遭遇强利空新闻（负面情绪驱动卖出）
-            action = "sell"
-        else:
-            action = "hold"
-        confidence = min(1.0, abs(final - 0.5) * 2)
+            _v = verdict["action"] if verdict.get("action") else "?"
+            _c = verdict.get("conviction") or 0.0
+            reasons.append(f"裁定:{_v}/{_c:.1f}"
+                           + (f" {verdict['reasoning'][:40]}" if verdict.get("reasoning") else ""))
         out.append({
             "symbol": symbol, "ml_score": ml, "raw_score": ml_scores.get(symbol),
             "news_score": news,
             "agent_action": verdict["action"] if verdict else None,
-            "final_score": final, "action": action, "confidence": confidence,
+            "final_score": ml, "action": "hold", "confidence": float(ml),
             "reasons": reasons, "is_candidate": False,
         })
     ranked = sorted(out, key=lambda x: x["final_score"], reverse=True)
-    # 动态分位阈值：高于当日分位值的股票也进入候选（P1-7）
-    dyn_floor = min_recommend_score
-    if dynamic_buy_threshold is not None:
-        dyn_floor = max(min_recommend_score, dynamic_buy_threshold)
-    # 相对排名推荐：前 K 名作为买入候选（绝不覆盖明确卖出/LLM 明确观望/LLM 明确卖出）。
     for i, r in enumerate(ranked):
-        if r.get("agent_action") == "sell":
-            continue  # LLM 裁定卖出，绝不兜底改 buy（修复 codex 审查 P1-1）
-        above_dyn = dynamic_buy_threshold is not None and r["final_score"] >= dyn_floor
-        if (i < top_k_recommend or above_dyn) and r["final_score"] >= min_recommend_score and r["action"] != "sell":
-            # 用户纪律：候选兜底买入必须有 LLM 复核（裁定或新闻情绪），
-            # 防"池外股票被兜底买入"（LLM 池与最终候选位排序错位问题）
-            if require_llm_for_candidate and not (r.get("agent_action") or r.get("news_score") is not None):
-                r["reasons"].append("无 LLM 复核，候选买入被隔离约束拦截")
-                r["is_candidate"] = False
-                continue
-            # 绝对分门槛：原始分低于下限不候选（归一化分位随市场分布漂移，绝对分稳定）
-            if (r.get("raw_score") is not None and r["raw_score"] < min_raw_score
-                    and not (r.get("agent_action") or r.get("news_score") is not None)):
-                r["reasons"].append(f"原始分 {r['raw_score']:.3f} 低于绝对门槛 {min_raw_score}，候选拦截")
-                r["is_candidate"] = False
-                continue
-            if require_llm_for_candidate and not (r.get("agent_action") or r.get("news_score") is not None):
-                r["reasons"].append("无 LLM 复核，候选买入被隔离约束拦截")
-                r["is_candidate"] = False
-                continue
-            if (verdict := r.get("agent_action")) and verdict == "hold":
-                if r["action"] != "hold":
-                    r["action"] = "hold"
-                    r["reasons"].append("LLM 裁定观望，不强制买入")
-                continue
-            if r["action"] != "buy":
-                # 仅"hold 被兜底改 buy"才标候选；阈值触发的 buy 保持真实标签
-                r["reasons"].append("相对排名靠前(候选)" if not above_dyn else "动态分位候选")
-                r["is_candidate"] = True
+        if i < top_k_recommend:
             r["action"] = "buy"
+            r["is_candidate"] = True
             r["confidence"] = max(r["confidence"], 0.4)
+            r["reasons"].append("ML 排名前 K")
     return ranked

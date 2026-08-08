@@ -59,10 +59,10 @@ def test_news_asof_same_day_no_leak(store):
 
 
 def test_fundamental_asof(store):
-    # 未来公告的基本面在 T 时刻不可见
+    # 未来公告的基本面在 T 时刻不可见（PK 含 report_date，重复报告期用不同报告期）
     store.execute(
         "INSERT INTO fundamental(symbol, announce_date, report_date, roe, data_version) "
-        "VALUES(?,?,?,?,?)", ("688981", "2024-06-20", "2024-03-31", 15.0, "v1"))
+        "VALUES(?,?,?,?,?)", ("688981", "2024-06-20", "2024-06-30", 15.0, "v1"))
     store.execute(
         "INSERT INTO fundamental(symbol, announce_date, report_date, roe, data_version) "
         "VALUES(?,?,?,?,?)", ("688981", "2024-06-01", "2024-03-31", 12.0, "v1"))

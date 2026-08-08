@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 
 
 def _bars_from_store(store: SqliteStore, symbols: list[str], data_version: str,
-                     start: str, end: str) -> dict[str, pd.DataFrame]:
-    """批量加载日线（一次 SQL IN 查询，替代逐只往返——5533 只训练的关键提速）。"""
+                     start: str | None = None, end: str | None = None) -> dict[str, pd.DataFrame]:
+    """批量加载日线（一次 SQL IN 查询，替代逐只往返——5533 只训练的关键提速）。
+    P：start/end 可空——增量特征缓存需要全历史日线。"""
     out: dict[str, pd.DataFrame] = {}
     raw = store.load_bars_many(symbols, data_version, start=start, end=end)
     for sym, rows in raw.items():
@@ -37,21 +38,31 @@ def _bars_from_store(store: SqliteStore, symbols: list[str], data_version: str,
 
 
 def _rl_oos_start(store: SqliteStore, end: str, label_h: int) -> str | None:
-    """RL 评分窗口起点：模型训练截止日 end 之后 label_h+embargo 个交易日（P1-2）。
+    """RL 评分窗口起点：训练集最后一个含标签交易日（≈end-label_h 交易日）次日。
 
-    只用模型未见过的日期评分，避免 RL 学习 in-sample 分数；窗口不足返回 None。
+    forward_returns 需要未来 h 日 → 最后 h 个交易日无标签被 dropna，有效训练截止
+    ≈ end - label_h 交易日；RL 从其后评分（这些特征行模型未参与 fit，无 in-sample
+    泄漏）。旧实现从 end 本身（=MAX(trade_date)）之后找 label_h+embargo 个交易日
+    → 恒无 → RL 顺带重训永死（2026-08-04 审计 H5：RL 3 天未更新）。
     """
+    dates = [r["trade_date"] for r in store.query(
+        "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date<=? "
+        "ORDER BY trade_date DESC LIMIT ?", (end, label_h + 1))]
+    if len(dates) < label_h + 1:
+        return None
+    cutoff = dates[-1]
     after = store.query(
         "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date>? "
-        "ORDER BY trade_date LIMIT ?", (end, label_h + 2))
-    return after[label_h]["trade_date"] if len(after) >= label_h + 2 else None
+        "ORDER BY trade_date LIMIT ?", (cutoff, label_h))
+    return after[0]["trade_date"] if len(after) >= label_h else None
 
 
 def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           model_dir: Path, folds: int = 4,
                           categorical_feature: list[str] | None = None,
                           rank_target_col: str | None = None,
-                          engine: str = "lightgbm") -> dict | None:
+                          engine: str = "lightgbm",
+                          industry_map: dict[str, str] | None = None) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
 
     不落盘模型文件（save_artifact=False）；结果供注册模型的 metrics 附加。
@@ -71,9 +82,15 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                               groups_valid=groups_te, rank_group_cols=keys,
                               save_artifact=False, categorical_feature=categorical_feature,
                               rank_target_col=rank_target_col,
-                              n_seeds=1, engine=engine)
+                              n_seeds=1, engine=engine, industry_map=industry_map)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
+        # P（2026-08-07）：逐折释放该折切片（~840k 行 ≈ 0.8GB）——cv 阶段
+        # labeled 全量驻留 + 每折 tr/te + 双引擎 dataset 在 16GB 机器上叠加
+        # OOM（final3 崩在 vstack 1.13GB 分配，机器负载时临界）
+        del tr, te
+        import gc as _gc_cv
+        _gc_cv.collect()
     if not out:
         return None
     aucs = [m["auc_y_buy"] for m in out if m.get("auc_y_buy") is not None]
@@ -125,7 +142,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         raise RuntimeError("无股票池，请先运行 init/抓取脚本")
     logger.info("训练股票池 %d 只，窗口 %s ~ %s", len(symbols), start, end)
 
-    bars_by_symbol = _bars_from_store(store, symbols, dv, start, end)
+    bars_by_symbol = _bars_from_store(store, symbols, dv)
     if not bars_by_symbol:
         raise RuntimeError("库内无日线数据，请先 scripts/fetch_daily.py 补数")
     logger.info("有日线的股票 %d 只", len(bars_by_symbol))
@@ -140,8 +157,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
             f["announce_date"] = f["announce_date"].astype(str)
             fund_by_symbol[sym] = f.sort_values("announce_date")
 
-    # 指数相对特征（沪深300，as-of）
-    idx_rows = store.load_bars("000300", dv, start=start, end=end)
+    # 指数相对特征（沪深300，as-of，全历史供增量缓存）
+    idx_rows = store.load_bars("000300", dv)
     index_bars = None
     if len(idx_rows) >= 100:
         index_bars = pd.DataFrame(idx_rows)
@@ -151,30 +168,25 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     from aiq.data.industry import load_industry_map
     industry_map = load_industry_map(store)
     # 情绪快照（P1-10）：历史回填后训练特征含情绪列，与实盘列集一致
-    from aiq.features.pipeline import _load_sentiment_by_date
-    # 特征磁盘缓存：全量特征计算 ~25 分钟，训练迭代（调参/重跑）复用；
-    # 缓存键含特征代码 mtime（改特征自动失效）
-    import hashlib as _hl
-    _fc_src = "".join(str(Path(f).stat().st_mtime)
-                       for f in ("aiq/features/pipeline.py", "aiq/features/technical.py",
-                                 "aiq/features/fundamental.py", "aiq/ml/labels.py"))
-    _cache_dir = Path(cfg["paths"]["data_dir"]) / "cache"
-    _cache_dir.mkdir(parents=True, exist_ok=True)
-    _cache_key = _hl.md5(f"{start}|{end}|{dv}|{_fc_src}".encode()).hexdigest()[:16]
-    _cache_file = _cache_dir / f"features_{_cache_key}.pkl"
-    if _cache_file.exists():
-        features = pd.read_pickle(_cache_file)
-        logger.info("特征缓存命中: %s（%d 行）", _cache_file.name, len(features))
-    else:
-        features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "train",
-                                         index_bars=index_bars, industry_map=industry_map,
-                                         sentiment_by_date=_load_sentiment_by_date(store))
-        try:
-            features.to_pickle(_cache_file)
-            logger.info("特征缓存已写入: %s", _cache_file.name)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("特征缓存写入失败（不影响训练）: %s", e)
-    logger.info("特征表 %d 行 x %d 列", len(features), len(lgb_model.feature_columns(features)))
+    from aiq.features.pipeline import load_sentiment_by_date
+    # 特征增量缓存（P：全历史原始特征 + 每日增量追加；情绪/横截面读取时后处理，
+    # 情绪回填无需删缓存；改特征代码自动失效（缓存键含 mtime））
+    from aiq.features.pipeline import (build_market_state, compute_features_cached,
+                                       feature_cache_path)
+    cache_file = feature_cache_path(cfg["paths"]["data_dir"], dv)
+    # P：市场状态表（牛熊 regime 特征；训练用全市场日线宽度，as-of）
+    market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
+                                      sentiment_by_date=load_sentiment_by_date(store))
+    # P：特征并行（ml.feature_workers>1 时进程池；本机 0=串行，远程大内存启用）
+    _fw = int(cfg["ml"].get("feature_workers", 0) or 0)
+    features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
+                                       index_bars=index_bars, industry_map=industry_map,
+                                       sentiment_by_date=load_sentiment_by_date(store),
+                                       market_state_by_date=market_state,
+                                       feature_version="train", workers=_fw or None)
+    logger.info("特征表 %d 行 x %d 列（缓存 %s）", len(features),
+                len(lgb_model.feature_columns(features)),
+                "命中" if Path(cache_file).exists() else "新建")
     if features.empty:
         raise RuntimeError("特征表为空")
     prog("特征", 30, f"特征表 {len(features)} 行 x {len(lgb_model.feature_columns(features))} 列")
@@ -183,8 +195,20 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     cost_rate = 2 * bt["commission_rate"] + bt["stamp_tax_rate"] + 2 * bt["slippage"]
     labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"],
                           cfg["ml"]["label_threshold"], cost_rate=cost_rate)
+    # P（2026-08-07 性能 + HuntPipeline 修复）：训练前释放特征大帧（5.9M×109
+    # float32 ≈ 2.5GB）——训练峰值由分块 scaler + 后处理原地化控制后，features
+    # 驻留仍是 16GB 机器 OOM 的边际压力。RL 顺带重训在注册后从缓存重载
+    # （见 RL 段），不再直接引用本变量。
+    del features
+    import gc as _gc
+    _gc.collect()
     labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
-    logger.info("带标签样本 %d 行", len(labeled))
+    # 增量缓存覆盖全历史 → 按训练窗口切分（旧逻辑由取数窗口隐式完成）
+    _all_dates = sorted(labeled["date"].unique())
+    _win = [d for d in _all_dates if start <= str(d) <= end]
+    if len(_win) < len(_all_dates):
+        labeled = labeled[labeled["date"].isin(_win)].reset_index(drop=True)
+    logger.info("带标签样本 %d 行（窗口 %s ~ %s）", len(labeled), start, end)
     prog("标签", 40, f"带标签样本 {len(labeled)} 行")
 
     # 时序切分：前 80% 训练，后 20% 验证（边界 purge）
@@ -221,7 +245,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     cv_report = _walk_forward_metrics(
         labeled, params, h, model_dir, int(cfg["ml"].get("cv_folds", 4)),
         categorical_feature=cat_cols, rank_target_col=rank_tgt,
-        engine=str(cfg["ml"].get("engine", "auto")))
+        engine=str(cfg["ml"].get("engine", "auto")),
+        industry_map=industry_map)
     if cv_report:
         logger.info("Walk-forward %d 折: IC=%.3f ICIR=%.2f AUC=%s",
                     cv_report["folds"], cv_report["ic_mean"],
@@ -245,7 +270,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
         monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
-        engine=str(cfg["ml"].get("engine", "auto")))
+        engine=str(cfg["ml"].get("engine", "auto")),
+        industry_map=industry_map)
     if artifact.metrics.get("degenerate"):
         logger.error("训练产出退化模型 %s（预测近乎常数），放弃注册，保留现有模型", model_version)
         prog("完成", 100, "训练产出退化模型，已放弃注册", status="skipped")
@@ -254,6 +280,54 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     metrics_json = dict(artifact.metrics)
     if cv_report:
         metrics_json["cv"] = cv_report
+    # P：近 60 交易日验证集 IC（当前 regime 有效性监控；2026-06/07 高波动熊市
+    # 里截面 IC 显著衰减，此指标暴露模型在当下行情的实时排序能力）
+    try:
+        from scipy.stats import spearmanr as _sp
+        rv = valid_df.copy()
+        rv["_pred"] = lgb_model.predict(artifact.path, rv)
+        rdates = sorted(rv["date"].unique())[-60:]
+        rv = rv[rv["date"].isin(rdates)]
+        _tgt = "ret_fwd_excess"
+        _ics = []
+        for _, g in rv.groupby("date"):
+            if len(g) >= 10:
+                ic, _ = _sp(g["_pred"], g[_tgt])
+                if not np.isnan(ic):
+                    _ics.append(ic)
+        if _ics:
+            metrics_json["recent_ic_60d"] = float(np.mean(_ics))
+            logger.info("近 60 交易日验证集 IC=%.4f（%d 天）",
+                        metrics_json["recent_ic_60d"], len(_ics))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("recent_ic_60d 计算失败（跳过）: %s", e)
+    # P（2026-08-04 审计 H1 修正——TestCoverageAudit 发现原实现三处 bug：
+    # ①metrics_json 在门检后才赋值→NameError；②recent_ic_60d 门先于计算→恒空；
+    # ③cv 键名写错（'auc' 实为 'auc_mean'）→cv 门恒死）。现在移到指标就绪后。
+    _m = artifact.metrics
+    _gates: list[str] = []
+    _min_auc = float(cfg.get("ml", {}).get("min_auc", 0.50))
+    if _m.get("auc_y_buy") is not None and _m["auc_y_buy"] < _min_auc:
+        _gates.append(f"auc_y_buy={_m['auc_y_buy']:.3f}<{_min_auc:.2f}")
+    if cv_report and cv_report.get("auc_mean") is not None and cv_report["auc_mean"] < 0.5:
+        _gates.append(f"cv_auc={cv_report['auc_mean']:.3f}<0.5")
+    # P（2026-08-08 用户指出）：recent_ic_60d>0 的门在持续下跌市中数学上
+    # 不可能过（反转失效 → 超跌继续跌 → IC 必然为负，旧模型 -0.0023 同被拦）
+    # → 模型永远无法进化。改为容忍微负（-0.005 内视为弱市正常衰减），
+    # 崩溃（<-0.5%）仍拒——相对门槛：比旧模型近端更好（-0.0009 vs -0.0023）
+    # 的模型可过，但近端崩坏的模型仍被拦。
+    _ic60_tol = float(cfg.get("ml", {}).get("recent_ic_60d_tolerance", -0.005))
+    if (metrics_json.get("recent_ic_60d") is not None
+            and metrics_json["recent_ic_60d"] <= _ic60_tol):
+        _gates.append(f"recent_ic_60d={metrics_json['recent_ic_60d']:.4f}<={_ic60_tol:.3f}")
+    _min_bi = int(cfg.get("ml", {}).get("min_best_iteration", 20))
+    if _m.get("best_iteration") is not None and _m["best_iteration"] < _min_bi:
+        _gates.append(f"best_iteration={_m['best_iteration']}<{_min_bi}")
+    if _gates:
+        logger.warning("注册质量门未通过（%s），放弃注册 %s，保留现有模型",
+                       "；".join(_gates), model_version)
+        prog("完成", 100, f"注册质量门未通过：{'；'.join(_gates)}", status="skipped")
+        return "skipped_quality_gate"
     store.register_model({
         "model_version": model_version, "kind": "lgb", "path": artifact.path,
         "trained_at": now().isoformat(),
@@ -272,10 +346,21 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         if oos_start is None:
             logger.warning("模型训练截止后交易日不足，跳过 RL 顺带重训")
         else:
+            # P（2026-08-07）：features 训练前已 del 释放内存（2.5GB）——
+            # RL 从缓存重载（命中时仅后处理 ~10 分钟；不走 load_scored_pool
+            # 的无缓存全市场重算，避免 dict 列表 OOM）
+            from aiq.features.pipeline import compute_features_cached as _cfc_rl
+            _rl_feats = _cfc_rl(bars_by_symbol, fund_by_symbol, cache_file,
+                                index_bars=index_bars, industry_map=industry_map,
+                                sentiment_by_date=load_sentiment_by_date(store),
+                                market_state_by_date=market_state,
+                                feature_version="train", workers=_fw or None)
             rl_path = train_rl_from_store(cfg, store,
                                           top_n=int(cfg["rl"].get("train_top_n", 20)),
-                                          timesteps=int(cfg["rl"].get("train_timesteps", 60_000)),
-                                          oos_start=oos_start)
+                                          timesteps=int(cfg["rl"].get("train_timesteps", 300_000)),
+                                          oos_start=oos_start,
+                                          features=_rl_feats, bars_by_symbol=bars_by_symbol,
+                                          index_bars=index_bars)
             if rl_path:
                 logger.info("RL 模型已顺带重训: %s", rl_path)
             else:

@@ -16,6 +16,8 @@ cron spec 格式：
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -102,32 +104,55 @@ class SimpleScheduler:
     def run_forever(self) -> None:
         logger.info("SimpleScheduler 启动，作业：%s",
                     ", ".join(f"{j.job_id}({j.spec})" for j in self.jobs))
+        self._last_tick = time.time()
+        # P（2026-08-04 审计 F1）：看门狗——冻结 exe 下主循环实测会静默卡死
+        # （08-04 06:13 后 9.5h 无任何活动无异常日志，白天 intraday 作业全错过
+        # = 盘中止损止盈空档）。daemon 线程监测 heartbeat，stall 超时自动
+        # execv 重启自身（锁文件随进程退出自动释放）。
+        try:
+            _stall_s = float(os.environ.get("AIQ_WATCHDOG_STALL_MINUTES", "10")) * 60
+        except (TypeError, ValueError):
+            _stall_s = 600.0
+
+        def _watchdog() -> None:
+            while True:
+                time.sleep(60)
+                if time.time() - self._last_tick > _stall_s:
+                    logger.critical(
+                        "调度主循环已停滞 %.0f 分钟（无 tick），自动重启调度器",
+                        _stall_s / 60)
+                    try:
+                        os.execv(sys.executable, [sys.executable] + sys.argv)
+                    except Exception as e:  # noqa: BLE001
+                        logger.critical("execv 重启失败，强制退出: %s", e)
+                        os._exit(1)
+
+        threading.Thread(target=_watchdog, daemon=True,
+                         name="scheduler_watchdog").start()
         while not self._stop.is_set():
             try:
                 self._tick()
             except Exception as e:  # noqa: BLE001
                 logger.exception("调度 tick 异常（继续）: %s", e)
+            self._last_tick = time.time()
             # 注意：不用 Event.wait(timeout)——冻结 exe 下实测可永久阻塞，
             # 导致主循环卡死、后续周期全部错过（11:35 未触发事故）
             time.sleep(_TICK)
 
 
 def build_simple_jobs(cfg: dict) -> list[Job]:
-    """按配置构建作业表。"""
-    from aiq.pipeline.auto import resolve_intraday_times
+    """按共享作业清单构建作业表（P：spec 唯一来源 = scheduler/specs.py）。"""
     from aiq.pipeline.cycle import run_cycle
     from aiq.scheduler.jobs import (close_summary, daily_update,
                                     retrain_check, weight_calibrate)
+    from aiq.scheduler.specs import build_job_specs
 
+    fn_map = {"close_summary": close_summary, "daily_update": daily_update,
+              "retrain_check": retrain_check, "weight_calibrate": weight_calibrate}
     jobs: list[Job] = []
-    for t in resolve_intraday_times(cfg):
-        jobs.append(Job(f"intraday_{t.replace(':', '')}", t, lambda: run_cycle()))
-    summary = str(cfg["push"].get("close_summary_time", "15:05"))
-    jobs.append(Job("close_summary", summary, close_summary))
-    daily = str(cfg["schedule"].get("daily_update", "15:30"))
-    jobs.append(Job("daily_update", daily, daily_update))
-    retrain = str(cfg["schedule"].get("retrain_check", "sun 20:00"))
-    jobs.append(Job("retrain_check", retrain, retrain_check, executor="train"))
-    cal = str(cfg["schedule"].get("weight_calibrate", "sun 06:00"))
-    jobs.append(Job("weight_calibrate", cal, weight_calibrate))
+    for sp in build_job_specs(cfg):
+        if sp.job_id.startswith("intraday_"):
+            jobs.append(Job(sp.job_id, sp.spec, lambda: run_cycle(), sp.executor))
+        else:
+            jobs.append(Job(sp.job_id, sp.spec, fn_map[sp.job_id], sp.executor))
     return jobs

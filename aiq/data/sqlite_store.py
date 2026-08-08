@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS paper_trade(
     symbol TEXT NOT NULL, side TEXT, price REAL, qty INTEGER,
     fee REAL, cash_after REAL, realized_pnl REAL, cycle_id TEXT
 );
+-- P（2026-08-05）：手动交易峰值存档——卖出清仓时保留 peak_price/buy_date，
+-- 重买（记账还原）时恢复，避免"卖→买回"丢失持仓期峰值（止盈线失真）
+CREATE TABLE IF NOT EXISTS position_archive(
+    symbol TEXT PRIMARY KEY, peak_price REAL, buy_date TEXT, closed_at TEXT
+);
 CREATE TABLE IF NOT EXISTS backtest_run(
     run_id TEXT PRIMARY KEY, config_json TEXT,
     data_version TEXT, feature_version TEXT, model_version TEXT,
@@ -190,6 +195,11 @@ class SqliteStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        # P：并发读（面板）与写（调度器）并存时的吞吐/锁优化
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA cache_size=-65536")        # 64MB 页缓存
+        self._conn.execute("PRAGMA mmap_size=268435456")      # 256MB mmap 读
+        self._conn.execute("PRAGMA temp_store=MEMORY")
         with self._lock:
             self._conn.executescript(_SCHEMA)
             # 旧库迁移：signal.is_candidate（相对排名兜底候选标记）
@@ -225,10 +235,66 @@ class SqliteStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(agent_verdict)")}
             if "context" not in cols:
                 self._conn.execute("ALTER TABLE agent_verdict ADD COLUMN context TEXT")
-            # 兼容旧库：prediction 补 ts_iso（若旧库无）
+            # 兼容旧库：model_registry 补 status 列（active/retired——退役机制，
+            # 2026-08-04 三路审计 H4：退化校准器模型须退出实盘但保留 artifact 供
+            # walk-forward 历史回放；latest_model 过滤 retired）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(model_registry)")}
+            if "status" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE model_registry ADD COLUMN status TEXT DEFAULT 'active'")
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(prediction)")}
             if "ts" not in cols:
                 self._conn.execute("ALTER TABLE prediction ADD COLUMN ts TEXT")
+            # P（2026-08-04 审计 DL#3）：fundamental 主键缺 report_date——announce_date
+            # 是推导值（报告期+2/4 个月），同报表重复行 1106 组。重建表：主键改
+            # (symbol, report_date, data_version)，announce_date 保留普通列（as-of 过滤用）。
+            try:
+                _pk = [r[1] for r in self._conn.execute("PRAGMA table_info(fundamental)")
+                       if r[5] > 0]
+                _has_rd = "report_date" in {r[1] for r in self._conn.execute(
+                    "PRAGMA table_info(fundamental)")}
+                if _has_rd and _pk == ["symbol", "announce_date", "data_version"]:
+                    self._conn.execute("ALTER TABLE fundamental RENAME TO fundamental_old")
+                    self._conn.execute(
+                        "CREATE TABLE fundamental("
+                        "symbol TEXT NOT NULL, announce_date TEXT NOT NULL,"
+                        "report_date TEXT, pe REAL, pb REAL, roe REAL,"
+                        "net_profit_yoy REAL, revenue_yoy REAL, dividend_yield REAL,"
+                        "market_cap REAL, total_cap REAL, turnover_rate REAL,"
+                        "data_version TEXT NOT NULL,"
+                        "PRIMARY KEY(symbol, report_date, data_version))")
+                    self._conn.execute(
+                        "INSERT INTO fundamental(symbol, announce_date, report_date, pe, pb, "
+                        "roe, net_profit_yoy, revenue_yoy, dividend_yield, market_cap, "
+                        "total_cap, turnover_rate, data_version) "
+                        "SELECT symbol, MAX(announce_date), report_date, "
+                        "MAX(pe), MAX(pb), MAX(roe), MAX(net_profit_yoy), MAX(revenue_yoy), "
+                        "MAX(dividend_yield), MAX(market_cap), MAX(total_cap), "
+                        "MAX(turnover_rate), data_version FROM fundamental_old "
+                        "WHERE report_date IS NOT NULL "
+                        "GROUP BY symbol, report_date, data_version")
+                    self._conn.execute("DROP TABLE fundamental_old")
+                    print("fundamental 表已重建：主键含 report_date（去重）")
+            except Exception as _e:  # noqa: BLE001
+                print(f"fundamental 主键迁移失败（跳过）: {_e}")
+            # P：面板/调度高频查询索引（signal 全表扫、回测明细、快照 MAX(ts)、
+            # 预测按模型+日期过滤、新闻/裁定按时间范围）
+            for _idx in (
+                "CREATE INDEX IF NOT EXISTS idx_signal_cycle ON signal(cycle_id)",
+                "CREATE INDEX IF NOT EXISTS idx_signal_sym_cycle ON signal(symbol, cycle_id)",
+                "CREATE INDEX IF NOT EXISTS idx_paper_trade_ts ON paper_trade(ts)",
+                "CREATE INDEX IF NOT EXISTS idx_bt_trade_run ON backtest_trade(run_id)",
+                "CREATE INDEX IF NOT EXISTS idx_bt_pos_run ON backtest_position(run_id)",
+                "CREATE INDEX IF NOT EXISTS idx_snapshot_ts ON realtime_snapshot(ts)",
+                "CREATE INDEX IF NOT EXISTS idx_prediction_model_date ON prediction(model_version, date)",
+                "CREATE INDEX IF NOT EXISTS idx_news_pubtime ON news(publish_time)",
+                "CREATE INDEX IF NOT EXISTS idx_agent_verdict_ts ON agent_verdict(ts)",
+            ):
+                try:
+                    self._conn.execute(_idx)
+                except sqlite3.OperationalError as _e:  # 表缺失时跳过
+                    logger = __import__("logging").getLogger(__name__)
+                    logger.warning("索引创建跳过 %s: %s", _idx[-40:], _e)
             self._conn.commit()
 
     # ---------- 通用 ----------
@@ -485,8 +551,12 @@ class SqliteStore:
                            m.get("metrics_json", "{}"), m.get("train_end_date", "")))
 
     def latest_model(self, kind: str = "lgb") -> dict | None:
+        # P（2026-08-04 H4）：过滤退役模型（退化校准器/质量门淘汰），
+        # 旧库无 status 列时（status IS NULL）视为 active
         rows = self.query(
-            "SELECT * FROM model_registry WHERE kind=? ORDER BY trained_at DESC LIMIT 1", (kind,))
+            "SELECT * FROM model_registry WHERE kind=? "
+            "AND (status IS NULL OR status!='retired') "
+            "ORDER BY trained_at DESC LIMIT 1", (kind,))
         return rows[0] if rows else None
 
     def models_timeline(self, kind: str = "lgb") -> list[dict]:

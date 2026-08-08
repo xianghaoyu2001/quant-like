@@ -67,32 +67,61 @@ def market_regime(bars: pd.DataFrame, dt: pd.Timestamp) -> str:
     return "震荡"
 
 
-def ml_score(sym: str, bars: pd.DataFrame, dt: pd.Timestamp,
-             model, model_cols, scaler, fillers, scaler_cols) -> float | None:
-    """用现有 LGB 模型对单股在 dt 时点打分（简化特征：技术+动量）。"""
-    b = bars[bars["trade_date"] <= dt]
-    if len(b) < 60:
-        return None
-    try:
+def precompute_features(bars: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """预计算每只股票全历史日频特征（一次——回测提速 ~20 倍）。"""
+    out = {}
+    for sym, b in bars.items():
+        b = b.sort_values("trade_date").reset_index(drop=True)
         close = b["close"].astype(float)
         vol = b["volume"].astype(float)
-        ret1 = close.iloc[-1] / close.iloc[-2] - 1
-        ret5 = close.iloc[-1] / close.iloc[-6] - 1
-        ret20 = close.iloc[-1] / close.iloc[-21] - 1
-        ret60 = close.iloc[-1] / close.iloc[-61] - 1
-        vol20 = float(np.std(close.iloc[-20:] / close.iloc[-21:-1] - 1))
-        ma20 = close.rolling(20).mean().iloc[-1]
-        ma60 = close.rolling(60).mean().iloc[-1]
-        vratio = vol.iloc[-1] / vol.iloc[-6:-1].mean() if len(vol) > 5 else 1.0
-        rsi = _rsi(close, 14)
-        row = {
+        ret1 = close.pct_change()
+        ret5 = close.pct_change(5)
+        ret20 = close.pct_change(20)
+        ret60 = close.pct_change(60)
+        ma20 = close.rolling(20).mean()
+        ma60 = close.rolling(60).mean()
+        vol20 = (close / close.shift(1) - 1).rolling(20).std()
+        vratio = vol / vol.shift(1).rolling(5).mean()
+        d = close.diff()
+        up = d.clip(lower=0).rolling(14).mean()
+        dn = (-d.clip(upper=0)).rolling(14).mean()
+        rsi = 100 - 100 / (1 + up / dn.replace(0, np.nan))
+        out[sym] = pd.DataFrame({
+            "trade_date": b["trade_date"],
             "f_ret_1": ret1, "f_ret_5": ret5, "f_ret_20": ret20, "f_ret_60": ret60,
-            "f_volatility_20": vol20, "f_ma20_dist": close.iloc[-1] / ma20 - 1,
-            "f_ma60_dist": close.iloc[-1] / ma60 - 1, "f_volume_ratio_5": vratio,
-            "f_rsi_14": rsi, "f_ret_20_60": ret20 - ret60,
-        }
-        x = pd.DataFrame([{k: row.get(k, 0.0) for k in model_cols}], dtype="float32")
-        # 列容错：模型训练列与这里构造列交集
+            "f_volatility_20": vol20,
+            "f_ma20_dist": close / ma20 - 1, "f_ma60_dist": close / ma60 - 1,
+            "f_volume_ratio_5": vratio, "f_rsi_14": rsi,
+            "f_momentum_20_60": ret20 - ret60,
+            "f_ma5_dist": close / close.rolling(5).mean() - 1,
+            "close": close, "volume": vol,
+        })
+    return out
+
+
+def ml_score(sym: str, feat: pd.DataFrame, dt: pd.Timestamp,
+             model, model_cols, scaler, fillers, scaler_cols) -> float | None:
+    """用现有 LGB 模型对单股在 dt 时点打分（预计算特征查表）。"""
+    row = feat[feat["trade_date"] <= dt]
+    if len(row) < 2:
+        return None
+    row = row.iloc[-1]
+    if not np.isfinite(row["f_ret_20"]) or not np.isfinite(row["f_rsi_14"]):
+        return None
+    try:
+        x = pd.DataFrame([{k: float(row[k]) for k in model_cols
+                           if k in feat.columns}], dtype="float32")
+        miss = [c for c in model_cols if c not in x.columns]
+        for c in miss:
+            x[c] = fillers.get(c, 0.0)
+        x = x[model_cols]
+        if scaler is not None and scaler_cols:
+            xc = x[scaler_cols].copy()
+            x[scaler_cols] = scaler.transform(xc)
+        return float(model.predict(x)[0])
+    except Exception as e:  # noqa: BLE001
+        logger.debug("score fail %s: %s", sym, e)
+        return None
         miss = [c for c in model_cols if c not in x.columns]
         for c in miss:
             x[c] = fillers.get(c, 0.0)
@@ -116,6 +145,7 @@ def _rsi(close: pd.Series, n: int) -> float:
 
 
 def simulate(strategy: str, dates: list[pd.Timestamp], bars: dict,
+             feats: dict[str, pd.DataFrame],
              model, model_cols, scaler, fillers, scaler_cols,
              bench_bars: pd.DataFrame) -> dict:
     cash = 1_000_000.0
@@ -143,7 +173,7 @@ def simulate(strategy: str, dates: list[pd.Timestamp], bars: dict,
         dd = equity / peak_eq - 1
 
         # 熔断（仅 C）：回撤 >10% → 减半
-        if strategy == "C" and dd < -0.10 and not halved:
+        if strategy in ("C", "D") and dd < -0.10 and not halved:
             for sym in list(holdings):
                 qty, cost = holdings[sym]
                 sell_qty = qty // 2
@@ -173,14 +203,14 @@ def simulate(strategy: str, dates: list[pd.Timestamp], bars: dict,
         for sym, b in bars.items():
             if len(b) < 60 or b["trade_date"].iloc[-1] < dt - pd.Timedelta(days=7):
                 continue  # 上市不足或已停牌
-            s = ml_score(sym, b, dt, model, model_cols, scaler, fillers, scaler_cols)
+            s = ml_score(sym, feats.get(sym, b), dt, model, model_cols, scaler, fillers, scaler_cols)
             if s is not None and np.isfinite(s):
                 scored.append((sym, s))
         scored.sort(key=lambda x: x[1], reverse=True)
         candidates = scored[: TOP_K * 2]
 
         # C：买入过滤（趋势 + 深跌 + 行业≤2）
-        if strategy == "C":
+        if strategy in ("C", "D"):
             kept = []
             ind_count: dict[str, int] = {}
             for sym, s in candidates:
@@ -194,9 +224,10 @@ def simulate(strategy: str, dates: list[pd.Timestamp], bars: dict,
                 px = close.iloc[-1]
                 if not (px > ma20 and ma20 >= ma20_prev * 0.995):
                     continue
-                r20 = px / close.iloc[-21] - 1 if len(close) > 21 else 0.0
-                if r20 < -0.30:
-                    continue
+                if strategy == "C":  # D（折中）不做深跌绝对限制——保留超跌反弹机会
+                    r20 = px / close.iloc[-21] - 1 if len(close) > 21 else 0.0
+                    if r20 < -0.30:
+                        continue
                 ind = sym[:3]
                 if ind_count.get(ind, 0) >= 2:
                     continue
@@ -272,6 +303,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", type=int, default=2)
     ap.add_argument("--symbols", type=str, default="")
+    ap.add_argument("--skip-a", action="store_true", help="跳过策略 A（结果已有时）")
+    ap.add_argument("--skip-b", action="store_true", help="跳过策略 B")
+    ap.add_argument("--skip-c", action="store_true", help="跳过策略 C")
     args = ap.parse_args()
     end = "2026-08-06"
     start = f"{int(end[:4]) - args.years}-08-01"
@@ -309,11 +343,16 @@ def main() -> None:
     dates = sorted({d for b in bars.values() for d in b["trade_date"]})
     dates = [d for d in dates if d >= pd.Timestamp(f"{start[:4]}-08-15")]
 
+    logger.info("预计算特征表...")
+    feats = precompute_features(bars)
+    logger.info("特征表完成 %d 只", len(feats))
+
     results = []
-    for strat in ("A", "B", "C"):
+    strats = ("D",) if args.skip_c else (("C", "D") if args.skip_b else (("B", "C") if args.skip_a else ("A", "B", "C", "D")))
+    for strat in strats:
         t0 = time.time()
         logger.info("== 策略 %s 开始（%d 个交易日）==", strat, len(dates))
-        r = simulate(strat, dates, bars, model, model_cols, scaler,
+        r = simulate(strat, dates, bars, feats, model, model_cols, scaler,
                      fillers, scaler_cols, bench)
         r["seconds"] = round(time.time() - t0)
         results.append(r)

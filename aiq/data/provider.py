@@ -39,8 +39,16 @@ def _normalize_symbol(raw: str) -> str:
     return raw
 
 
+# 沪市指数代码（000xxx 同时是深市股票前缀——指数场景必须走 sh）
+_INDEX_SH_CODES = {"000001", "000300", "000905", "000016"}
+
+
 def _with_market(symbol: str) -> str:
-    """688981 -> sh688981（腾讯/新浪格式）。"""
+    """688981 -> sh688981（腾讯/新浪格式）。
+    P：指数与股票代码撞车——000300/000001/000905 是沪市指数（sh 前缀），
+    误判成深市股票会导致指数 K 线恒为空（部署验收发现：000300 无法增量更新）。"""
+    if symbol in _INDEX_SH_CODES:
+        return "sh" + symbol
     if symbol.startswith(("600", "601", "603", "605", "688", "689")):
         return "sh" + symbol
     if symbol.startswith(("000", "001", "002", "003", "300", "301")):
@@ -107,7 +115,9 @@ class TencentProvider:
                 raise RuntimeError(f"腾讯日线 HTTP {resp.status_code}（可能被限流）")
             data = resp.json()
             node = data.get("data", {}).get(msym, {})
-            kline = node.get("qfqday") or node.get("day") or []
+            # P：指数接口 qfqday 键存在但为空（空 list 是真值），"or" 不会回退到 day
+            # → 指数 K 线恒为空（部署验收发现：000300 无法增量更新）
+            kline = node.get("qfqday") if node.get("qfqday") else (node.get("day") or [])
             if not kline:
                 break
             first = kline[0][0]
@@ -335,10 +345,16 @@ class DataProvider:
     # ---------- 日线 ----------
     def daily_hist(self, symbol: str, start: str, end: str) -> pd.DataFrame:
         global _EM_BLOCKED
+        # P（2026-08-07 HuntDataExec）：各降级分支标记真实 source——upsert_bars
+        # 的"不同源不覆盖"防护依赖 source 标签；硬编码 eastmoney 会让不复权
+        # 数据（新浪直连）覆盖前复权行，除权切换点产生虚假价格断层。
+        # 注意：sina 直连（self.sina.daily）返回不复权价，标记为独立 source
+        # 使其只补缺失窗口、永不覆盖其它源已有行。
         if not _EM_BLOCKED:
             try:
                 df = self.ak.get_daily_hist(symbol, start, end)
                 if df is not None and not df.empty:
+                    df.attrs["source"] = "eastmoney"
                     return _norm_em_bars(symbol, df)
             except Exception as e:  # noqa: BLE001
                 _EM_BLOCKED = True
@@ -347,18 +363,21 @@ class DataProvider:
         try:
             df = self.sina.daily(symbol, start, end)
             if df is not None and not df.empty:
+                df.attrs["source"] = "sina_raw"   # 不复权
                 return df
         except Exception as e:  # noqa: BLE001
             logger.warning("新浪直连日线失败 %s，降级 akshare 新浪: %s", symbol, str(e)[:80])
         try:
             df = self.sina_daily(symbol, start, end)
             if df is not None and not df.empty:
+                df.attrs["source"] = "sina"
                 return df
         except Exception as e:  # noqa: BLE001
             logger.warning("akshare 新浪日线失败 %s，降级腾讯: %s", symbol, e)
         try:
             df = self.tencent.daily(symbol, start, end)
             if df is not None and not df.empty:
+                df.attrs["source"] = "tencent"
                 return df
         except Exception as e:  # noqa: BLE001
             logger.warning("腾讯日线失败 %s，降级 baostock: %s", symbol, str(e)[:100])
@@ -367,6 +386,7 @@ class DataProvider:
             from aiq.data.baostock_client import fetch_daily as _bs_daily
             df = _bs_daily(symbol, start, end)
             if df is not None and not df.empty:
+                df.attrs["source"] = "baostock"
                 return df
         except Exception as e:  # noqa: BLE001
             logger.warning("baostock 日线失败 %s: %s", symbol, str(e)[:100])

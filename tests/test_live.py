@@ -98,3 +98,30 @@ def test_live_sell_all_when_target_zero(store):
     assert len(executed) == 1
     assert executed[0]["side"] == "sell"
     assert executed[0]["qty"] == 100
+
+
+def test_live_sell_partial_target_qty(store):
+    """部分卖出：target_qty 指定数量（熔断减半等），只卖目标不超卖。"""
+    acc = _account(store)
+    acc.broker.buy("2024-01-02 09:30", "600519", 100, BarInfo(open=10.0))
+    acc.broker.next_day()
+    recs = [{"symbol": "600519", "action": "sell", "target_qty": 30,
+             "ts": "2024-01-03 10:00"}]
+    executed = execute_recommendations(acc, recs, _snap(10.5), "c2")
+    assert len(executed) == 1
+    assert executed[0]["side"] == "sell"
+    assert executed[0]["qty"] == 30
+    assert acc.broker.positions["600519"].qty == 70      # 剩余持仓保留
+
+
+def test_live_sell_target_qty_capped_by_available(store):
+    """部分卖出目标超过可卖数量 → 只卖可卖（不超卖）。"""
+    acc = _account(store)
+    acc.broker.buy("2024-01-02 09:30", "600519", 100, BarInfo(open=10.0))
+    acc.broker.next_day()
+    recs = [{"symbol": "600519", "action": "sell", "target_qty": 500,
+             "ts": "2024-01-03 10:00"}]
+    executed = execute_recommendations(acc, recs, _snap(10.5), "c2")
+    assert len(executed) == 1
+    assert executed[0]["qty"] == 100
+    assert "600519" not in acc.broker.positions      # 全部卖完清仓

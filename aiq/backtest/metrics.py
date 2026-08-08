@@ -10,8 +10,12 @@ import numpy as np
 def compute_metrics(equity: np.ndarray, trades: list[dict],
                     benchmark: np.ndarray | None = None,
                     rf: float = 0.02) -> dict:
-    """equity/benchmark 为等间隔净值序列（首值为初始资金/基准初值）。"""
+    """equity/benchmark 为等间隔净值序列（首值为初始资金/基准初值）。
+    P：基准收益独立于策略净值计算——0 信号回测（空仓）也应报告基准涨跌。"""
     m: dict = {}
+    if benchmark is not None and len(benchmark) >= 2:
+        bench = np.asarray(benchmark, dtype=float)
+        m["benchmark_return"] = float(bench[-1] / bench[0] - 1)
     if len(equity) < 2:
         return m
     equity = np.asarray(equity, dtype=float)
@@ -40,6 +44,5 @@ def compute_metrics(equity: np.ndarray, trades: list[dict],
 
     if benchmark is not None and len(benchmark) == len(equity):
         bench = np.asarray(benchmark, dtype=float)
-        m["benchmark_return"] = float(bench[-1] / bench[0] - 1)
         m["excess_return"] = m["total_return"] - m["benchmark_return"]
     return m

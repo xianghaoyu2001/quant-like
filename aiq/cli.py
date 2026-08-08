@@ -255,27 +255,36 @@ def cmd_orders(args) -> int:
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     from aiq.common.timezone import now as _now
     d = args.date or _now().strftime("%Y-%m-%d")
+    # P（审计 PaperOrders F12/F13）：不再按 pushed_flag=1 过滤——推送失败/未推送
+    # 的推荐同样是实盘执行过的（实测 08-04 成交 5 笔中 4 笔推送失败被过滤掉）；
+    # 数量列改为可执行口径（买入=目标-已有持仓的差额，卖出=当前持仓清仓）。
     rows = store.query(
         "SELECT cycle_id, ts, symbol, action, ref_price, target_qty, confidence "
-        "FROM recommendation WHERE pushed_flag=1 AND substr(ts,1,10)=? "
+        "FROM recommendation WHERE substr(ts,1,10)=? "
         "ORDER BY ts", (d,))
     if not rows:
-        print(f"{d or '今日'}无已推送推荐，无可导出订单")
+        print(f"{d or '今日'}无推荐记录，无可导出订单")
         return 0
+    holds = {r["symbol"]: int(r["qty"])
+             for r in store.query("SELECT symbol, qty FROM paper_position")}
     out_path = Path(cfg["paths"]["data_dir"]) / "orders" / f"orders_{d}.csv"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["代码", "名称", "方向", "参考价", "目标数量", "置信度", "建议说明"])
+        w.writerow(["代码", "名称", "方向", "参考价", "可执行数量", "置信度", "建议说明"])
         names = {r["symbol"]: r["name"] for r in
                  store.query("SELECT symbol, name FROM instrument")}
         for r in rows:
+            if r["action"] == "sell":
+                qty = holds.get(r["symbol"], 0)          # 清仓=当前持仓
+            else:
+                qty = max(0, int(r["target_qty"] or 0) - holds.get(r["symbol"], 0))  # 差额
             w.writerow([r["symbol"], names.get(r["symbol"], ""),
                         "买入" if r["action"] == "buy" else "卖出",
-                        r["ref_price"] or "", int(r["target_qty"] or 0),
+                        r["ref_price"] or "", qty,
                         f"{r['confidence'] or 0:.2f}", ""])
     print(f"已导出 {len(rows)} 条委托单：{out_path}")
-    print("注意：数量为目标持仓（卖出=清仓），下单前请人工核对。")
+    print("数量=可执行口径（买入为差额、卖出为清仓），下单前请人工核对。")
     return 0
 
 

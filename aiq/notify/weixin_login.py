@@ -65,12 +65,15 @@ def check_qrcode_status(qrcode: str, base_url: str | None = None,
     if token:
         cred = dict(cred)
         cred["bot_token"] = token
-    # 原始响应落盘，便于排查 token 字段层级/会话问题
+    # 原始响应落盘便于排查，但脱敏（审计 Security F1：bot_token 明文落盘，
+    # 可冒充机器人发消息伪造交易推送；每次轮询覆盖写入、永不清理）
     try:
         from aiq.config import load_config
         _raw_path = Path(load_config()["paths"]["data_dir"]) / "weixin_login_raw.json"
         _raw_path.parent.mkdir(parents=True, exist_ok=True)
-        _raw_path.write_text(str(body)[:4000], encoding="utf-8")
+        _safe = {k: ("***REDACTED***" if k in ("bot_token", "token", "credentials")
+                     else v) for k, v in body.items()}
+        _raw_path.write_text(str(_safe)[:4000], encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
     return {"status": status, "credentials": cred, "raw": body,

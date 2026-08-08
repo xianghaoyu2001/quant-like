@@ -167,7 +167,7 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
         return
     last = store.query(
         "SELECT symbol, action FROM recommendation WHERE cycle_id<>? AND ts>=? "
-        "ORDER BY ts DESC LIMIT 50",
+        "AND pushed_flag=1 ORDER BY ts DESC LIMIT 50",
         (cycle_id, now.strftime("%Y-%m-%d 00:00:00")))
     last_set = {(r["symbol"], r["action"]) for r in last}
     new_signals = [r for r in active_recs if (r["symbol"], r["action"]) not in last_set]
@@ -175,10 +175,16 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
         return
 
     title = f"AI量化信号 {now.strftime('%m-%d %H:%M')}"
-    lines = [f"{'买' if r['action']=='buy' else '卖'} {r['symbol']} "
-             f"分{r['final_score']:.2f} 置信{r.get('confidence', 0):.1f} "
-             f"{'；'.join(r.get('reasons', []))[:80]}" for r in new_signals[:8]]
-    text = "\n".join(lines)
+    # P（2026-08-05 用户要求）：信号文本详细化——完整 reasons + 名称 + 现价
+    try:
+        from aiq.notify.report import build_signal_text
+        text = build_signal_text(new_signals, store, cfg)
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("详细信号文本生成失败（回退简版）: %s", _e)
+        lines = [f"{'买' if r['action']=='buy' else '卖'} {r['symbol']} "
+                 f"分{r['final_score']:.2f} 置信{r.get('confidence', 0):.1f} "
+                 f"{'；'.join(r.get('reasons', []))[:80]}" for r in new_signals[:8]]
+        text = "\n".join(lines)
     try:
         from aiq.notify.weixin_channel import WeixinChannel
         channel = WeixinChannel()
@@ -187,6 +193,21 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
         result = channel.push(title, text)
         store.insert_push_log(now.isoformat(), "weixin", title, text_hash,
                               "ok" if result.ok else "failed")
+        # P（2026-08-07 HuntSignals）：微信失败时邮件兜底——微信 context_token
+        # 寿命短（失效即静默丢失，用户无感知），email 通道此前全库无调用者
+        if not result.ok:
+            try:
+                from aiq.notify.email_channel import send_email
+                ok, detail = send_email(title, text)
+                store.insert_push_log(now.isoformat(), "email", title, text_hash,
+                                      "ok" if ok else "failed")
+                if ok:
+                    logger.warning("微信推送失败，已邮件兜底: %s", detail)
+                else:
+                    logger.warning("微信推送失败且邮件兜底也失败: %s / %s",
+                                   result.detail, detail)
+            except Exception as _em:  # noqa: BLE001
+                logger.warning("邮件兜底失败: %s", _em)
         if result.ok:
             syms = [r["symbol"] for r in new_signals]
             ph = ",".join("?" * len(syms))

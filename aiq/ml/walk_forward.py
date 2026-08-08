@@ -22,18 +22,35 @@ logger = logging.getLogger(__name__)
 
 
 def buffer_days(label_h: int, embargo: int = 1) -> int:
-    """训练截止到可预测的缓冲自然日：label_h 交易日 + embargo。
+    """训练截止到可预测的缓冲自然日（近似换算：label_h+embargo 交易日 ×7/5 + 2 天余量）。
 
-    训练切分时 purge=label_h 交易日、embargo=1 交易日；
-    近似换算自然日（×7/5）+ 2 天余量。
-    """
+    P：精确判定在 model_for_date 中用交易日历推进（next_trade_date），此处
+    自然日换算仅作为日历不可用时的回退近似。"""
     return int((label_h + embargo) * 7 / 5) + 2
 
 
-def model_for_date(models: list[dict], date: str, buffer: int) -> dict | None:
+def _buffer_available(ted: str, date: str, label_h: int, embargo: int = 1) -> bool:
+    """train_end_date + embargo 个交易日 <= date？
+    P（2026-08-04 审计 B#3）：旧实现推进 label_h+embargo 交易日——模型训练到
+    train_end 收盘即可对 train_end+1 决策（T 信号 T+1 开盘成交，特征 as-of T
+    收盘），无需等 h 日标签实现；多算的 5~6 个交易日让每个窗口末尾约 6 日
+    静默无信号（bt_20260803_230837 实证 timeline=[] 0 信号）。
+    日历不可用时回退自然日近似（embargo 日）。"""
+    try:
+        from aiq.common.calendar import next_trade_date
+        avail = next_trade_date(ted, max_days=120)
+        for _ in range(embargo - 1):
+            avail = next_trade_date(avail, max_days=120)
+        return avail.isoformat() <= str(date)[:10]
+    except Exception:  # noqa: BLE001
+        return pd.Timestamp(ted) + timedelta(days=max(embargo, 1) * 7 / 5) <= pd.Timestamp(date)
+
+
+def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5) -> dict | None:
     """返回 date 当日可用的最新模型（train_end_date + buffer <= date 且训练时间 <= date）。
 
     models 需按 trained_at 升序。返回 None 表示该日无可用模型（信号缺失）。
+    buffer: 自然日近似（兼容旧调用）；精确判定走 _buffer_available（交易日历）。
     """
     best = None
     d = pd.Timestamp(date)
@@ -42,7 +59,7 @@ def model_for_date(models: list[dict], date: str, buffer: int) -> dict | None:
         tr_at = str(m.get("trained_at") or "")[:10]
         if not ted:
             continue
-        if pd.Timestamp(ted) + timedelta(days=buffer) <= d and tr_at <= date:
+        if _buffer_available(ted, date, label_h) and tr_at <= date:
             best = m
     return best
 
@@ -69,7 +86,7 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
     n_pred = 0
     for d, g in out.groupby("date", sort=True):
         dstr = str(d)[:10]
-        m = model_for_date(models, dstr, buffer)
+        m = model_for_date(models, dstr, buffer, label_h=label_h)
         if m is None:
             logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)
             continue

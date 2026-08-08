@@ -35,6 +35,7 @@ from aiq.data.sqlite_store import SqliteStore
 from aiq.ml import registry
 from aiq.ml.walk_forward import predict_walk_forward
 from aiq.signals.aggregator import ACTION_SCORE, combine, rank_normalize
+from aiq.signals.risk_rules import holding_risk_sell
 
 logger = logging.getLogger(__name__)
 
@@ -51,15 +52,28 @@ def load_llm_cache(store: SqliteStore, start: str, end: str,
     决策日（ts 前 10 位）匹配。
     """
     news_rows = store.query(
-        "SELECT n.symbol, substr(n.publish_time,1,10) AS d, s.score "
+        "SELECT n.symbol, n.publish_time, s.score "
         "FROM news n JOIN news_sentiment s ON n.news_id=s.news_id "
         "WHERE n.publish_time>=? AND n.publish_time<=?",
         (start, end))
     news_by_date: dict[str, dict[str, list[float]]] = {}
     for r in news_rows:
-        d = str(r["d"] or "")[:10]
+        pt = str(r.get("publish_time") or "")
+        d = pt[:10]
         if not d or d < start or d > end:
             continue
+        # P：同日微泄漏修复——决策日 15:05 后发布的新闻不得计入当日决策
+        # （实盘 15:00 收盘，周期/总结在 15:05 前）；盘后新闻归入下一交易日，
+        # 周末边界用交易日历（失败时保守丢弃该条，宁缺毋滥）
+        if len(pt) >= 16 and pt[11:16] > "15:05":
+            try:
+                from aiq.common.calendar import next_trade_date
+                nd = next_trade_date(d)
+                d = nd.isoformat()
+            except Exception:  # noqa: BLE001
+                continue
+            if d < start or d > end:
+                continue
         if symbols is not None and r["symbol"] not in symbols:
             continue
         try:
@@ -120,11 +134,13 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
                        buy_threshold=buy_thr, sell_threshold=sell_thr,
                        holdings=holdings, board_map=board_map,
                        dynamic_buy_threshold=dyn_thr)
-        # 持仓风控（与实盘 _holding_risk_sell 一致）
-        for r in recs:
-            if r["symbol"] in holdings and r["action"] != "sell" and r.get("ml_score") is not None:
-                if r["ml_score"] < sell_ml_thr:
-                    r["action"] = "sell"
+        # P（2026-08-07 HuntPipeline 对齐实盘）：实盘已于 08-04 删除
+        # holding_risk_sell（"ML 排名垫底"是数学必然，每天必有持仓落入 →
+        # 每天必出卖出，08-03 22 卖实证；卖出仅由 apply_risk_rules 硬规则触发）——
+        # 回放保留该调用会产出实盘永不产生的假卖出（换手/收益系统性失真）。
+        # 注：apply_risk_rules（时间/成本/移动止盈/MA/事件）需持仓元信息
+        # （qty/avg_cost/peak_price），回放侧目前无该管道——引擎层语义差异
+        # 记录为已知限制（HuntPipeline #3，需回测引擎改造）。
         active = [r for r in recs if r["action"] in ("buy", "sell")]
         if active:
             out[dstr] = [(r["symbol"], r["final_score"]) for r in active]
@@ -135,6 +151,9 @@ def _holdings_evolve(bt_result, dates: list[str]) -> dict[str, set[str]]:
     """从回测持仓快照推演每日持仓集（pos_snapshots 与 dates 对齐）。"""
     holdings_by_date: dict[str, set[str]] = {}
     snaps = bt_result.positions_by_date
+    # P：两列表长度不一致时静默 zip 截断会持仓错位——直接报错暴露问题
+    if len(snaps) != len(dates):
+        raise RuntimeError(f"持仓快照 {len(snaps)} 与日期 {len(dates)} 数量不一致")
     for d, snap in zip(dates, snaps):
         holdings_by_date[str(d)] = {s for s, q in snap.items() if q > 0}
     return holdings_by_date
@@ -147,7 +166,8 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     """全链路回放回测（决策路径 = 实盘）。返回 BacktestResult。"""
     from aiq.backtest.engine import run_backtest as bt_engine
     from aiq.data.industry import load_industry_map
-    from aiq.features.pipeline import _load_sentiment_by_date, compute_features_bulk
+    from aiq.features.pipeline import (load_sentiment_by_date, build_market_state,
+                                       compute_features_bulk)
     from aiq.ml.labels import make_labels
     from aiq.pipeline.backtest import _load_bars
     from aiq.pipeline.progress import write_progress as _wp
@@ -163,30 +183,13 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
         _wp(cfg, "replay", phase, pct, msg, status=status, error=error)
 
     prog("准备", 5, f"回放窗口 {start} ~ {end}")
-    # 预热窗口：特征需 65 根 bar 预热（technical.MIN_BARS），往前多拉 200 天
-    warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
-    symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
-    bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
-    prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
-    fund_by_symbol = {}
-    for sym in bars_by_symbol:
-        f = pd.DataFrame(store.query(
-            "SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
-        if not f.empty:
-            fund_by_symbol[sym] = f
-    idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
-    index_bars = None
-    if len(idx_rows) >= 100:
-        index_bars = pd.DataFrame(idx_rows)
-        index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
-    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "replay",
-                                     index_bars=index_bars,
-                                     industry_map=load_industry_map(store),
-                                     sentiment_by_date=_load_sentiment_by_date(store))
-    if features.empty:
-        raise RuntimeError("特征表为空，无法回放")
-    features = features[features["date"].astype(str) >= start]
-    prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
+    # P（重写）：数据准备单点（backtest/replay 共享 bt_data.prepare_bt_data）——
+    # 原 replay 复制段缺 benchmark 注入（000300 不在 instrument 表 → 指数相对收益
+    # 列缺失 → 预测 KeyError，audit HIGH bug 在回放路径的残留）且重复查情绪两次。
+    from aiq.pipeline.bt_data import prepare_bt_data
+    prep = prepare_bt_data(store, cfg, start, end, dv, tag="replay", prog=prog)
+    bars_by_symbol, fund_by_symbol = prep["bars_by_symbol"], prep["fund_by_symbol"]
+    features, index_bars = prep["features"], prep["index_bars"]
 
     # P0-1 walk-forward 模型回放
     models = store.models_timeline("lgb")

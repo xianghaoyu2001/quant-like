@@ -34,16 +34,25 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
     超额收益 = 个股前向收益 - 当日全市场等权均值（与训练目标 ret_fwd_excess
     口径一致，P0-7）。返回 {ic_mean, ic_std, icir, n_days}；样本不足返回 None。
     """
-    preds = store.query(
-        "SELECT symbol, date, score FROM prediction WHERE model_version=? ORDER BY date",
+    nrow = store.query_one(
+        "SELECT COUNT(*) AS n FROM prediction WHERE model_version=?", (model_version,))
+    if not nrow or int(nrow["n"]) < 200:
+        return None
+    # 该模型全部预测日期（走新索引 prediction(model_version,date)，轻量）
+    drows = store.query(
+        "SELECT DISTINCT date FROM prediction WHERE model_version=? ORDER BY date",
         (model_version,))
+    all_dates = sorted(str(r["date"])[:10] for r in drows)
+    dates = all_dates[-window_days:] if len(all_dates) > window_days else all_dates
+    preds = store.query(
+        "SELECT symbol, date, score FROM prediction WHERE model_version=? AND date>=? "
+        "ORDER BY date",
+        (model_version, dates[0]))
     if len(preds) < 200:
         return None
     p = pd.DataFrame(preds)
     p["date"] = pd.to_datetime(p["date"])
     p["dstr"] = p["date"].dt.strftime("%Y-%m-%d")
-    # 已实现前向收益：从日线取
-    dates = sorted(p["dstr"].unique())[-window_days:]
     p = p[p["dstr"].isin(dates)]
     if p.empty:
         return None
@@ -65,8 +74,11 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
     if bars.empty:
         return None
     bars["trade_date"] = pd.to_datetime(bars["trade_date"])
-    groups = {sym: (g["trade_date"].to_numpy(), g["open"].to_numpy(), g["close"].to_numpy())
-              for sym, g in bars.groupby("symbol", sort=False)}
+    # P（重写）：前向收益口径单点化——由 aiq.ml.labels.forward_returns 提供
+    # （旧实现逐股 searchsorted 复制标签口径，两处易漂移）
+    from aiq.ml.labels import forward_returns
+    bars_by_symbol = {sym: g for sym, g in bars.groupby("symbol", sort=False)}
+    sym_bars = forward_returns(bars_by_symbol, label_h, cost_rate=0.0)
     ics = []
     for d in dates:
         sub = p[p["dstr"] == d]
@@ -74,20 +86,14 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
             continue
         realized = {}
         for _, r in sub.iterrows():
-            g = groups.get(r["symbol"])
+            g = sym_bars.get(r["symbol"])
             if g is None:
                 continue
-            tdates, topens, tcloses = g
-            # pos 用位置（searchsorted 等价于 count(<=date)-1；过滤后无标签错位问题）
+            tdates, trets, _v = g
             pos = int(np.searchsorted(tdates, r["date"], side="right")) - 1
-            # 与标签口径一致（codex 审查 P3）：T+1 开盘入场，T+1+h 收盘出场
-            if pos < 0 or pos + 1 + label_h >= len(tdates):
+            if pos < 0 or pos >= len(trets) or np.isnan(trets[pos]):
                 continue
-            entry = float(topens[pos + 1])
-            if entry == 0:
-                continue
-            exit_c = float(tcloses[pos + 1 + label_h])
-            realized[r["symbol"]] = exit_c / entry - 1.0
+            realized[r["symbol"]] = float(trets[pos])
         if len(realized) < 20:
             continue
         rr = pd.Series(realized)

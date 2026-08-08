@@ -66,7 +66,7 @@ def tune_params(cfg: dict, store, n_trials: int = 20, n_estimators: int = 300,
     cut = int(len(dates) * 0.8)
     train_df = labeled[labeled["date"].isin(set(dates[:max(cut - h, 1)]))]
     valid_df = labeled[labeled["date"].isin(set(dates[cut + h:]))]
-    cols = lgb_model._dropna_cols(train_df)  # noqa: SLF001
+    cols = lgb_model.dropna_cols(train_df)  # noqa: SLF001
     tx = train_df[cols].copy()
     vx = valid_df[cols].copy()
     fillers = {c: float(tx[c].mean()) for c in cols if tx[c].isna().any()}

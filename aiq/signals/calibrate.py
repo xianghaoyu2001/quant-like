@@ -79,6 +79,11 @@ def calibrate(store, cfg: dict, days: int = 90, label_h: int = 5) -> dict | None
             continue
         rr = pd.Series(realized)
         rr = rr - rr.mean()                       # 超额收益口径
+        # P（2026-08-07 HuntSignals）：signal 表同日多周期（默认 30 分钟间隔
+        # 每天 8 批）→ 同 symbol 重复行，set_index 后 reindex 抛 duplicate labels
+        # 异常 → 月度权重校准作业恒失败（被 jobs 裸 except 吞掉）。取当日最后
+        # 一个周期（ts 最大）的行去重。
+        sub = sub.sort_values("ts").groupby("symbol", sort=False).tail(1)
         for c in COMPONENTS:
             ss = sub.set_index("symbol")[c].reindex(rr.index)
             mask = ss.notna() & rr.notna() & (ss.abs() > 1e-12)
@@ -91,17 +96,31 @@ def calibrate(store, cfg: dict, days: int = 90, label_h: int = 5) -> dict | None
     ic_mean = {c: float(np.mean(v)) if v else 0.0 for c, v in ics.items()}
     pos_ic = {c: max(v, 0.0) for c, v in ic_mean.items()}
     total = sum(pos_ic.values())
-    weights = {c: round(v / total, 3) for c, v in pos_ic.items()} if total > 0 else {}
+    # P（2026-08-04 审计 C8）：剔除 IC≤0 分量——旧实现保留 0 值键，clamp 时
+    # 0 被保底到 0.15 复活（负预测力信号常驻 ~18% 权重）。仅在正 IC 分量间分配。
+    weights = {c: round(v / total, 3) for c, v in pos_ic.items()
+               if v > 0} if total > 0 else {}
     return {"ic": ic_mean, "weights": weights,
             "n_signals": int(len(sdf)), "n_days": len(dates)}
 
 
 def clamp_weights(weights: dict[str, float]) -> dict[str, float]:
-    """护栏：clamp [WEIGHT_MIN, WEIGHT_MAX] 后归一化（和为 1）。"""
+    """护栏：clamp [WEIGHT_MIN, WEIGHT_MAX] 后归一化（和为 1）。
+
+    P（2026-08-04 审计 C8）：迭代 2 轮 clip→norm——单轮归一化会把
+    {0.55,0.15,0.15} 放大成 {0.647,0.176,0.176}（ml 击穿 0.55 上限）；
+    迭代后收敛到上限内。
+    """
     if not weights:
         return {}
     out = {c: float(np.clip(w, WEIGHT_MIN, WEIGHT_MAX))
            for c, w in weights.items()}
+    for _ in range(2):
+        s = sum(out.values())
+        if s <= 0:
+            return {}
+        out = {c: float(np.clip(w / s, WEIGHT_MIN, WEIGHT_MAX))
+               for c, w in out.items()}
     s = sum(out.values())
     if s <= 0:
         return {}

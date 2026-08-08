@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from aiq.features.pipeline import _add_sentiment, _load_sentiment_by_date
+from aiq.features.pipeline import _add_sentiment, load_sentiment_by_date
 
 
 def test_sentiment_tables_exist(store):
@@ -31,7 +31,7 @@ def test_sentiment_write_and_read(store):
         "close_price, net_buy, buy_amt, sell_amt) VALUES(?,?,?,?,?,?,?,?)",
         [("2026-08-01", "688981", "测试", 10.0, 50.0, 3e8, 5e8, 2e8)])
 
-    sent = _load_sentiment_by_date(store)
+    sent = load_sentiment_by_date(store)
     assert sent, "情绪快照为空"
     assert "2026-08-01" in sent
     rec = sent["2026-08-01"]["688981"]
@@ -47,7 +47,7 @@ def test_sentiment_attach_and_empty(store):
         "INSERT OR REPLACE INTO fund_flow_daily(trade_date, symbol, main_net) "
         "VALUES(?,?,?)",
         [("2026-08-01", "688981", 1e8), ("2026-08-01", "600519", 2e8)])
-    sent = _load_sentiment_by_date(store)
+    sent = load_sentiment_by_date(store)
 
     df = pd.DataFrame([
         {"symbol": "688981", "date": "2026-08-01", "f_ret_5": 0.01},
@@ -72,7 +72,7 @@ def test_sentiment_asof_no_lookahead(store):
         "INSERT OR REPLACE INTO fund_flow_daily(trade_date, symbol, main_net) "
         "VALUES(?,?,?)",
         [("2026-08-01", "688981", 1e8)])
-    sent = _load_sentiment_by_date(store)
+    sent = load_sentiment_by_date(store)
     df = pd.DataFrame([
         {"symbol": "688981", "date": "2026-07-30", "f_ret_5": 0.01},  # 无快照的历史日期
         {"symbol": "688981", "date": "2026-08-01", "f_ret_5": 0.02},  # 有快照

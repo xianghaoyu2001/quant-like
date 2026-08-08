@@ -20,7 +20,9 @@ class AnalysisContext:
     bars: Any = None            # as-of 日线 DataFrame
     news: Any = None            # as-of 新闻 DataFrame
     fundamentals: Any = None    # as-of 基本面 DataFrame
-    ml_score: float | None = None
+    # 刻意没有 ml_score 字段（P：LLM/ML 分隔离从"约定"升为"结构"）——
+    # 多智能体必须独立基于新闻/基本面/价格判断，任何 ML 模型分（含归一化分）
+    # 都不允许进入 LLM 上下文，否则辩论只是模型得分的回声（锚定/回声）
     news_score: float | None = None
     extra: dict = field(default_factory=dict)
 
@@ -52,7 +54,7 @@ class LocalChainPort:
         result = self._local.run_local_chain(self._client, {
             "symbol": ctx.symbol, "name": ctx.name, "bars": ctx.bars,
             "news": ctx.news, "fundamentals": ctx.fundamentals,
-            "ml_score": ctx.ml_score, "news_score": ctx.news_score,
+            "news_score": ctx.news_score,
             "extra": ctx.extra,
         })
         return AgentVerdict(symbol=ctx.symbol, action=result["action"],

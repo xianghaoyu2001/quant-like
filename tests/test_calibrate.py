@@ -60,6 +60,6 @@ def test_calibrate_ic_and_weights(store):
     # ml 分量与收益正相关 → IC 显著为正；news 随机 → IC≈0
     assert res["ic"]["ml_score"] > 0.3
     assert abs(res["ic"]["news_score"]) < 0.15
-    # 建议权重：ml 占比最高，news 权重被压到很低
-    assert res["weights"]["ml_score"] > res["weights"]["news_score"]
-    assert res["weights"]["ml_score"] > 0.5
+    # 建议权重：ml 占比最高（C8：IC≤0 分量从权重表剔除，不会保底复活）
+    assert res["weights"].get("ml_score", 0.0) > 0.5
+    assert res["weights"].get("ml_score", 0.0) > res["weights"].get("news_score", 0.0)

@@ -37,8 +37,16 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    out["f_rsi_14"] = 100 - 100 / (1 + rs)
+    # P（审计 TechIndicators）：loss=0（连续上涨窗口）标准 RSI=100；
+    # 全平盘（gain=loss=0）为 50。旧实现 loss.replace(0, NaN) → 连续上涨
+    # 窗口输出 NaN（特征缺失，模型当缺失处理）。
+    _loss0 = loss == 0
+    _gain0 = gain == 0
+    _rs = gain / loss.replace(0, np.nan)
+    _rsi = 100 - 100 / (1 + _rs)
+    _rsi = _rsi.where(~_loss0, 100.0)
+    _rsi = _rsi.where(~(_loss0 & _gain0), 50.0)
+    out["f_rsi_14"] = _rsi
 
     # MACD
     ema12 = close.ewm(span=12, adjust=False).mean()
@@ -67,7 +75,10 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     # 量比（5 日）、OBV 斜率与波动率
     if "volume" in df.columns:
         vol = df["volume"].astype(float)
-        out["f_volume_ratio_5"] = vol / vol.shift(1).rolling(5).mean().shift(1).replace(0, np.nan)
+        # P（2026-08-07 HuntMlFeat）：量比基准多滞了一日——原实现
+        # vol.shift(1).rolling(5).mean().shift(1) = 前 2~6 日均量（漏最近 1 日）；
+        # 正确 5 日量比 = 当日量 / 前 5 日均量（rolling(5).mean().shift(1)）
+        out["f_volume_ratio_5"] = vol / vol.rolling(5).mean().shift(1).replace(0, np.nan)
         out["f_volume_ratio_5"] = out["f_volume_ratio_5"].replace([np.inf, -np.inf], np.nan)
         # OBV 5 日斜率（归一化）
         sign = np.sign(close.diff()).fillna(0)
@@ -94,6 +105,21 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
         lu, ld = df["limit_up"].astype(float), df["limit_down"].astype(float)
         out["f_limit_up_dist"] = close / lu - 1
         out["f_limit_down_dist"] = close / ld - 1
+
+    # P：突破/量价特征（牛市行情捕捉；2025-08 等牛市段 IC 主力）
+    hi20 = close.rolling(20).max()
+    lo20 = close.rolling(20).min()
+    out["f_high_20d_dist"] = close / hi20 - 1        # ≤0 = 创 20 日新高附近
+    out["f_low_20d_dist"] = close / lo20 - 1         # ≥0 = 创 20 日新低附近
+    if "volume" in df.columns:
+        vol5 = vol.rolling(5).mean()
+        out["f_vol_ratio_5"] = vol / vol5 - 1         # 5 日量比（>0 放量）
+        # 创 20 日新高（不含当日）且量比 > 2 → 突破信号
+        breakout = ((close >= hi20.shift(1)) & (out["f_vol_ratio_5"] > 1.0)).astype(float)
+        out["f_breakout_20"] = breakout
+    else:
+        out["f_vol_ratio_5"] = np.nan
+        out["f_breakout_20"] = np.nan
 
     # 去掉前 60 行（窗口未满，避免空特征稀释）
     out = out.iloc[60:].reset_index(drop=True)

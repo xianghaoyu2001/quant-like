@@ -47,34 +47,57 @@ def ensure_schema(store: SqliteStore) -> None:
             logger.warning("事件表建表失败: %s", e)
 
 
+def _recent_report_periods(n: int = 4) -> list[str]:
+    """最近 n 个季度末（YYYYMMDD），供业绩预告接口轮询。"""
+    from datetime import date as _date
+    out: list[str] = []
+    y, m = _date.today().year, _date.today().month
+    for _ in range(n):
+        qm = ((m - 1) // 3) * 3 + 1  # 季度首月：1/4/7/10
+        yq, mq = (y - 1, 10) if qm == 1 else (y, qm)
+        em = {1: "0331", 4: "0630", 7: "0930", 10: "1231"}[mq]
+        out.append(f"{yq}{em}")
+        y, m = yq, mq - 3 if mq > 3 else mq + 9
+    return out
+
+
 def fetch_forecast(store: SqliteStore, symbols: list[str]) -> int:
-    """业绩预告（东财，akshare）。返回写入条数。"""
+    """业绩预告（东财，akshare）。返回写入条数。
+
+    P：接口为全市场批量接口，原实现在每只股票循环内调用（5000 次重复抓取）
+    且报告期硬编码；改为循环外按最近季度末轮询一次，再按代码过滤。
+    """
     try:
         import akshare as ak
     except Exception as e:  # noqa: BLE001
         logger.warning("akshare 不可用，跳过业绩预告: %s", e)
         return 0
-    n = 0
-    for sym in symbols:
+    # 全市场最新业绩预告表（轮询最近季度末，取第一个非空）
+    df = None
+    for period in _recent_report_periods():
         try:
-            df = ak.stock_yjyg_em(date="20251231")  # 最新报告期（接口参数为报告期）
-            if df is None or df.empty:
-                continue
-            if "股票代码" not in df.columns:
-                continue
-            sub = df[df["股票代码"].astype(str).str.zfill(6) == sym]
-            for _, r in sub.iterrows():
-                store.execute(
-                    "INSERT OR REPLACE INTO forecast_event(symbol, announce_date, "
-                    "report_date, forecast_type, net_profit_min, net_profit_max, "
-                    "change_pct_min, change_pct_max, summary) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (sym, str(r.get("公告日期", ""))[:10], str(r.get("报告期", ""))[:10],
-                     r.get("预测指标", ""), _num(r.get("业绩变动下限")),
-                     _num(r.get("业绩变动上限")), _num(r.get("业绩变动幅度下限")),
-                     _num(r.get("业绩变动幅度上限")), str(r.get("业绩变动摘要", ""))[:300]))
-                n += 1
+            df = ak.stock_yjyg_em(date=period)
+            if df is not None and not df.empty:
+                logger.info("业绩预告报告期 %s 数据 %d 行", period, len(df))
+                break
         except Exception as e:  # noqa: BLE001
-            logger.debug("业绩预告抓取失败 %s: %s", sym, e)
+            logger.debug("业绩预告报告期 %s 抓取失败: %s", period, e)
+    if df is None or df.empty or "股票代码" not in df.columns:
+        logger.warning("业绩预告全市场表不可用（各报告期均失败）")
+        return 0
+    df = df[df["股票代码"].astype(str).str.zfill(6).isin(symbols)]
+    n = 0
+    for _, r in df.iterrows():
+        store.execute(
+            "INSERT OR REPLACE INTO forecast_event(symbol, announce_date, "
+            "report_date, forecast_type, net_profit_min, net_profit_max, "
+            "change_pct_min, change_pct_max, summary) VALUES(?,?,?,?,?,?,?,?,?)",
+            (str(r.get("股票代码", "")).zfill(6), str(r.get("公告日期", ""))[:10],
+             str(r.get("报告期", ""))[:10], r.get("预测指标", ""), _num(r.get("业绩变动下限")),
+             _num(r.get("业绩变动上限")), _num(r.get("业绩变动幅度下限")),
+             _num(r.get("业绩变动幅度上限")), str(r.get("业绩变动摘要", ""))[:300]))
+        n += 1
+    logger.info("业绩预告写入 %d 条", n)
     return n
 
 

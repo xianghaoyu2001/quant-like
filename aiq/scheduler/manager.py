@@ -94,13 +94,22 @@ def scheduler_status(data_dir: str | Path) -> str:
 
 
 def scheduler_log_tail(data_dir: str | Path, n: int = 15) -> str:
-    log = scheduler_log_path(data_dir)
-    if not log.exists():
-        return ""
-    raw = log.read_bytes()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("gbk", errors="replace")
-    lines = text.splitlines()
-    return "\n".join(lines[-n:])
+    # P（2026-08-07）：SimpleScheduler 起日志走 logging → logs/aiq.log，
+    # scheduler.log 停更在旧 APScheduler 时代——面板"调度器运行日志"曾
+    # 永远显示旧内容（用户反馈"卡到三号"）。优先新日志，回退旧文件。
+    def _tail(path: Path) -> str | None:
+        if not path.exists():
+            return None
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("gbk", errors="replace")
+        lines = text.splitlines()
+        return "\n".join(lines[-n:])
+
+    aiq_log = Path(data_dir) / "logs" / "aiq.log"
+    tail = _tail(aiq_log)
+    if tail:
+        return tail
+    return _tail(scheduler_log_path(data_dir)) or ""
