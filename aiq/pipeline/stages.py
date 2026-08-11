@@ -624,9 +624,16 @@ class AggregateStage(Stage):
             # 的分叉根源）。顺序：风控卖出 → 替换卖出 → 组合上限。
             _sig = ctx.cfg.get("signals", {})
             if bool(_sig.get("holdings_rebalance", True)):
-                recs = holdings_rebalance_sell(recs, ctx.predictions,
-                                               holdings_set,
-                                               top_k=int(_sig.get("top_k_recommend", 5)))
+                # P（2026-08-11 用户指出）：实盘 30 分钟周期 vs 回测 5 日调仓
+                # ——当日已替换过则跳过（防高频换手；频率对齐回测语义）
+                _today0 = ctx.now.strftime("%Y-%m-%d")
+                _rebalanced = ctx.store.query_one(
+                    "SELECT COUNT(*) c FROM signal WHERE ts>=? AND reasons LIKE '%持仓替换%'",
+                    (f"{_today0} 00:00:00",))
+                if not _rebalanced or int(_rebalanced.get("c") or 0) == 0:
+                    recs = holdings_rebalance_sell(recs, ctx.predictions,
+                                                   holdings_set,
+                                                   top_k=int(_sig.get("top_k_recommend", 5)))
             try:
                 ind_map = load_industry_map(ctx.store)
             except Exception:  # noqa: BLE001
