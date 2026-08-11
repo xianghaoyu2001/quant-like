@@ -226,7 +226,9 @@ def cycle_signals(cycle_id: str) -> pd.DataFrame:
     rows = store.query(
         "SELECT symbol, ml_score, raw_score, news_score, rl_weight, final_score, "
         "action, confidence, is_candidate, reasons FROM signal WHERE cycle_id=? "
-        "ORDER BY final_score DESC", (cycle_id,))
+        # P（2026-08-11）：按真实模型分排序（final_score 是池内归一化——池外
+        # 全 0.5 无区分——用户看到\"算法分最高没进 LLM\"的假象）
+        "ORDER BY raw_score DESC", (cycle_id,))
     return pd.DataFrame(rows)
 
 

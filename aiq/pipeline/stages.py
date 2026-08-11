@@ -638,7 +638,11 @@ class AggregateStage(Stage):
                 "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, rl_weight, "
                 "final_score, action, confidence, is_candidate, raw_score, reasons) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                [(cycle_id, now_iso, r["symbol"], r.get("ml_score"), r.get("news_score"),
+                [(cycle_id, now_iso, r["symbol"],
+                  # P（2026-08-11 用户指出）：ml_score 落库存真实模型分——
+                  # 原存 combine 池内归一化分（池外全 0.5——面板显示无区分度，
+                  # 用户误判"高分没进 LLM"）；真实分在 raw_score（全市场有值）
+                  r.get("raw_score", r.get("ml_score")), r.get("news_score"),
                   r.get("rl_weight"), r["final_score"], r["action"], r.get("confidence"),
                   int(bool(r.get("is_candidate"))), r.get("raw_score"),
                   "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None)
