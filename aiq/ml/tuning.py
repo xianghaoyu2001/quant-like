@@ -76,27 +76,65 @@ def tune_params(cfg: dict, store, n_trials: int = 20, n_estimators: int = 300,
     yt = train_df["ret_fwd"].astype(float)
     yv = valid_df["ret_fwd"].astype(float)
 
-    def objective(trial):
-        p = {
-            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.1, log=True),
-            "num_leaves": trial.suggest_int("num_leaves", 8, 64),
-            "min_child_samples": trial.suggest_int("min_child_samples", 10, 100),
-            "feature_fraction": trial.suggest_float("feature_fraction", 0.5, 1.0),
-            "bagging_fraction": trial.suggest_float("bagging_fraction", 0.5, 1.0),
-            "lambda_l1": trial.suggest_float("lambda_l1", 1e-4, 1.0, log=True),
-            "lambda_l2": trial.suggest_float("lambda_l2", 1e-4, 1.0, log=True),
-        }
+    # P（2026-08-09 用户方向）：Ray Tune + Optuna TPE（贝叶斯采样）——参数靠
+    # 搜索不靠直觉。Ray Windows trial 路径 bug 根治：trial 目录默认名含全部
+    # 参数键值对（超 260 字符路径限制）——用 trial_name_creator/
+    # trial_dirname_creator 生成短名（trial_<id>）。搜索空间大幅扩展：
+    # lambda 0.01~1000（log，覆盖 qlib 最优 205/581 量级）、max_depth 4~10。
+    import ray
+    from ray import tune
+    from ray.tune.search.optuna import OptunaSearch
+    from optuna.samplers import TPESampler
+
+    # Ray 根治：大对象（特征表 ~370MB）入 object store（闭包捕获超 95MB 阈值）
+    ray.init(ignore_reinit_error=True, log_to_driver=False)
+    _data_ref = ray.put({"tx": tx, "yt": yt, "vx": vx, "yv": yv})
+
+    def objective(config):
+        p = dict(config)
+        _d = ray.get(_data_ref)
         import lightgbm as lgb
         model = lgb.LGBMRegressor(n_estimators=n_estimators, objective="regression",
                                   verbose=-1, seed=seed, **p)
-        model.fit(tx, yt)
-        pred = model.predict(vx)
-        return float(spearmanr(pred, yv).statistic)
+        model.fit(_d["tx"], _d["yt"])
+        pred = model.predict(_d["vx"])
+        return {"rank_ic": float(spearmanr(pred, _d["yv"]).statistic)}
 
-    study = optuna.create_study(direction="maximize")
-    study.optimize(objective, n_trials=max(3, int(n_trials)),
-                   show_progress_bar=False)
-    best = dict(study.best_params)
-    logger.info("Optuna 调参完成: %d 轮，最佳 IC=%.4f，参数=%s",
-                n_trials, study.best_value, best)
+    def _short_name(trial):
+        return f"trial_{trial.trial_id}"
+
+    # P（2026-08-09 第二轮）：首轮搜索结果（lr 0.0067/min_child 810/采样 0.55）
+    # 在全量训练退化（cv IC≈0）——TPE 边界偏好 + 子样本过拟合。修正空间：
+    # lr 0.01~0.1（排除超低值——慢学习+早停=欠拟合）、min_child 50~300
+    # （排除 810 过度平滑）、采样 0.7~0.95（排除低采样弱学习）、
+    # num_leaves 16~128、lambda 0.1~300（排除极端）。
+    search_space = {
+        "learning_rate": tune.loguniform(0.01, 0.1),
+        "num_leaves": tune.randint(16, 128),
+        "max_depth": tune.randint(5, 9),
+        "min_child_samples": tune.randint(50, 300),
+        "feature_fraction": tune.uniform(0.7, 0.95),
+        "bagging_fraction": tune.uniform(0.7, 0.95),
+        "lambda_l1": tune.loguniform(0.1, 300.0),
+        "lambda_l2": tune.loguniform(0.1, 300.0),
+    }
+    algo = OptunaSearch(sampler=TPESampler(seed=seed),
+                        metric="rank_ic", mode="max")
+    tuner = tune.Tuner(
+        tune.with_parameters(objective),
+        param_space=search_space,
+        tune_config=tune.TuneConfig(
+            search_alg=algo, num_samples=max(3, int(n_trials)),
+            max_concurrent_trials=2,
+            trial_name_creator=_short_name,
+            trial_dirname_creator=_short_name),
+        run_config=tune.RunConfig(
+            name="aiq_lgb_tune", verbose=0,
+            storage_path=str(Path(cfg["paths"]["data_dir"]) / "ray_results")),
+    )
+    results = tuner.fit()
+    best_res = results.get_best_result(metric="rank_ic", mode="max")
+    best = dict(best_res.config)
+    logger.info("Ray Tune 调参完成: %d 轮，最佳 IC=%.4f，参数=%s",
+                n_trials, best_res.metrics.get("rank_ic", 0.0), best)
     return best

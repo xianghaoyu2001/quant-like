@@ -19,9 +19,18 @@ def features(fund_df: pd.DataFrame) -> dict:
         ("dividend_yield", "dividend_yield"), ("market_cap", "market_cap"),
     ):
         v = last.get(col)
-        if v is None or (isinstance(v, float) and np.isnan(v)):
+        # P（审查修复）：None/NaN/inf 一律跳过——inf 透传会污染
+        # residual_neutral_size 回归与后续清洗（np.float32 NaN 不满足
+        # isinstance(v, float)——统一用 np.isfinite 判断）
+        if v is None:
             continue
-        out[name] = float(v)
-    if "market_cap" in out and out["market_cap"] > 0:
+        try:
+            vf = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(vf):
+            continue
+        out[name] = vf
+    if "market_cap" in out and np.isfinite(out["market_cap"]) and out["market_cap"] > 0:
         out["market_cap_log"] = float(np.log(out["market_cap"]))
     return out

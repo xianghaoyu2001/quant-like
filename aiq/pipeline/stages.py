@@ -48,7 +48,8 @@ from aiq.notify.weixin_channel import WeixinChannel
 from aiq.paper.account import PaperAccount
 from aiq.paper.live import execute_recommendations
 from aiq.pipeline.auto import is_paused, resolve_intraday_times
-from aiq.signals.aggregator import combine, rank_normalize
+from aiq.signals.decision import build_decision_chain
+from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holding_risk_sell)
 
@@ -284,14 +285,6 @@ _SHALLOW_SYSTEM = ("你是A股组合经理。基于新闻情绪与公开信息�
                    "输出严格 JSON {\"action\": \"buy\"|\"hold\"|\"sell\", "
                    "\"conviction\": <float 0到1>, \"reasoning\": \"<一句话中文理由>\"}。"
                    "只输出 JSON。")
-
-
-def _board(sym: str) -> str:
-    if sym.startswith(("688", "689")):
-        return "688"
-    if sym.startswith(("300", "301", "302")):
-        return "300"
-    return "main"
 
 
 class NewsStage(Stage):
@@ -584,53 +577,6 @@ def _breaker_fired_today(store, today: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 买入趋势过滤（regime/通过率自适应）——从 AggregateStage 内联块提取（仅搬移）
-# ---------------------------------------------------------------------------
-def _adaptive_trend_filter(recs: list[dict],
-                           bars_map: dict[str, pd.DataFrame | None],
-                           regime: str | None = None,
-                           pass_rate_threshold: float = 0.15) -> list[dict]:
-    """买入趋势过滤：close>MA20 且 MA20>MA60（多头排列）才保留买入。
-
-    原实现牛熊通用：极端熊市全市场通过率仅 8.3%，唯二候选全被转 hold →
-    系统只卖不买死锁。改为：bear 或全市场通过率 < pass_rate_threshold 时视为
-    极端行情，跳过趋势过滤（模型信号优先，防死锁）；否则保持原条件。
-    行为与内联实现逐行一致（提取仅搬移）；原地修改 recs 并返回。
-    """
-    buys = [r for r in recs if r["action"] == "buy"]
-    if not buys:
-        return recs
-    trend_ok = 0
-    trend_n = 0
-    for _s, _b in bars_map.items():
-        if _b is None or len(_b) < 61:
-            continue
-        _c = _b["close"].astype(float)
-        _ma20 = _c.rolling(20).mean().iloc[-1]
-        _ma60 = _c.rolling(60).mean().iloc[-1]
-        trend_n += 1
-        if _c.iloc[-1] > _ma20 and _ma20 > _ma60:
-            trend_ok += 1
-    pass_rate = trend_ok / trend_n if trend_n else 0.0
-    if (regime or "") == "bear" or pass_rate < pass_rate_threshold:
-        logger.info("趋势过滤跳过：regime=%s 全市场通过率 %.0f%%（极端行情防死锁）",
-                    regime or "", pass_rate * 100)
-        return recs
-    for r in buys:
-        b = bars_map.get(r["symbol"])
-        if b is None or len(b) < 61:
-            continue
-        c = b["close"].astype(float)
-        ma20 = c.rolling(20).mean().iloc[-1]
-        ma60 = c.rolling(60).mean().iloc[-1]
-        if not (c.iloc[-1] > ma20 and ma20 > ma60):
-            r["action"] = "hold"
-            r["reasons"].append(
-                f"趋势过滤：未站上 MA20/MA60（{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}）")
-    return recs
-
-
-# ---------------------------------------------------------------------------
 # 8. 聚合 → 推荐
 # ---------------------------------------------------------------------------
 class AggregateStage(Stage):
@@ -638,217 +584,26 @@ class AggregateStage(Stage):
     fatal = True
 
     def run(self, ctx: CycleContext) -> None:
-        sig = ctx.cfg.get("signals", {})
-        w_ml = float(sig.get("w_ml", 0.45))
-        w_news = float(sig.get("w_news", 0.30))
-        w_agent = float(sig.get("w_agent", 0.25))
-        # P1-2.7 自动校准权重优先（app_state 有记录时覆盖 config 默认）
-        if sig.get("weight_calibrate_auto", True):
-            try:
-                from aiq.signals.calibrate import current_weights
-                cw = current_weights(ctx.store)
-                if cw and len(cw) >= 2:
-                    w_ml = float(cw.get("ml_score", w_ml))
-                    w_news = float(cw.get("news_score", w_news))
-                    w_agent = float(cw.get("agent_sig", w_agent))
-                    logger.info("采用自动校准权重: ml=%.3f news=%.3f agent=%.3f",
-                                w_ml, w_news, w_agent)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("读取自动校准权重失败（用配置默认）: %s", e)
-        buy_thr = float(sig.get("buy_threshold", 0.65))
-        sell_thr = float(sig.get("sell_threshold", 0.35))
-        board_map = {s: _board(s) for s in ctx.predictions}
+        # P（2026-08-09 同构重构）：决策链（regime/动量加成/combine/冷却/超跌/
+        # 趋势/利空/LLM/空仓门/科创上限）单一来源 = aiq.signals.decision。
+        # build_decision_chain——回放回测与实盘共享同一决策链（方法论修复）。
         holdings_set = {p["symbol"] for p in ctx.store.query("SELECT symbol FROM paper_position")}
         ctx.holdings = holdings_set
-        # ---- P：市场状态（regime）检测 → 三档参数表（牛/中性/熊）----
-        regime = "neutral"
-        breadth: float | None = None
-        try:
-            from aiq.signals.regime import detect_regime, regime_params, save_regime
-            ib = ctx.view.market_index("000300") if ctx.view is not None else None
-            if ctx.snapshot is not None and not ctx.snapshot.empty:
-                chg = pd.to_numeric(ctx.snapshot.get("change_pct"), errors="coerce").dropna()
-                if len(chg) > 10:
-                    breadth = float((chg > 0).mean())
-            zt_avg = None
-            try:
-                zrows = ctx.store.query(
-                    "SELECT trade_date, COUNT(*) AS n FROM limit_up_pool "
-                    "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 20")
-                if len(zrows) >= 10:
-                    zt_avg = float(np.mean([r["n"] for r in zrows]))
-                else:
-                    # P（2026-08-04 审计 E1）：涨停池断供告警——limit_up_pool 自
-                    # 08-02 起无新数据（zt 腿静默失效，regime 退化为 2 信号）
-                    logger.warning(
-                        "limit_up_pool 涨停池数据不足（%d 日 <10），regime 热度腿失效："
-                        "请检查 fetch 任务（断供自 %s 起）",
-                        len(zrows),
-                        zrows[0]["trade_date"] if zrows else "无数据")
-            except Exception:  # noqa: BLE001
-                pass
-            regime = detect_regime(ib, breadth, zt_avg)
-            # P（2026-08-04 审计 C10）：regime 写入 ctx——趋势过滤的 bear 分支
-            # 依赖 ctx.regime，此前从未赋值（恒 "" → bear 跳过分支是死代码）
-            ctx.regime = regime
-            save_regime(ctx.store, regime, ctx.now.date().isoformat())
-        except Exception as e:  # noqa: BLE001
-            logger.warning("regime 检测失败（中性兜底）: %s", e)
-        rp = regime_params(ctx.cfg, regime)
-        logger.info("[%s] regime=%s breadth=%s position_frac=%.2f max_positions=%d trailing=%.2f",
-                    ctx.cycle_id, regime, f"{breadth:.2f}" if breadth is not None else "-",
-                    rp["position_frac"], rp["max_positions"], rp["trailing_stop_pct"])
-        # P1 动态分位阈值：当日 final_score 高于 p(buy_top_quantile) → 候选买入
-        dyn_thr = None
-        if sig.get("dynamic_threshold", True):
-            scores_list = list(ctx.predictions.values())
-            if scores_list:
-                q = float(np.quantile(scores_list, rp["buy_top_quantile"]))
-                # 用 ML 分位近似最终分分位（聚合前无法精确）；作为弱市兜底候选
-                dyn_thr = max(0.5, min(q, 0.9))
-        # P（2026-08-08 动量加成）：f_momentum_20_60 与模型分 rank 平均，按 regime 取权重。
-        # 两年样本外验证（历史模型 2024-07/2025-07 截止）：牛市 w=0.3 最优（两年
-        # 0.0437/0.0482）、熊市 w=0.5 最优（2024 熊市模型 IC 0.0467 vs 动量 0.0051）、
-        # 中性 0.4 折中；反转加成（f_ret_20）确认有害（-0.03）不采用。
-        _mbw = float(sig.get("momentum_blend_weight", 0.0))
-        if regime == "bear":
-            _mbw = float(sig.get("bear_momentum_blend_weight", 0.5))
-        elif regime == "neutral":
-            _mbw = float(sig.get("neutral_momentum_blend_weight", 0.4))
-        ml_scores = ctx.predictions
-        if _mbw > 0 and ctx.features is not None \
-                and "f_momentum_20_60" in ctx.features.columns:
-            try:
-                _sym = [str(s) for s in ctx.features["symbol"]]
-                _sc = np.array([ml_scores.get(s, 0.0) for s in _sym], dtype=float)
-                _sr = pd.Series(_sc).rank(pct=True).to_numpy()
-                _mr = pd.Series(ctx.features["f_momentum_20_60"].astype(float))
-                _mr = _mr.rank(pct=True).to_numpy()
-                _adj = (_mbw * _sr + (1.0 - _mbw) * _mr).astype(float)
-                ml_scores = dict(zip(_sym, _adj))
-                logger.info("[%s] 动量加成 regime=%s w=%.1f", ctx.cycle_id, regime, _mbw)
-            except Exception as _me:  # noqa: BLE001
-                logger.warning("动量加成失败（用纯模型分）: %s", _me)
-        recs = combine(ml_scores, ctx.news_scores, ctx.agent_verdicts,
-                       w_ml=w_ml, w_news=w_news, w_agent=w_agent,
-                       buy_threshold=buy_thr, sell_threshold=sell_thr,
-                       holdings=holdings_set, board_map=board_map,
-                       dynamic_buy_threshold=dyn_thr,
-                       news_clamp=float(sig.get("news_clamp", 0.3)))
-        rl_weights = _rl_advise(ctx.cfg, ctx.store, recs, ctx.snapshot)
-        ctx.rl_weights = rl_weights
-        for r in recs:
-            r["rl_weight"] = rl_weights.get(r["symbol"], 0.0)
-        # ---- P：卖出→买入 24h 冷却（同股当天卖出后不立即反手买，防归一化抖动来回打脸）----
-        cooldown_h = float(sig.get("sell_buy_cooldown_hours", 24))
-        if cooldown_h > 0:
-            try:
-                _cut = (ctx.now - pd.Timedelta(hours=cooldown_h)).isoformat()
-                _sold = {r["symbol"] for r in ctx.store.query(
-                    "SELECT symbol FROM recommendation WHERE ts>=? AND action='sell'", (_cut,))}
-                for r in recs:
-                    if r["action"] == "buy" and r["symbol"] in _sold:
-                        r["action"] = "hold"
-                        r["reasons"].append("24h 内卖出过，买入冷却")
-            except Exception as e:  # noqa: BLE001
-                logger.warning("卖出冷却检查失败: %s", e)
-        # P（2026-08-08 用户痛点）：弱市极端超跌候选过滤——模型有强超跌偏好
-        # （pred vs f_ret_20 横截面 IC=-0.51，实证），牛/震荡市反转有效，但持续
-        # 下跌市（宽度<50%）极端超跌（过去20日跌>25%）多为基本面崩坏/接飞刀
-        # （超跌组未来5日 -1.73% vs 其余 +0.43%，p=0.059）。仅在弱市对极端
-        # 超跌降级，不碰模型超跌偏好本身（中性化实证会降 IC）。
-        try:
-            _weak = (getattr(ctx, "regime", None) in ("bear", "neutral")
-                     and ctx.snapshot is not None and not ctx.snapshot.empty)
-            _weak_breadth = None
-            if _weak:
-                _chg = pd.to_numeric(ctx.snapshot.get("change_pct"), errors="coerce").dropna()
-                if len(_chg) > 10:
-                    _weak_breadth = float((_chg > 0).mean())
-            _extreme_dd = float(sig.get("weak_extreme_drawdown", -0.25))
-            if (_weak_breadth is not None and _weak_breadth < 0.50
-                    and getattr(ctx, "features", None) is not None
-                    and "f_ret_20" in ctx.features.columns):
-                _ret20 = dict(zip(ctx.features["symbol"].astype(str),
-                                  ctx.features["f_ret_20"]))
-                for _r in recs:
-                    if _r["action"] != "buy":
-                        continue
-                    _r20 = _ret20.get(str(_r["symbol"]))
-                    if _r20 is not None and _r20 == _r20 and _r20 < _extreme_dd:
-                        _r["action"] = "hold"
-                        _r["reasons"].append(
-                            f"弱市极端超跌过滤：过去20日 {_r20:.0%}（接飞刀风险）")
-        except Exception as e:  # noqa: BLE001
-            logger.warning("弱市超跌过滤失败（继续）: %s", e)
-        # ---- P（2026-08-04 修复）：买入趋势过滤器 regime/通过率自适应 ----
-        # 实现见模块级 _adaptive_trend_filter（内联块提取，行为逐行不变）
-        if sig.get("trend_filter", True) and ctx.view is not None:
-            try:
-                _buys = [r for r in recs if r["action"] == "buy"]
-                if _buys:
-                    _bars = ctx.view.bars_bulk_map(sorted({r["symbol"] for r in _buys}))
-                    _adaptive_trend_filter(recs, _bars, getattr(ctx, "regime", None))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("趋势过滤失败: %s", e)
-        # P（2026-08-05 利空硬过滤层）：算法高分 ≠ 可买——当日重大利空的股票即使
-        # ML 排名 top-K 也剔除（审计 SignalPipeline 建议：确定性风险过滤，非 LLM
-        # 概率裁定）。两条独立证据链：①LLM 情绪分 ≤ 事件止损阈值（-0.4，与持仓
-        # 卖出同口径）；②当日新闻标题含硬性利空关键词（立案/退市/造假/违规等——
-        # 不依赖 LLM 判读，公告标题本身即确定性信号）。
-        try:
-            _event_thr = float(ctx.cfg.get("risk_rules", {}).get("event_sell_threshold", -0.4))
-            _hard_bad = ("立案调查", "立案侦查", "终止上市", "退市风险", "重大违法",
-                         "财务造假", "虚假记载", "违规担保", "资金占用", "被实施退市风险")
-            _bad_news: dict[str, str] = {}
-            if ctx.news_scores:
-                for _s, _n in ctx.news_scores.items():
-                    if _n is not None and _n <= _event_thr:
-                        _bad_news[_s] = f"新闻情绪 {_n:.2f} 重大利空"
-            if _bad_news:
-                _nrows = ctx.store.query(
-                    "SELECT symbol, title FROM news WHERE publish_time>=? ",
-                    (f"{ctx.now.date().isoformat()} 00:00:00",))
-                for _nr in _nrows:
-                    _sym = str(_nr["symbol"] or "").zfill(6)
-                    _t = str(_nr["title"] or "")
-                    if any(_k in _t for _k in _hard_bad):
-                        _bad_news[_sym] = f"公告标题含硬性利空：{_t[:40]}"
-            for _r in recs:
-                if _r["action"] == "buy" and _r["symbol"] in _bad_news:
-                    _r["action"] = "hold"
-                    _r["is_candidate"] = False
-                    _r["confidence"] = min(_r.get("confidence", 0.0), 0.3)
-                    _r["reasons"].append(f"利空过滤：{_bad_news[_r['symbol']]}")
-        except Exception as e:  # noqa: BLE001
-            logger.warning("利空硬过滤失败（继续）: %s", e)
-        # P（2026-08-05 用户方向修正）：LLM 裁定汇总（与 ML 隔离后）——对 ML
-        # top-K 候选：①LLM 高确信 sell（conviction≥0.7）→ 剔除候选（独立信号
-        # 否决，覆盖"算法高分但新闻重大利空"场景）；②LLM 高确信 buy
-        # （conviction≥0.6）→ 确认标注；③其余 → ML 排名维持。LLM 分不进
-        # final_score（防负相关噪声加权——审计 R4），以"确认/否决"形式参与，
-        # verdict 落库供 OOS 评估。
-        if ctx.agent_verdicts:
-            for _r in recs:
-                if _r["action"] != "buy":
-                    continue
-                _v = ctx.agent_verdicts.get(_r["symbol"])
-                if not _v:
-                    continue
-                _a = _v.get("action") or ""
-                _c = float(_v.get("conviction") or 0.0)
-                if _a == "sell" and _c >= 0.7:
-                    _r["action"] = "hold"
-                    _r["is_candidate"] = False
-                    _r["confidence"] = min(_r.get("confidence", 0.0), 0.3)
-                    _r["reasons"].append(f"LLM 高确信卖出({_c:.1f})，剔除候选")
-                elif _a == "buy" and _c >= 0.6:
-                    _r["reasons"].append(f"LLM 确认买入({_c:.1f})")
-        # P（2026-08-04 第一性原理重写）：删除 holding_risk_sell（ML 垫底双条件）——
-        # "排名底部"是数学必然，每天必有持仓落入 → 每天必出卖出（08-03 22 卖 /
-        # 08-04 11 卖实证）；模型分低≠该卖。卖出仅由 apply_risk_rules 的硬规则
-        # （价格止损/时间/事件/移动止盈）触发。
-        # P0-4 持仓生命周期规则（时间止损/成本止损/移动止盈/MA/事件）
+        ctx.recs, ctx.regime = build_decision_chain(
+            ctx.cfg, ctx.predictions, ctx.features, ctx.news_scores,
+            ctx.agent_verdicts, holdings_set,
+            index_bars=(ctx.view.market_index("000300")
+                        if ctx.view is not None else None),
+            snapshot=ctx.snapshot, store=ctx.store, now=ctx.now,
+            cycle_id=ctx.cycle_id,
+            bars_provider=(lambda syms: ctx.view.bars_bulk_map(list(syms))
+                           if ctx.view is not None else None),
+            rl_advise=(lambda recs: _rl_advise(ctx.cfg, ctx.store, recs, ctx.snapshot)))
+        rp = regime_params(ctx.cfg, ctx.regime)
+        recs = ctx.recs
+        ctx.rl_weights = {r["symbol"]: r.get("rl_weight", 0.0) for r in recs}
+        # P0-4 持仓生命周期规则（时间止损/成本止损/移动止盈/MA/事件）——
+        # 实盘侧保留（回测侧由 backtest.engine 风控钩子替代，见 plan 0.3）
         rules_cfg = dict(ctx.cfg.get("risk_rules", {}))
         # P：regime 参数覆盖（牛市放宽移动止盈让利润奔跑 / 熊市收紧 + 限持仓数）
         rules_cfg["trailing_stop_pct"] = rp["trailing_stop_pct"]
@@ -872,31 +627,22 @@ class AggregateStage(Stage):
         # 噪声排名上（策略学会"不动"，rl_weight 均值 0.0001），veto 全史仅触发
         # 6 次（纯仪式），正权重反而把仓位放大到 max_frac（噪声放大）。
         # rl_weight 保留为 signal 表记录字段（诊断），不参与决策。
-        # ---- P：科创板候选上限（688 高波动板块弱市拖累；6-7 月板块日均 -0.35% 最弱）----
-        max_star = float(sig.get("max_star_frac", 0.3))
-        if 0 < max_star < 1:
-            star_buys = [r for r in recs if r["action"] == "buy"
-                         and str(r["symbol"]).startswith(("688", "689"))]
-            n_buys = sum(1 for r in recs if r["action"] == "buy")
-            if n_buys > 0 and len(star_buys) / n_buys > max_star:
-                keep = max(1, int(np.ceil(n_buys * max_star)))
-                star_buys.sort(key=lambda r: r["final_score"], reverse=True)
-                for r in star_buys[keep:]:
-                    r["action"] = "hold"
-                    r["reasons"].append(f"科创板候选超上限 {max_star:.0%}，降级观望")
+        sig = ctx.cfg.get("signals", {})
         ctx.recs = recs
-        ctx.prog("聚合", 85, f"信号聚合 + 风险规则 + RL 仓位建议（regime={regime}）")
+        ctx.prog("聚合", 85, f"信号聚合 + 风险规则 + RL 仓位建议（regime={ctx.regime}）")
         # 落库 signal / recommendation（dry_run 诊断路径跳过，见下）
         cycle_id = ctx.cycle_id
         now_iso = ctx.now.isoformat()
         if not ctx.dry_run:
             ctx.store.executemany(
                 "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, rl_weight, "
-                "final_score, action, confidence, is_candidate, raw_score) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "final_score, action, confidence, is_candidate, raw_score, reasons) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 [(cycle_id, now_iso, r["symbol"], r.get("ml_score"), r.get("news_score"),
                   r.get("rl_weight"), r["final_score"], r["action"], r.get("confidence"),
-                  int(bool(r.get("is_candidate"))), r.get("raw_score")) for r in recs])
+                  int(bool(r.get("is_candidate"))), r.get("raw_score"),
+                  "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None)
+                 for r in recs])
         active_recs = [r for r in recs if r["action"] in ("buy", "sell")]
         ctx.active_recs = active_recs
         ctx.n_recs = len(active_recs)
@@ -904,7 +650,13 @@ class AggregateStage(Stage):
         position_frac = rp["position_frac"]
         max_frac = rp["max_frac"]
         # P：熊市宽度缩仓——当日上涨占比 <40% 时基础仓位再减半（6-7 月市场特征）
-        if (sig.get("bear_width_halving", True) and regime == "bear"
+        # （breadth 在决策链内计算，此处从快照重算——仅用于仓位减半，非决策）
+        breadth = None
+        if ctx.snapshot is not None and not ctx.snapshot.empty:
+            _chg = pd.to_numeric(ctx.snapshot.get("change_pct"), errors="coerce").dropna()
+            if len(_chg) > 10:
+                breadth = float((_chg > 0).mean())
+        if (sig.get("bear_width_halving", True) and ctx.regime == "bear"
                 and breadth is not None and breadth < 0.40):
             position_frac *= 0.5
         snap = ctx.snapshot
@@ -1102,11 +854,9 @@ class AlertStage(Stage):
                                            "持仓异动", f"{name} 跌 {chg:.1f}%", "ok")
             if lines:
                 title = f"持仓异动 {ctx.now.strftime('%H:%M')}"
-                channel = WeixinChannel()
-                result = channel.push(title, "\n".join(lines[:8]))
-                ctx.store.insert_push_log(ctx.now.isoformat(), "weixin", title,
-                                          str(abs(hash("\n".join(lines))))[:16],
-                                          "ok" if result.ok else "failed")
+                # P（2026-08-11 统一）：微信失败自动邮件兜底（原实现失败静默丢失）
+                from aiq.notify.notifier import push_with_fallback
+                push_with_fallback(ctx.store, title, "\n".join(lines[:8]))
                 logger.info("持仓异动告警推送: %s", "、".join(lines[:8]))
         except Exception as e:  # noqa: BLE001
             logger.warning("盘中告警失败: %s", e)

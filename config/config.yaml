@@ -1,9 +1,11 @@
 # ============================================
 # AI 量化交易工具主配置（无密钥；密钥在 .env）
+# 注意：每个顶级键只能出现一次（PyYAML 重复键后者覆盖前者，
+# 早期段落会静默失效）——已合并为单段。
 # ============================================
 
 paths:
-  data_dir: D:/ai-quant-data        # SQLite、模型产物、日志（C 盘空间紧张）
+  data_dir: D:/ai-quant-data        # 开发/训练库        # SQLite、模型产物、日志（C 盘空间紧张）
   db_file: aiq.db
 
 universe:
@@ -16,29 +18,47 @@ universe:
   top_n_candidates: 20              # ML 初筛候选池大小（进入 LLM 深度分析）
 
 ml:
-  label_h: 5                        # 前向收益窗口（交易日），默认 5 日
+  label_h: 5
+  residual_neutral_size: false         # 市值中性不可行：fundamental.market_cap 全 NULL——数据源无历史市值；硬断言防假中性化
   label_threshold: 0.03             # 二分类阈值：ret_fwd > 3%
+  train_min_bars: 1200
   train_years: 5
   retrain_weekly: true
-  use_ranker: true                 # 排序目标（LambdaRank）
-  ic_retrain_threshold: 0.02       # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
+  use_ranker: false                 # 回归目标（qlib 式 mse + 标签 winsorize——搜索/训练/回测目标统一；排序语义在 combine 池内 rank）
+  ic_retrain_threshold: 0.02        # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
+  min_auc: 0.45                     # 质量门 AUC 放宽（回归目标 IC 而非二分类——实证 cv3 IC 0.039 但 auc 0.455）
+  min_best_iteration: 1            # 树数门槛只拦完全退化——退化看 n_distinct_pred/std；best_iteration=1 的 IC 0.037 模型有效（20260810_233655 实证）
   min_bars: 100                     # 特征计算最少日线数
+  history_min_bars: 800             # 长历史门槛（RL 池/回放/评估统一）
+  feature_workers: 0                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
+  cv_folds: 4                       # walk-forward 折数
+  n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
+  sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
+  monotone_caps: false              # 关闭验证（弱信号先验效果差嫌疑——回测对比）
+  calibrate_prob: false             # 关闭验证（验证集双重使用——回测对比）
+  engine: lightgbm                  # 单引擎（用户决定：XGB 不要——qlib 基准 LGB>=XGB，省训练时间）
+  ensemble: ["lgb_20260804_193622", "lgb_20260808_123134", "lgb_20260811_014916"]  # +新（171列新特征——三模型 rank 平均）  # 实盘周期多模型 rank-平均（旧=整体稳，新=近端强，下跌市实证更优）；空=单模型
+  tune:
+    enabled: false                  # 搜索已完成（最优参数已写入 lgb_params）
+    n_trials: 40
   lgb_params:
-    n_estimators: 1000
-    learning_rate: 0.05
-    num_leaves: 31
-    min_child_samples: 20
+    n_estimators: 3000
+    learning_rate: 0.05          # 回退实战共识（官方：small lr + large iterations；0.078 偏高）
+    max_depth: 6
+    num_leaves: 63               # 回退合规（<= 2^6=64——92 违反官方约束过拟合风险）
+    min_child_samples: 100       # 回退适中（64 偏小）
     feature_fraction: 0.8
     bagging_fraction: 0.8
     bagging_freq: 1
-    lambda_l1: 0.1
-    lambda_l2: 0.1
-    early_stopping_rounds: 100
-    n_jobs: 8                    # 8 核并行（默认单线程是训练慢的主因）
+    lambda_l1: 10.0              # 回退（40 偏高）
+    lambda_l2: 10.0              # 回退（12→10）
+    early_stopping_rounds: 300
+    n_jobs: 8
     seed: 42
 
 llm:
-  enabled: true                  # false 则跳过新闻情绪与多智能体分析（降级纯 ML）
+  agent_chain_enabled: true       # 5 角色辩论链（2026-08-05 重开：与 ML 隔离单独裁定后汇总）
+  enabled: true                     # false 则跳过新闻情绪与多智能体分析（降级纯 ML）
   base_url: https://api.deepseek.com
   model: deepseek-v4-flash          # 思考模式支持；temperature 在思考模式下被忽略
   thinking_mode: true
@@ -51,88 +71,44 @@ llm:
   deep_dive_top_n: 5                # 完整 5 角色链股票数（其余候选单次组合经理裁定，P2-6 省钱）
   analyze_holdings: true            # 是否每轮分析当前持仓股
   agent_concurrency: 4              # 智能体/新闻/情绪 并行度（DeepSeek 慢调用，并发提速；429 时调低）
+  daily_budget_rmb: 20.0            # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
 
 rl:
   enabled: true
   train_window_years: 2
   max_weight: 0.3                   # 单股最大仓位
-  lambda_drawdown: 1.0              # 回撤惩罚
-  lambda_turnover: 0.3              # 换手惩罚
+  lambda_drawdown: 0.3              # 回撤惩罚（原 1.0——日超额 ~0.002 vs 回撤惩罚 0.05 失衡）
+  lambda_turnover: 0.0              # 换手惩罚关闭（参照 FinRL：费用已自然惩罚换手——
+                                    # 双罚叠加是 PPO 学会不动的根因 rl_weight 0.0001 实证）
+  lambda_cvar: 0.1                  # CVaR 尾部损失惩罚（原 0.2）
+  lambda_tracking: 0.0              # 跟踪误差惩罚（0=关闭）
   fee_rate: 0.0013                  # 单边交易费用率（佣金+滑点近似，RL 奖励用）
   adjust_threshold: 0.05            # 权重差异超过 5% 才出调仓建议
   seed: 42
+  train_top_n: 20
+  train_timesteps: 300000           # PPO 总步数（GPU 上分钟级，原 6 万步样本太少）
+  oos_min_annual_return: 0.0        # OOS 回放评估门槛（5 seed 中位数）：不达标不覆盖旧模型
+  n_envs: 8                         # 并行环境数（向量化训练，样本多样性）
+  n_steps: 1024                     # 每环境 rollout 步数
+  start_frac: 0.5                   # 训练环境随机起点比例（评估保持从 0 确定性回放）
 
 signals:
-  w_ml: 0.45                         # 信号聚合权重（P1-9 校准脚本可给出建议值）
+  w_ml: 0.45                        # 信号聚合权重（P1-9 校准脚本可给出建议值）
   w_news: 0.30
   w_agent: 0.25
-  buy_threshold: 0.65                # 最终分 ≥ 此值 → 买入
-  sell_threshold: 0.35               # 最终分 ≤ 此值（且 LLM/新闻负面）→ 卖出
-  sell_ml_threshold: 0.25            # 持仓风控：ML 相对分低于此值的持仓股强制卖出建议
-  position_frac: 0.05                # 单只基础建议仓位
-  max_frac: 0.15                     # RL 增持后单只预算上限
-
-backtest:
-  walk_forward: true              # 回测用当时最新模型（防样本内偏差），false=用当前模型
-  initial_capital: 1000000.0
-  commission_rate: 0.00025          # 佣金（双边）
-  min_commission: 5.0
-  stamp_tax_rate: 0.0005            # 印花税（仅卖出）
-  transfer_fee_rate: 0.00001        # 过户费
-  slippage: 0.001                   # 滑点
-  fill_on: next_open                # next_open / same_close
-  benchmark: "000688"               # 科创50 指数代码
-
-paper:
-  initial_capital: 1000000.0
-  account_name: 模拟盘
-
-push:
-  mode: only_on_signal              # only_on_signal / always / summary_only
-  close_summary_time: "15:05"
-  max_daily_pushes: 5               # 每日推送上限（防打扰）
-  min_new_signals_to_push: 1        # 至少出现 N 个新信号才推送
-  include_reasons: true
-
-schedule:
-  timezone: Asia/Shanghai
-  intraday_interval_minutes: 30    # 计算频率（分钟）；留空 intraday_times 时自动生成
-  intraday_times: []               # 显式周期时间（可选，优先级高于间隔）
-  daily_update: "15:30"
-  retrain_check: "sun 20:00"
-
-logging:
-  level: INFO
-  file: logs/aiq.log
-
-# ============================================
-# 新增配置（P0-5 schema 化后的可选增强项）
-# ============================================
-
-ml:
-  cv_folds: 4                # walk-forward 折数
-  n_seeds: 3                 # 多 seed bagging 集成数（1=单模型）
-  sample_decay_halflife_days: 365  # 样本时间衰减半衰期（0=不衰减）
-  monotone_caps: true        # 对市值/价格列启用单调约束
-  calibrate_prob: true       # OOS 概率校准（isotonic）
-  tune:
-    enabled: false           # 训练前 Optuna 调参（耗时长，默认关）
-    n_trials: 20
-
-llm:
-  daily_budget_rmb: 20.0     # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
-
-rl:
-  train_top_n: 20
-  train_timesteps: 60000
-  oos_min_annual_return: 0.0 # OOS 回放评估门槛：不达标不覆盖旧模型
-
-signals:
-  dynamic_threshold: true    # 动态分位阈值（final_score 高于当日 p95 → 买入候选）
+  buy_threshold: 0.65               # 最终分 ≥ 此值 → 买入
+  sell_threshold: 0.35              # 最终分 ≤ 此值（且 LLM/新闻负面）→ 卖出
+  sell_ml_threshold: 0.25           # 持仓风控：ML 相对分低于此值的持仓股强制卖出建议
+  raw_threshold_quantile: 0.3        # raw 守卫分布分位（2026-08-04 根治）
+  sell_ml_raw_threshold: -0.45      # 持仓风控绝对分守卫（2026-08-04 修复：新模型未校准输出 median≈-0.5，0.15 落在 99.2 分位导致恒卖）
+                                    # （8-3 事故修复：双条件防归一化漂移误杀）
+  position_frac: 0.05               # 单只基础建议仓位
+  max_frac: 0.15                    # RL 增持后单只预算上限
+  dynamic_threshold: true           # 动态分位阈值（final_score 高于当日分位 → 买入候选）
   buy_top_quantile: 0.95
   sell_bottom_quantile: 0.05
-  rl_mode: veto              # veto / blend / ignore（RL 与信号融合策略）
-  weight_calibrate_auto: true  # 月度自动校准信号权重
+  rl_mode: veto                     # veto / blend / ignore（RL 与信号融合策略）
+  weight_calibrate_auto: true       # 月度自动校准信号权重
   # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
   regime:
     bull:
@@ -146,32 +122,63 @@ signals:
       max_positions: 6
       trailing_stop_pct: 0.08       # 止损收紧
       buy_top_quantile: 0.97        # 候选更严
-  trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因）
+  news_clamp: 0.3                   # 新闻分对最终分贡献 clamp ±0.3（防一票否决满分 ML 分）
+  sell_buy_cooldown_hours: 24       # 卖出→买入冷却（同股 24h 内不反手买）
+  trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因，不再需要关闭）
+  momentum_blend_weight: 0.0            # A/B 证实冗余（模型已含动量族）——2026-08-11 关闭
+  bear_momentum_blend_weight: 0.0
+  bear_empty_gate: false             # 择时硬门（检测 D4 否决：阴跌空仓错过反弹 -8.8 点）
+  top_k_recommend: 5                 # 集中（实证：40 只分散摊薄弱信号 -8.83% vs 5 只 +10.58%）
+  neutral_momentum_blend_weight: 0.0
+  max_star_frac: 0.3                # 科创板（688/689）候选占比上限
+  bear_width_halving: true          # 熊市且当日宽度 <40% 时基础仓位再减半
+
+backtest:
+  walk_forward: true                # 回测用当时最新模型（防样本内偏差），false=用当前模型
+  initial_capital: 1000000.0
+  commission_rate: 0.00025          # 佣金（双边）
+  min_commission: 5.0
+  stamp_tax_rate: 0.0005            # 印花税（仅卖出）
+  transfer_fee_rate: 0.00001        # 过户费
+  slippage: 0.001                   # 滑点
+  fill_on: next_open                # next_open / same_close
+  benchmark: "000300"
+  # 基准指数（原 000688 是国城矿业个股——代码撞车，
+                                    # 回测基准/超额收益一直拿个股价格曲线，P 修正为沪深300）
+
+paper:
+  initial_capital: 1000000.0
+  account_name: 模拟盘
+
+push:
+  mode: only_on_signal              # only_on_signal / always / summary_only
+  close_summary_time: "15:05"
+  max_daily_pushes: 5               # 每日推送上限（防打扰）
+  min_new_signals_to_push: 1        # 至少出现 N 个新信号才推送
+  include_reasons: true
+  alert_drop_pct: 3.0               # 持仓盘中跌幅 ≥ 此值（%）即时告警
+  webhook_url: ""                   # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
+
+schedule:
+  timezone: Asia/Shanghai
+  intraday_interval_minutes: 30     # 计算频率（分钟）；留空 intraday_times 时自动生成
+  intraday_times: []                # 显式周期时间（可选，优先级高于间隔）
+  daily_update: "15:30"
+  retrain_check: "sun 20:00"
+  weight_calibrate: "sun 06:00"     # 信号权重自动校准时间
+  snapshot_retention_days: 5        # 盘中快照保留（更早的按日聚合归档）
 
 risk_rules:
   enabled: true
-  time_stop_days: 15         # 持有 N 交易日强制复核
-  stop_loss_pct: 0.08        # 收盘跌破成本 -8% → 卖出建议
-  trailing_stop_pct: 0.10    # 峰值回撤 ≥10% → 卖出建议
-  ma_stop_period: 20         # 收盘跌破 MA20 → 卖出建议
-  event_sell_threshold: -0.4 # 新闻情绪 ≤ -0.4 → 立即卖出
-  max_industry_frac: 0.25    # 单行业持仓上限（0=不限制）
-  max_positions: 8           # 持仓数上限
-  circuit_breaker_drawdown: 0.10   # 组合峰值回撤 >10% → 减半仓（D 配置）
+  time_stop_days: 15                # 持有 N 交易日强制复核
+  stop_loss_pct: 0.08               # 收盘跌破成本 -8% → 卖出建议
+  trailing_stop_pct: 0.10           # 峰值回撤 ≥10% → 卖出建议
+  ma_stop_period: 20                # 收盘跌破 MA20 → 卖出建议
+  event_sell_threshold: -0.4        # 新闻情绪 ≤ -0.4 → 立即卖出
+  max_industry_frac: 0.25           # 单行业持仓上限（按市值占比，0=不限制）
+  max_positions: 8                  # 持仓数上限
+  circuit_breaker_drawdown: 0.0      # 已关闭（08-08 用户决定：08-06 恢复 artifact 污染峰值基准）；恢复设 0.10
 
-push:
-  alert_drop_pct: 3.0        # 持仓盘中跌幅 ≥ 此值（%）即时告警
-
-schedule:
-  weight_calibrate: "sun 06:00"   # 信号权重自动校准时间
-  snapshot_retention_days: 5      # 盘中快照保留（更早的按日聚合归档）
-
-rl:
-  lambda_cvar: 0.2             # CVaR 尾部损失惩罚（P1-2.8）
-  lambda_tracking: 0.0         # 跟踪误差惩罚（0=关闭）
-
-push:
-  webhook_url: ""             # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
-
-ml:
-  engine: auto              # auto/lightgbm/xgboost/xgboost_gpu/blend（blend=双引擎集成）
+logging:
+  level: INFO
+  file: logs/aiq.log

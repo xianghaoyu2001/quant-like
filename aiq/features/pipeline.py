@@ -232,7 +232,7 @@ def _add_market_state(df: pd.DataFrame,
     # P（2026-08-07 性能）：原地加列 + map join 替代 copy+merge（日期级小表
     # 广播——省一份 5.9M 大帧 copy 和一次全表 merge，训练后处理峰值 -2~3GB）
     for _c in ("f_mkt_ret20", "f_mkt_vol20", "f_mkt_breadth",
-               "f_mkt_zt_count", "f_mkt_dispersion"):
+               "f_mkt_zt_count", "f_mkt_dispersion", "f_mkt_regime"):
         df[_c] = np.nan
     if not market_state_by_date or df.empty:
         return df
@@ -240,13 +240,13 @@ def _add_market_state(df: pd.DataFrame,
     ms.index = ms.index.astype(str)
     rename = {"ret20": "f_mkt_ret20", "vol20": "f_mkt_vol20",
               "breadth": "f_mkt_breadth", "zt_count": "f_mkt_zt_count",
-              "dispersion": "f_mkt_dispersion"}
+              "dispersion": "f_mkt_dispersion", "regime": "f_mkt_regime"}
     ms = ms.rename(columns={k: v for k, v in rename.items() if k in ms.columns})
     if ms.empty:
         return df
     _dkey = df["date"].astype(str)
     for _c in ("f_mkt_ret20", "f_mkt_vol20", "f_mkt_breadth",
-               "f_mkt_zt_count", "f_mkt_dispersion"):
+               "f_mkt_zt_count", "f_mkt_dispersion", "f_mkt_regime"):
         if _c in ms.columns:
             df[_c] = _dkey.map(ms[_c])
     return df
@@ -297,12 +297,22 @@ def build_market_state(index_bars: pd.DataFrame | None = None,
         c = idx["close"].astype(float)
         ret20 = c.pct_change(20)
         vol20 = c.pct_change().rolling(20).std()
+        _ma20 = c.rolling(20).mean()
+        _ma60 = c.rolling(60).mean()
         for i, d in enumerate(idx["trade_date"]):
             rec: dict = {}
             if not np.isnan(ret20.iloc[i]):
                 rec["ret20"] = float(ret20.iloc[i])
             if not np.isnan(vol20.iloc[i]):
                 rec["vol20"] = float(vol20.iloc[i])
+            # P（2026-08-09 用户方向）：regime 分类特征——指数趋势腿
+            # （收盘 vs MA20 vs MA60 → +1 多头 / -1 空头 / 0 纠缠），
+            # 逐日 as-of。让模型学到"熊市状态下的超跌 ≠ 机会"
+            # （此前只有连续量市场特征，无状态分类——熊市接飞刀缺口）。
+            if (not np.isnan(_ma20.iloc[i])) and (not np.isnan(_ma60.iloc[i])):
+                _l, _m20, _m60 = c.iloc[i], _ma20.iloc[i], _ma60.iloc[i]
+                rec["regime"] = (1 if (_l > _m20 and _m20 > _m60)
+                                  else -1 if (_l < _m20 and _m20 < _m60) else 0)
             out[str(d)] = rec
     snap_ok = snapshot is not None and not snapshot.empty
     if snap_ok:
@@ -470,6 +480,32 @@ def feature_cache_path(data_dir, data_version: str) -> "Path":
     return _Path(data_dir) / "cache" / f"features_{key}.pkl"
 
 
+def _incr_worker_payload(payload: dict) -> list[dict]:
+    """进程池 worker（模块级——Windows spawn 可 pickle；每任务只带自己块的 bars）。"""
+    from aiq.features import technical as _tech
+    out: list[dict] = []
+    for sym in payload["chunk"]:
+        try:
+            bars = payload["bars"][sym]
+            fund = payload["fund"].get(sym)
+            lookup = _fund_lookup(fund)
+            last_date = payload["last"].get(sym)
+            if last_date:
+                fb = _tech.features_bulk(bars.tail(payload["min_new"]))
+                if fb.empty:
+                    continue
+                rows = _raw_rows_from_fb(sym, fb, lookup, payload["index_map"])
+                out.extend(r for r in rows if r["date"] > last_date)
+            else:
+                fb = _tech.features_bulk(bars)
+                if fb.empty:
+                    continue
+                out.extend(_raw_rows_from_fb(sym, fb, lookup, payload["index_map"]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("特征增量计算失败 %s: %s", sym, e)
+    return out
+
+
 def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             fund_by_symbol: dict[str, pd.DataFrame],
                             cache_path: "Path",
@@ -490,6 +526,9 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     返回后处理完成的完整特征表（全部历史日期，调用方按窗口切分）。
     """
     from pathlib import Path as _Path
+    from aiq.data.incremental import _drop_polluted
+    bars_by_symbol = {sym: _drop_polluted(bars) if (bars is not None and not bars.empty)
+                      else bars for sym, bars in bars_by_symbol.items()}
     index_map = _index_ret_map(index_bars)
     syms = [sym for sym, bars in bars_by_symbol.items()
             if bars is not None and not bars.empty and sym != "000300"]
@@ -513,37 +552,26 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
 
     new_rows: list[dict] = []
 
-    def _incr_one(sym: str) -> list[dict]:
-        try:
-            bars = bars_by_symbol[sym]
-            fund = fund_by_symbol.get(sym)
-            lookup = _fund_lookup(fund)
-            last_date = last_by_symbol.get(sym)
-            if last_date:
-                fb = _tech.features_bulk(bars.tail(min_new_bars))
-                if fb.empty:
-                    return []
-                rows = _raw_rows_from_fb(sym, fb, lookup, index_map)
-                return [r for r in rows if r["date"] > last_date]
-            fb = _tech.features_bulk(bars)
-            if fb.empty:
-                return []
-            return _raw_rows_from_fb(sym, fb, lookup, index_map)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("特征增量计算失败 %s: %s", sym, e)
-            return []
-
     if workers and workers > 1:
-        # P：增量也走分块进程池（远程大内存加速；每任务只 pickle 自己那块 bars）
+        # P（2026-08-09 修复）：分块进程池——每任务只 pickle 自己块的 bars
+        # （~25MB/worker）。修复两个 bug：①局部函数 _incr_one 无法 pickle
+        # （Windows spawn）→ 模块级 _incr_worker_payload；②原 ex.map 只映射
+        # _chunks[0]（并行从未真正工作）→ 逐块 payload。
         from concurrent.futures import ProcessPoolExecutor
-        from functools import partial
         _chunks = [syms[i::workers] for i in range(workers)]
+        _payloads = [{"chunk": _chunks[i],
+                      "bars": {s: bars_by_symbol[s] for s in _chunks[i]},
+                      "fund": {s: fund_by_symbol.get(s) for s in _chunks[i]},
+                      "index_map": index_map, "last": last_by_symbol,
+                      "min_new": min_new_bars} for i in range(workers)]
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            for _res in ex.map(_incr_one, _chunks[0]):
+            for _res in ex.map(_incr_worker_payload, _payloads):
                 new_rows.extend(_res)
     else:
-        for sym in syms:
-            new_rows.extend(_incr_one(sym))
+        _payload = {"chunk": syms, "bars": bars_by_symbol, "fund": fund_by_symbol,
+                    "index_map": index_map, "last": last_by_symbol,
+                    "min_new": min_new_bars}
+        new_rows.extend(_incr_worker_payload(_payload))
 
     if new_rows:
         ndf = _to_float32(pd.DataFrame(new_rows))
@@ -598,6 +626,9 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     sentiment_by_date: 可选情绪快照，默认 None 不附加（历史段无快照）。
     industry_map: 可选 {symbol: 行业}（P1-7），生成行业内截面分位特征。
     """
+    from aiq.data.incremental import _drop_polluted
+    bars_by_symbol = {sym: _drop_polluted(bars) if (bars is not None and not bars.empty)
+                      else bars for sym, bars in bars_by_symbol.items()}
     index_map = _index_ret_map(index_bars)
     syms = [sym for sym, bars in bars_by_symbol.items()
             if bars is not None and not bars.empty and sym != "000300"]

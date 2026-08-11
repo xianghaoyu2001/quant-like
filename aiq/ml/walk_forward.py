@@ -46,11 +46,15 @@ def _buffer_available(ted: str, date: str, label_h: int, embargo: int = 1) -> bo
         return pd.Timestamp(ted) + timedelta(days=max(embargo, 1) * 7 / 5) <= pd.Timestamp(date)
 
 
-def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5) -> dict | None:
+def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5,
+                   allow_future_trained: bool = False) -> dict | None:
     """返回 date 当日可用的最新模型（train_end_date + buffer <= date 且训练时间 <= date）。
 
     models 需按 trained_at 升序。返回 None 表示该日无可用模型（信号缺失）。
     buffer: 自然日近似（兼容旧调用）；精确判定走 _buffer_available（交易日历）。
+    allow_future_trained=True（P 2026-08-11）：模型评估回测——刚训好的模型
+    trained_at 晚于回测日，但训练数据截止 train_end_date（预测其后无泄漏）；
+    实盘模拟语义（tr_at <= date）与 OOS 评估语义冲突，评估模式放开。
     """
     best = None
     d = pd.Timestamp(date)
@@ -59,14 +63,16 @@ def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5)
         tr_at = str(m.get("trained_at") or "")[:10]
         if not ted:
             continue
-        if _buffer_available(ted, date, label_h) and tr_at <= date:
+        if _buffer_available(ted, date, label_h)                 and (allow_future_trained or tr_at <= date):
             best = m
     return best
 
 
 def predict_walk_forward(models: list[dict], store: SqliteStore,
                          features: pd.DataFrame, label_h: int,
-                         data_dir: str) -> tuple[pd.DataFrame, list[dict]]:
+                         data_dir: str,
+                         allow_future_trained: bool = False
+                         ) -> tuple[pd.DataFrame, list[dict]]:
     """逐决策日使用"当时最新模型"预测，返回 (带 score 列的 features, 时间线)。
 
     features 必须含 date（YYYY-MM-DD）与 symbol 列。时间线记录每个日期段
@@ -86,7 +92,8 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
     n_pred = 0
     for d, g in out.groupby("date", sort=True):
         dstr = str(d)[:10]
-        m = model_for_date(models, dstr, buffer, label_h=label_h)
+        m = model_for_date(models, dstr, buffer, label_h=label_h,
+                          allow_future_trained=allow_future_trained)
         if m is None:
             logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)
             continue

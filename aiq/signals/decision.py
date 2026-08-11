@@ -1,0 +1,337 @@
+"""共享决策链：AggregateStage 与回放回测的单一来源（2026-08-09 同构重构）。
+
+从 aiq/pipeline/stages.py AggregateStage.run 原样搬移（行为逐行一致）：
+regime 检测 → 动量加成 → combine → 24h 冷却 → 弱市超跌过滤 → 趋势过滤 →
+利空硬过滤 → LLM 高确信否决 → bear 空仓门 → 科创板上限。
+不包含：apply_risk_rules/enforce_portfolio_caps（实盘在 stages 调用，
+回测由 backtest.engine 的风控卖出钩子替代）、信号落库、成交执行。
+"""
+
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+import pandas as pd
+
+from aiq.signals.aggregator import combine
+from aiq.signals.regime import detect_regime, regime_params, save_regime
+
+logger = logging.getLogger(__name__)
+
+
+def _board(sym: str) -> str:
+    if sym.startswith(("688", "689")):
+        return "688"
+    if sym.startswith(("300", "301", "302")):
+        return "300"
+    return "main"
+
+
+def _adaptive_trend_filter(recs: list[dict],
+                           bars_map: dict[str, pd.DataFrame | None],
+                           regime: str | None = None,
+                           pass_rate_threshold: float = 0.15) -> list[dict]:
+    """买入趋势过滤：close>MA20 且 MA20>MA60（多头排列）才保留买入。
+
+    原实现牛熊通用：极端熊市全市场通过率仅 8.3%，唯二候选全被转 hold →
+    系统只卖不买死锁。改为：bear 或全市场通过率 < pass_rate_threshold 时视为
+    极端行情，跳过趋势过滤（模型信号优先，防死锁）；否则保持原条件。
+    行为与内联实现逐行一致（提取仅搬移）；原地修改 recs 并返回。
+    """
+    buys = [r for r in recs if r["action"] == "buy"]
+    if not buys:
+        return recs
+    trend_ok = 0
+    trend_n = 0
+    for _s, _b in bars_map.items():
+        if _b is None or len(_b) < 61:
+            continue
+        _c = _b["close"].astype(float)
+        _ma20 = _c.rolling(20).mean().iloc[-1]
+        _ma60 = _c.rolling(60).mean().iloc[-1]
+        trend_n += 1
+        if _c.iloc[-1] > _ma20 and _ma20 > _ma60:
+            trend_ok += 1
+    pass_rate = trend_ok / trend_n if trend_n else 0.0
+    if (regime or "") == "bear" or pass_rate < pass_rate_threshold:
+        logger.info("趋势过滤跳过：regime=%s 全市场通过率 %.0f%%（极端行情防死锁）",
+                    regime or "", pass_rate * 100)
+        return recs
+    for r in buys:
+        b = bars_map.get(r["symbol"])
+        if b is None or len(b) < 61:
+            continue
+        c = b["close"].astype(float)
+        ma20 = c.rolling(20).mean().iloc[-1]
+        ma60 = c.rolling(60).mean().iloc[-1]
+        if c.iloc[-1] > ma20 and ma20 > ma60:
+            continue
+        r["action"] = "hold"
+        r["is_candidate"] = False
+        r["reasons"].append(
+            f"趋势过滤：未站上 MA20/MA60（{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}）")
+    return recs
+
+
+def build_decision_chain(cfg: dict,
+                         ml_scores: dict[str, float],
+                         features: pd.DataFrame | None,
+                         news_scores: dict[str, float] | None,
+                         agent_verdicts: dict[str, dict] | None,
+                         holdings: set[str],
+                         board_map: dict[str, str] | None = None,
+                         index_bars: pd.DataFrame | None = None,
+                         snapshot: pd.DataFrame | None = None,
+                         store=None,
+                         now=None,
+                         cycle_id: str = "",
+                         breadth_override: float | None = None,
+                         bars_provider=None,
+                         rl_advise=None) -> tuple[list[dict], str]:
+    """实盘/回测共享决策链。返回 (recs, regime)。
+
+    breadth_override: 回测侧无实时快照时由调用方注入当日上涨占比；None 时
+    从 snapshot 计算（实盘路径）。
+    bars_provider: callable(list[str]) -> dict[str, DataFrame|None]；None 时
+    趋势过滤跳过（无行情视图）。
+    rl_advise: callable(recs) -> dict[str, float]（rl_weight）；None 时 rl_weight=0。
+    now: 决策时刻（Timestamp 或 'YYYY-MM-DD' 字符串）。
+    """
+    sig = cfg.get("signals", {})
+    w_ml = float(sig.get("w_ml", 0.45))
+    w_news = float(sig.get("w_news", 0.30))
+    w_agent = float(sig.get("w_agent", 0.25))
+    # P1-2.7 自动校准权重优先（app_state 有记录时覆盖 config 默认）
+    if sig.get("weight_calibrate_auto", True) and store is not None:
+        try:
+            from aiq.signals.calibrate import current_weights
+            cw = current_weights(store)
+            if cw and len(cw) >= 2:
+                w_ml = float(cw.get("ml_score", w_ml))
+                w_news = float(cw.get("news_score", w_news))
+                w_agent = float(cw.get("agent_sig", w_agent))
+                logger.info("采用自动校准权重: ml=%.3f news=%.3f agent=%.3f",
+                            w_ml, w_news, w_agent)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("读取自动校准权重失败（用配置默认）: %s", e)
+    buy_thr = float(sig.get("buy_threshold", 0.65))
+    sell_thr = float(sig.get("sell_threshold", 0.35))
+    if board_map is None:
+        board_map = {s: _board(s) for s in ml_scores}
+    holdings_set = set(holdings)
+
+    # ---- P：市场状态（regime）检测 → 三档参数表（牛/中性/熊）----
+    regime = "neutral"
+    breadth: float | None = breadth_override
+    if breadth is None and snapshot is not None and not snapshot.empty:
+        chg = pd.to_numeric(snapshot.get("change_pct"), errors="coerce").dropna()
+        if len(chg) > 10:
+            breadth = float((chg > 0).mean())
+    try:
+        ib = index_bars
+        zt_avg = None
+        if store is not None:
+            try:
+                # P（2026-08-09 as-of 修复）：zt 查询必须按决策日截断——回测逐日
+                # 调用时若查最新 20 日（非 as-of），2026-08 回填后的涨停家数
+                # （74/日）会让 zt 腿恒 +1 → regime 从不判 bear → 择时门/熊市
+                # 参数在回测中永不生效（D4 检测实证：整年 0 次 bear）。
+                _zd = now.date().isoformat() if hasattr(now, "date") \
+                    else str(now)[:10]
+                zrows = store.query(
+                    "SELECT trade_date, COUNT(*) AS n FROM limit_up_pool "
+                    "WHERE trade_date <= ? GROUP BY trade_date "
+                    "ORDER BY trade_date DESC LIMIT 20", (_zd,))
+                if len(zrows) >= 10:
+                    zt_avg = float(np.mean([r["n"] for r in zrows]))
+                else:
+                    # P（2026-08-04 审计 E1）：涨停池断供告警
+                    logger.warning(
+                        "limit_up_pool 涨停池数据不足（%d 日 <10），regime 热度腿失效："
+                        "请检查 fetch 任务（断供自 %s 起）",
+                        len(zrows),
+                        zrows[0]["trade_date"] if zrows else "无数据")
+            except Exception:  # noqa: BLE001
+                pass
+        regime = detect_regime(ib, breadth, zt_avg)
+        if store is not None and now is not None:
+            _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
+            try:
+                save_regime(store, regime, _d)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        logger.warning("regime 检测失败（中性兜底）: %s", e)
+    rp = regime_params(cfg, regime)
+    logger.info("[%s] regime=%s breadth=%s position_frac=%.2f max_positions=%d trailing=%.2f",
+                cycle_id, regime, f"{breadth:.2f}" if breadth is not None else "-",
+                rp["position_frac"], rp["max_positions"], rp["trailing_stop_pct"])
+    # P1 动态分位阈值：当日 final_score 高于 p(buy_top_quantile) → 候选买入
+    dyn_thr = None
+    if sig.get("dynamic_threshold", True):
+        scores_list = list(ml_scores.values())
+        if scores_list:
+            q = float(np.quantile(scores_list, rp["buy_top_quantile"]))
+            dyn_thr = max(0.5, min(q, 0.9))
+
+    # P（2026-08-08 动量加成）：f_momentum_20_60 与模型分 rank 平均，按 regime 取权重。
+    _mbw = float(sig.get("momentum_blend_weight", 0.0))
+    if regime == "bear":
+        _mbw = float(sig.get("bear_momentum_blend_weight", 0.5))
+    elif regime == "neutral":
+        _mbw = float(sig.get("neutral_momentum_blend_weight", 0.4))
+    ml_scores_adj = ml_scores
+    if _mbw > 0 and features is not None \
+            and "f_momentum_20_60" in features.columns:
+        try:
+            _sym = [str(s) for s in features["symbol"]]
+            _sc = np.array([ml_scores.get(s, 0.0) for s in _sym], dtype=float)
+            _sr = pd.Series(_sc).rank(pct=True).to_numpy()
+            _mr = pd.Series(features["f_momentum_20_60"].astype(float))
+            _mr = _mr.rank(pct=True).to_numpy()
+            _adj = (_mbw * _sr + (1.0 - _mbw) * _mr).astype(float)
+            ml_scores_adj = dict(zip(_sym, _adj))
+            logger.info("[%s] 动量加成 regime=%s w=%.1f", cycle_id, regime, _mbw)
+        except Exception as _me:  # noqa: BLE001
+            logger.warning("动量加成失败（用纯模型分）: %s", _me)
+
+    recs = combine(ml_scores_adj, news_scores, agent_verdicts,
+                   w_ml=w_ml, w_news=w_news, w_agent=w_agent,
+                   buy_threshold=buy_thr, sell_threshold=sell_thr,
+                   holdings=holdings_set, board_map=board_map,
+                   dynamic_buy_threshold=dyn_thr,
+                   top_k_recommend=int(sig.get("top_k_recommend", 5)),
+                   news_clamp=float(sig.get("news_clamp", 0.3)))
+    rl_weights = rl_advise(recs) if rl_advise is not None else {}
+    for r in recs:
+        r["rl_weight"] = rl_weights.get(r["symbol"], 0.0)
+
+    # ---- P：卖出→买入 24h 冷却 ----
+    cooldown_h = float(sig.get("sell_buy_cooldown_hours", 24))
+    if cooldown_h > 0 and store is not None and now is not None:
+        try:
+            _now = pd.Timestamp(now) if not isinstance(now, pd.Timestamp) else now
+            _cut = (_now - pd.Timedelta(hours=cooldown_h)).isoformat()
+            _sold = {r["symbol"] for r in store.query(
+                "SELECT symbol FROM recommendation WHERE ts>=? AND action='sell'", (_cut,))}
+            for r in recs:
+                if r["action"] == "buy" and r["symbol"] in _sold:
+                    r["action"] = "hold"
+                    r["reasons"].append("24h 内卖出过，买入冷却")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("卖出冷却检查失败: %s", e)
+
+    # P（2026-08-08 用户痛点）：弱市极端超跌候选过滤
+    _extreme_dd = float(sig.get("weak_extreme_drawdown", -0.25))
+    if (regime in ("bear", "neutral") and breadth is not None and breadth < 0.50
+            and features is not None and "f_ret_20" in features.columns):
+        try:
+            _ret20 = dict(zip(features["symbol"].astype(str), features["f_ret_20"]))
+            for _r in recs:
+                if _r["action"] != "buy":
+                    continue
+                _r20 = _ret20.get(str(_r["symbol"]))
+                if _r20 is not None and _r20 == _r20 and _r20 < _extreme_dd:
+                    _r["action"] = "hold"
+                    _r["reasons"].append(
+                        f"弱市极端超跌过滤：过去20日 {_r20:.0%}（接飞刀风险）")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("弱市超跌过滤失败（继续）: %s", e)
+
+    # ---- P（2026-08-04 修复）：买入趋势过滤器 regime/通过率自适应 ----
+    if sig.get("trend_filter", True) and bars_provider is not None:
+        try:
+            _buys = [r for r in recs if r["action"] == "buy"]
+            if _buys:
+                _bars = bars_provider(sorted({r["symbol"] for r in _buys}))
+                _adaptive_trend_filter(recs, _bars, regime)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("趋势过滤失败: %s", e)
+
+    # P（2026-08-05 利空硬过滤层）
+    if store is not None and now is not None:
+        try:
+            _event_thr = float(cfg.get("risk_rules", {}).get("event_sell_threshold", -0.4))
+            _hard_bad = ("立案调查", "立案侦查", "终止上市", "退市风险", "重大违法",
+                         "财务造假", "虚假记载", "违规担保", "资金占用", "被实施退市风险")
+            _bad_news: dict[str, str] = {}
+            if news_scores:
+                for _s, _n in news_scores.items():
+                    if _n is not None and _n <= _event_thr:
+                        _bad_news[_s] = f"新闻情绪 {_n:.2f} 重大利空"
+            if _bad_news:
+                _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
+                _nrows = store.query(
+                    "SELECT symbol, title FROM news WHERE publish_time>=? ",
+                    (f"{_d} 00:00:00",))
+                for _nr in _nrows:
+                    _sym = str(_nr["symbol"] or "").zfill(6)
+                    _t = str(_nr["title"] or "")
+                    if any(_k in _t for _k in _hard_bad):
+                        _bad_news[_sym] = f"公告标题含硬性利空：{_t[:40]}"
+            for _r in recs:
+                if _r["action"] == "buy" and _r["symbol"] in _bad_news:
+                    _r["action"] = "hold"
+                    _r["is_candidate"] = False
+                    _r["confidence"] = min(_r.get("confidence", 0.0), 0.3)
+                    _r["reasons"].append(f"利空过滤：{_bad_news[_r['symbol']]}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("利空硬过滤失败（继续）: %s", e)
+
+    # P（2026-08-05 用户方向修正）：LLM 裁定汇总（确认/否决）
+    if agent_verdicts:
+        for _r in recs:
+            if _r["action"] != "buy":
+                continue
+            _v = agent_verdicts.get(_r["symbol"])
+            if not _v:
+                continue
+            _a = _v.get("action") or ""
+            _c = float(_v.get("conviction") or 0.0)
+            if _a == "sell" and _c >= 0.7:
+                _r["action"] = "hold"
+                _r["is_candidate"] = False
+                _r["confidence"] = min(_r.get("confidence", 0.0), 0.3)
+                _r["reasons"].append(f"LLM 高确信卖出({_c:.1f})，剔除候选")
+            elif _a == "buy" and _c >= 0.6:
+                _r["reasons"].append(f"LLM 确认买入({_c:.1f})")
+
+    # P（2026-08-09 择时硬门）：宽度 <50% 且（指数空头排列 或 bear）→ 买入候选
+    # 全部转 hold（卖出不受影响）。D4 检测实证：原 bear-only 门空转（bear 日候选
+    # 已被超跌过滤清空），真亏损来自中性阴跌段（breadth 0.40~0.55）买入——
+    # 门放宽到覆盖该段（2026-03~07 连亏 -38% 的择时规避）。
+    _gate_on = bool(sig.get("bear_empty_gate", False))
+    _trend_down = False
+    if _gate_on and index_bars is not None and len(index_bars) >= 60:
+        try:
+            _c = index_bars["close"].astype(float)
+            _ma20 = _c.rolling(20).mean().iloc[-1]
+            _ma60 = _c.rolling(60).mean().iloc[-1]
+            _trend_down = bool(_c.iloc[-1] < _ma20 and _ma20 < _ma60)
+        except Exception:  # noqa: BLE001
+            _trend_down = False
+    if _gate_on and breadth is not None and breadth < 0.50 \
+            and (_trend_down or regime == "bear"):
+        for _r in recs:
+            if _r["action"] == "buy":
+                _r["action"] = "hold"
+                _r["is_candidate"] = False
+                _r["reasons"].append(
+                    f"择时空仓门：regime={regime} 宽度 {breadth:.0%}"
+                    + (" 指数空头" if _trend_down else ""))
+
+    # ---- P：科创板候选上限 ----
+    max_star = float(sig.get("max_star_frac", 0.3))
+    if 0 < max_star < 1:
+        star_buys = [r for r in recs if r["action"] == "buy"
+                     and str(r["symbol"]).startswith(("688", "689"))]
+        n_buys = sum(1 for r in recs if r["action"] == "buy")
+        if n_buys > 0 and len(star_buys) / n_buys > max_star:
+            keep = max(1, int(np.ceil(n_buys * max_star)))
+            star_buys.sort(key=lambda r: r["final_score"], reverse=True)
+            for r in star_buys[keep:]:
+                r["action"] = "hold"
+                r["reasons"].append(f"科创板候选超上限 {max_star:.0%}，降级观望")
+
+    return recs, regime

@@ -40,6 +40,23 @@ def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
                 gap = entry / prev - 1.0
                 r = exit_ / entry - 1.0 - cost_rate
             ok = (entry != 0) & (np.abs(gap) <= 0.21)
+            # P（2026-08-09 标签防护）：|前向收益|>100% 置 NaN——污染行
+            # （指数覆盖/错误价格，|ret|>21% 的清洗漏网）会产生 ±30000% 假
+            # 标签，LambdaRank 组内排名被极端值扭曲（训练退化）。清洗层 + 此处
+            # 双保险：20cm 板 5 日最大真实收益 ~±85%（(1.2)^5-1），100% 安全。
+            ok = ok & (np.abs(r) <= 1.0)
+            # P（2026-08-09 持有期除权防护）：持有窗口 (p+1, p+1+h] 内存在
+            # |单日收益|>21% 跳变（高送转除权/污染）→ 标签 NaN——gap 过滤只护
+            # 入场日；label_h=20 时 ~5-8% 标签跨除权（假跌 -50%，LambdaRank
+            # 组内排名被扭曲）。除权后的"持续低价比对除权前"使整段窗口失真。
+            with np.errstate(divide="ignore", invalid="ignore"):
+                dr = np.abs(closes[1:] / closes[:-1] - 1.0)
+            win = np.convolve(np.where(dr > 0.21, 1.0, 0.0),
+                              np.ones(h, dtype=float), mode="full")[:n]
+            # win[k] = mask[k-h+1 .. k] 的和（以 k 结尾的 h 窗口）——标签 p 的
+            # 持有窗口 dr[p+1 .. p+h] = win[p+h]（p 范围 0..n-h-2 → p+h 范围 h..n-2）
+            hold_jump = win[h:n - 1] > 0
+            ok = ok & ~hold_jump
             ret[:n - h - 1] = np.where(ok, r, np.nan)
         lr = np.diff(np.log(np.where(closes > 0, closes, np.nan)))
         roll = pd.Series(lr).rolling(20).std().to_numpy()

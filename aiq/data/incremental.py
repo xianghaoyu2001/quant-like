@@ -122,6 +122,35 @@ def _normalize_bars(df: pd.DataFrame) -> pd.DataFrame:
     # P（2026-08-04 审计 DL#2）：删除"窗口首根清空 limit_up/down"——增量更新时
     # 窗口首根=库中已有交易日（upsert REPLACE 覆盖），显式置 NULL 会覆盖已有
     # 正确值（库内实测 10334 行）；真正的首根（无前收盘）推导值天然为 NaN。
+    # P（2026-08-09 数据污染修复）：前复权价格 |日收益|>100% = 绝对污染行
+    # （指数覆盖/错误价格级）——直接剔除。复牌暴涨/除权跳变（10%~100%）
+    # **保留**：特征侧 winsorize（clip ±3）与标签侧防护（gap/持有期/|ret|>100%）
+    # 已兜底（qlib robust_zscore 标准），删除会误伤真实行情（000670 复牌 +488%）。
+    out = _drop_polluted(out)
+    return out
+
+
+def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
+    """剔除 |close/prev_close-1| > 100% 的绝对污染行（指数覆盖/错误价格级）。
+
+    兼容无 symbol 列的单只 bars（测试/部分调用方）；无 symbol 时按全表 shift。
+    10%~100% 的跳变（复牌/除权）保留——winsorize + 标签防护处理。
+    """
+    if df is None or df.empty or "close" not in df.columns:
+        return df
+    has_sym = "symbol" in df.columns
+    out = df.copy()
+    if has_sym:
+        out = out.sort_values(["symbol", "trade_date"])
+        prev = out.groupby("symbol")["close"].shift(1)
+    else:
+        out = out.sort_values("trade_date")
+        prev = out["close"].shift(1)
+    ret = pd.to_numeric(out["close"], errors="coerce") / prev - 1.0
+    bad = ret.abs() > 1.0
+    if int(bad.sum()) > 0:
+        logger.warning("清洗绝对污染行 %d 条（|日收益|>100%%）", int(bad.sum()))
+        out = out[~bad.fillna(False)]
     return out
 
 

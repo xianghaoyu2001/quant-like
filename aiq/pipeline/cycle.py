@@ -186,29 +186,14 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
                  f"{'；'.join(r.get('reasons', []))[:80]}" for r in new_signals[:8]]
         text = "\n".join(lines)
     try:
-        from aiq.notify.weixin_channel import WeixinChannel
-        channel = WeixinChannel()
+        # P（2026-08-11 统一）：微信失败自动邮件兜底（push_with_fallback
+        # 内部完成微信→邮件→push_log 双通道留痕）
         import hashlib as _hashlib
         text_hash = _hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        result = channel.push(title, text)
-        store.insert_push_log(now.isoformat(), "weixin", title, text_hash,
-                              "ok" if result.ok else "failed")
-        # P（2026-08-07 HuntSignals）：微信失败时邮件兜底——微信 context_token
-        # 寿命短（失效即静默丢失，用户无感知），email 通道此前全库无调用者
-        if not result.ok:
-            try:
-                from aiq.notify.email_channel import send_email
-                ok, detail = send_email(title, text)
-                store.insert_push_log(now.isoformat(), "email", title, text_hash,
-                                      "ok" if ok else "failed")
-                if ok:
-                    logger.warning("微信推送失败，已邮件兜底: %s", detail)
-                else:
-                    logger.warning("微信推送失败且邮件兜底也失败: %s / %s",
-                                   result.detail, detail)
-            except Exception as _em:  # noqa: BLE001
-                logger.warning("邮件兜底失败: %s", _em)
-        if result.ok:
+        from aiq.notify.notifier import push_with_fallback
+        _ok = push_with_fallback(store, title, text)
+        result = type("PushResult", (), {"ok": _ok, "detail": ""})()
+        if _ok:
             syms = [r["symbol"] for r in new_signals]
             ph = ",".join("?" * len(syms))
             store.execute(

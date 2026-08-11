@@ -29,7 +29,8 @@ def _fake_channel(pushed: list, monkeypatch) -> None:
             from aiq.notify.weixin_channel import PushResult
             return PushResult(True, "ok")
 
-    monkeypatch.setattr(jobs, "WeixinChannel", _FakeChannel)
+    # P（2026-08-11）：统一推送后 WeixinChannel 由 notifier 内部导入
+    monkeypatch.setattr("aiq.notify.weixin_channel.WeixinChannel", _FakeChannel)
 
 
 def test_close_summary_enhanced(tmp_path, monkeypatch):

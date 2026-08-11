@@ -33,6 +33,134 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     out["f_ret_120"] = close.pct_change(120)
     out["f_momentum_20_60"] = out["f_ret_20"] - out["f_ret_60"]
 
+    # P（2026-08-10 抄 qlib Alpha158）：K 线位置因子（日内结构——实体/影线/
+    # 收盘位置，IC 增量候选）——公式逐字照搬 qlib contrib/data/loader.py kbar 段
+    o = df["open"].astype(float)
+    h = df["high"].astype(float)
+    l = df["low"].astype(float)
+    c = close
+    _hl = (h - l).replace(0, np.nan)
+    out["f_kmid"] = (c - o) / o.replace(0, np.nan)
+    out["f_klen"] = (h - l) / o.replace(0, np.nan)
+    out["f_kmid2"] = (c - o) / _hl
+    out["f_kup"] = (h - np.maximum(o, c)) / o.replace(0, np.nan)
+    out["f_kup2"] = (h - np.maximum(o, c)) / _hl
+    out["f_klow"] = (np.minimum(o, c) - l) / o.replace(0, np.nan)
+    out["f_klow2"] = (np.minimum(o, c) - l) / _hl
+    out["f_ksft"] = (2 * c - h - l) / o.replace(0, np.nan)
+    out["f_ksft2"] = (2 * c - h - l) / _hl
+    # P（2026-08-10 流动性异常）：量能 z-score（换手/成交额异常——相对自身
+    # 60 日均值的偏离，Barra liquidity anomaly 思路——非简单量比）
+    _amt = pd.to_numeric(df["amount"], errors="coerce") if "amount" in df.columns         else pd.Series(dtype=float)
+    if len(_amt) > 0 and _amt.notna().mean() > 0.5:
+        _amt60 = _amt.rolling(60, min_periods=20).mean()
+        _std60 = _amt.rolling(60, min_periods=20).std()
+        out["f_amt_z60"] = (_amt - _amt60) / _std60.replace(0, np.nan)
+
+    # P（2026-08-10 因子挖掘——基于衰减分析知识设计变体，非抄公开因子）：
+    # ①量比长窗口（volume_ratio_5 稳定有效 0.063——变体 10/20）
+    vol = pd.to_numeric(df.get("volume"), errors="coerce")
+    if vol is not None and vol.notna().mean() > 0.5:
+        _v5 = vol.rolling(5, min_periods=3).mean()
+        _v10 = vol.rolling(10, min_periods=5).mean()
+        _v20 = vol.rolling(20, min_periods=10).mean()
+        out["f_volume_ratio_10"] = vol / _v10.replace(0, np.nan)
+        out["f_volume_ratio_20"] = vol / _v20.replace(0, np.nan)
+        # ②量价背离：5 日收益与同期量变化的符号协同（放量上涨=强，缩量上涨=弱）
+        _vr5 = vol / _v5.replace(0, np.nan)
+        out["f_volprice_sync"] = out["f_ret_5"] * _vr5
+    # ③波动率变化（vol20/vol60——收敛/扩张；低波有效方向上的状态变化）
+    # P（审查修复）：f_volatility_20/60 在后部才定义——此处就地算，防漏列
+    _v20 = close.pct_change().rolling(20).std()
+    _v60 = close.pct_change().rolling(60).std()
+    out["f_vol_change"] = _v20 / _v60.replace(0, np.nan)
+    # ④下行波动（半方差——只算负收益的波动；风险不对称性）
+    _lr = np.log(close / close.shift(1))
+    _neg = _lr.clip(upper=0)
+    out["f_downside_vol"] = _neg.rolling(20, min_periods=10).std() * np.sqrt(2)
+    # ⑤RSV（60 日区间位置——价格在区间的分位；非均线距离——避开拥挤）
+    _hi60 = close.rolling(60, min_periods=30).max()
+    _lo60 = close.rolling(60, min_periods=30).min()
+    out["f_rsv_60"] = (close - _lo60) / (_hi60 - _lo60).replace(0, np.nan)
+    # ⑥年内位置（距 250 日高/低的距离）
+    _hi250 = close.rolling(250, min_periods=120).max()
+    _lo250 = close.rolling(250, min_periods=120).min()
+    out["f_dist_high_250"] = close / _hi250.replace(0, np.nan) - 1
+    out["f_dist_low_250"] = close / _lo250.replace(0, np.nan) - 1
+    # ⑦缺口（跳空强度——前收→今开；隔夜信息含量）
+    _pc = close.shift(1)
+    out["f_gap"] = (o - _pc) / _pc.replace(0, np.nan)
+    # ⑧涨停标记 + 连板（事件信息；limit_up 参考价在 incremental 归一化补齐）
+    if "limit_up" in df.columns:
+        _lu = pd.to_numeric(df.get("limit_up"), errors="coerce")
+        _flag = (c >= _lu * 0.995).astype(float)
+        out["f_limit_up_flag"] = _flag
+        _streak = _flag.copy()
+        _run = 0
+        for i in range(len(_streak)):
+            if _streak.iloc[i] == 1:
+                _run += 1
+                _streak.iloc[i] = _run
+            else:
+                _run = 0
+        out["f_limit_streak"] = _streak
+
+    # P（2026-08-10 因子挖掘第二批——量价/波动形态/位置/事件，学习变体）
+    # 量价族
+    if vol is not None and vol.notna().mean() > 0.5:
+        out["f_vol_roc_5"] = vol.pct_change(5)                    # 量能 5 日动量
+        _obv = (np.sign(out["f_ret_1"]) * vol).cumsum()
+        out["f_obv_slope"] = _obv.diff(5) / vol.replace(0, np.nan)  # OBV 斜率（量价累计）
+        out["f_vol_z60"] = (vol - vol.rolling(60, min_periods=20).mean()) \
+            / vol.rolling(60, min_periods=20).std().replace(0, np.nan)
+        _vc = pd.concat([close, vol], axis=1).rolling(10, min_periods=6) \
+            .corr().iloc[0::2, 1::2].reset_index(drop=True)
+        out["f_volprice_corr_10"] = _vc.iloc[:, 0]
+    # 波动形态族
+    _r = close.pct_change()
+    out["f_skew_20"] = _r.rolling(20, min_periods=10).skew()      # 收益偏度
+    out["f_kurt_20"] = _r.rolling(20, min_periods=10).kurt()      # 收益峰度
+    # P（审查修复 2/2）：f_volatility_20/60 后部才定义——就地算，防漏列
+    _v20 = close.pct_change().rolling(20).std()
+    _v60 = close.pct_change().rolling(60).std()
+    out["f_vol_skew"] = _v20 / _v60.replace(0, np.nan) - 1    # 波动率状态偏移
+    # 动量变体
+    out["f_mom_accel"] = out["f_ret_20"] - out["f_ret_10"]        # 动量加速
+    _r10 = close.pct_change(10)
+    out["f_mom_stability"] = 1.0 / _r10.rolling(30, min_periods=15) \
+        .std().replace(0, np.nan)                                  # 动量稳定性
+    # 多日聚合形态（差异化——非单日）
+    _o5 = o.shift(4)
+    out["f_kbar5_body"] = (c - _o5) / _o5.replace(0, np.nan)      # 5 日聚合实体
+    out["f_kbar5_upper"] = (h.rolling(5).max() - np.maximum(c, _o5)) \
+        / _o5.replace(0, np.nan)                                   # 5 日聚合上影
+    out["f_kbar5_lower"] = (np.minimum(c, _o5) - l.rolling(5).min()) \
+        / _o5.replace(0, np.nan)                                   # 5 日聚合下影
+    _body = (c - o).abs()
+    _range_ = (h - l).replace(0, np.nan)
+    out["f_long_lower_shadow"] = ((c - l) > 2 * _body).astype(float)  # 长下影标记
+    # 位置/带宽
+    out["f_rsv_20"] = (c - _lo60.rolling(20, min_periods=10).max().fillna(_lo60)) \
+        / ((_hi60 - _lo60).rolling(20, min_periods=10).max().fillna(_hi60 - _lo60)) \
+        .replace(0, np.nan).where((_hi60 - _lo60).rolling(20, min_periods=10).max() > 0)
+    _mid20 = c.rolling(20).mean()
+    _std20 = c.rolling(20).std()
+    out["f_boll_width"] = (2 * _std20) / _mid20.replace(0, np.nan)  # 布林带宽
+    # P（审查修复 2/2）：f_atr_14_norm 后部才定义（tr 同理）——就地算，防漏列
+    _tr = pd.concat([h - l, (h - close.shift()).abs(),
+                     (l - close.shift()).abs()], axis=1).max(axis=1)
+    out["f_atr_slope"] = (_tr.rolling(14).mean() / close).diff(5)  # ATR 变化
+    # 事件族
+    if _amt is not None and _amt.notna().mean() > 0.5:
+        _a20 = _amt.rolling(20, min_periods=10).mean()
+        out["f_amt_z20"] = (_amt - _a20) / _amt.rolling(20, min_periods=10) \
+            .std().replace(0, np.nan)
+    out["f_gap_up_ratio"] = (out["f_gap"] > 0).rolling(5, min_periods=3) \
+        .mean()                                                    # 5 日跳空上涨占比
+    if "f_limit_up_flag" in out:
+        out["f_limit_next"] = out["f_limit_up_flag"].shift(1) \
+            * out["f_ret_1"]                                       # 涨停次日表现
+
     # RSI(14)
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
@@ -123,6 +251,12 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
 
     # 去掉前 60 行（窗口未满，避免空特征稀释）
     out = out.iloc[60:].reset_index(drop=True)
+    # P（2026-08-10）：新因子除零/极小分母 → inf/超大值（float32 溢出——
+    # scaler 断言失败实证）——统一 sanitize：inf→NaN、clip ±1e6
+    for _c in out.columns:
+        if _c.startswith("f_"):
+            out[_c] = out[_c].replace([np.inf, -np.inf], np.nan)
+            out[_c] = out[_c].clip(-1e6, 1e6)
     return out
 
 

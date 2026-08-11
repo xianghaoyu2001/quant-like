@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS signal(
     cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
     ml_score REAL, news_score REAL, rl_weight REAL,
     final_score REAL, action TEXT, confidence REAL,
-    is_candidate INTEGER DEFAULT 0, raw_score REAL
+    is_candidate INTEGER DEFAULT 0, raw_score REAL,
+    reasons TEXT
 );
 CREATE TABLE IF NOT EXISTS recommendation(
     cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
@@ -207,6 +208,12 @@ class SqliteStore:
             if "is_candidate" not in cols:
                 self._conn.execute(
                     "ALTER TABLE signal ADD COLUMN is_candidate INTEGER DEFAULT 0")
+            # 旧库迁移：signal.reasons（候选被拒原因展示，面板 A+B）
+            if "reasons" not in cols:
+                try:
+                    self._conn.execute("ALTER TABLE signal ADD COLUMN reasons TEXT")
+                except sqlite3.OperationalError:
+                    pass  # 并发竞态已存在
             # 兼容旧库：backtest_run 补 curve_json 列（保存净值曲线）
             try:
                 self._conn.execute("ALTER TABLE backtest_run ADD COLUMN curve_json TEXT")

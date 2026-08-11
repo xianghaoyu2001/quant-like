@@ -61,11 +61,15 @@ class LgbParams(BaseModel):
 
 class MlConfig(BaseModel):
     label_h: int = 5
+    min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 注册质量门：auc_y_buy 下限（弱信号模型结构门槛）
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
+    residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_threshold: float = 0.03
     train_years: int = 5
+    train_min_bars: int = 1200        # 训练限定完整行情股（全历史>=1200 根；
+                                      # 1500 超数据上限 1233 恒空=静默全量回退）
     retrain_weekly: bool = True
     use_ranker: bool = True
     ic_retrain_threshold: float = 0.02
@@ -156,6 +160,8 @@ class SignalsConfig(BaseModel):
     sell_buy_cooldown_hours: float = 24  # 卖出→买入冷却
     trend_filter: bool = True           # 买入趋势过滤（close>MA20 且 MA20>MA60）
     momentum_blend_weight: float = 0.3  # 牛市档：模型分与 f_momentum_20_60 rank 平均权重（扫描最优 0.3，0=关）
+    bear_empty_gate: bool = False       # bear+宽度<50% 时买入候选全部转 hold（择时硬门，检测通过才开）
+    top_k_recommend: int = 5            # 买入候选数（分散化：检测通过后调 40）
     bear_momentum_blend_weight: float = 0.5  # 熊市档：模型主导（2024 熊市模型 IC 0.047 vs 动量 0.005）
     neutral_momentum_blend_weight: float = 0.4  # 中性档：折中
     max_star_frac: float = 0.3          # 科创板候选占比上限

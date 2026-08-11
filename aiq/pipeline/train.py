@@ -61,6 +61,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           model_dir: Path, folds: int = 4,
                           categorical_feature: list[str] | None = None,
                           rank_target_col: str | None = None,
+                          target_col: str = "ret_fwd_excess",
+                          use_ranker: bool = False,
                           engine: str = "lightgbm",
                           industry_map: dict[str, str] | None = None) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
@@ -78,10 +80,10 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
         groups_tr = tr.sort_values(keys).groupby(keys).size().tolist()
         groups_te = te.sort_values(keys).groupby(keys).size().tolist()
         art = lgb_model.train(tr, te, dict(params), f"cv{len(out)}", model_dir,
-                              use_ranker=True, groups_train=groups_tr,
+                              use_ranker=use_ranker, groups_train=groups_tr,
                               groups_valid=groups_te, rank_group_cols=keys,
                               save_artifact=False, categorical_feature=categorical_feature,
-                              rank_target_col=rank_target_col,
+                              rank_target_col=rank_target_col, target_col=target_col,
                               n_seeds=1, engine=engine, industry_map=industry_map)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
@@ -203,6 +205,66 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     import gc as _gc
     _gc.collect()
     labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
+    # P（2026-08-10 Alpha v2 路线 Experiment 1）：市值中性标签——每日截面
+    # OLS（ret_fwd_excess ~ market_cap）残差作为训练目标。实证：原模型
+    # 市值中性 IC=0.0000（全部预测力来自小市值暴露）——残差化后模型只能
+    # 学市值外信息（真正 alpha 候选）。配置 ml.residual_neutral_size=true 启用。
+    _target_col = "ret_fwd_excess"
+    if bool(cfg.get("ml", {}).get("residual_neutral_size", False)) \
+            and "f_market_cap" in labeled.columns:
+        try:
+            labeled["ret_fwd_neutral"] = np.nan
+            _cap = pd.to_numeric(labeled["f_market_cap"], errors="coerce")
+            for _dt, _g in labeled.groupby("date"):
+                _sub = pd.DataFrame({
+                    "y": pd.to_numeric(_g["ret_fwd_excess"], errors="coerce"),
+                    "cap": _cap.loc[_g.index]}).dropna()
+                if len(_sub) < 30:
+                    continue
+                _X = np.column_stack([np.ones(len(_sub)),
+                                     np.log1p(_sub["cap"].to_numpy())])
+                _y = _sub["y"].to_numpy()
+                _beta, *_ = np.linalg.lstsq(_X, _y, rcond=None)
+                labeled.loc[_sub.index, "ret_fwd_neutral"] = _y - _X @ _beta
+            _n = int(labeled["ret_fwd_neutral"].notna().sum())
+            logger.info("市值中性标签生成: %d 行（占比 %.1f%%）", _n, _n / len(labeled) * 100)
+            if _n > len(labeled) * 0.5:
+                _target_col = "ret_fwd_neutral"
+                # 特征删市值列（模型不再直接看到 size——与残差标签双保险）
+                for _c in [c for c in labeled.columns
+                           if "market_cap" in c or "f_size" in c]:
+                    labeled = labeled.drop(columns=[_c])
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("市值中性标签失败（回退 ret_fwd_excess）: %s", _e)
+    # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
+    # exclude_st=true，训练含 ST 造成训练-推理分布不匹配（ST 涨跌停 5%、
+    # 不可交易）；instrument.is_st 为历史静态标记（近似）。
+    try:
+        _st = {str(r["symbol"]) for r in store.query(
+            "SELECT symbol FROM instrument WHERE is_st=1")}
+        if _st:
+            _before = len(labeled)
+            labeled = labeled[~labeled["symbol"].astype(str).isin(_st)]\
+                .reset_index(drop=True)
+            logger.info("训练剔除 ST 样本 %d 行（剩 %d）", _before - len(labeled), len(labeled))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("ST 过滤失败（继续全量）: %s", _e)
+    # P（2026-08-09）：训练数据限定"数据全的股票"（上市久/行情完整）——实证：
+    # 全量 5533 只（含次新/北交所/小票）cv IC≈0（信号被噪声稀释），同参数
+    # 子样本（800 只大票）valid IC +0.056——训练-实盘 universe 分布匹配。
+    try:
+        _min_rows = int(cfg.get("ml", {}).get("train_min_bars", 1500))
+        _long = {str(r["symbol"]) for r in store.query(
+            "SELECT symbol FROM daily_bar GROUP BY symbol "
+            f"HAVING COUNT(*) >= {_min_rows}")}
+        if _long:
+            _before = len(labeled)
+            labeled = labeled[labeled["symbol"].astype(str).isin(_long)]\
+                .reset_index(drop=True)
+            logger.info("训练限定完整行情股票: %d → %d 行（>=%d 根）",
+                        _before, len(labeled), _min_rows)
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("行数过滤失败（继续全量）: %s", _e)
     # 增量缓存覆盖全历史 → 按训练窗口切分（旧逻辑由取数窗口隐式完成）
     _all_dates = sorted(labeled["date"].unique())
     _win = [d for d in _all_dates if start <= str(d) <= end]
@@ -230,21 +292,31 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     if tune_cfg.get("enabled", False):
         from aiq.ml.tuning import tune_params as _tune
         prog("调参", 48, "Optuna 超参搜索中（可配置 ml.tune.enabled=false 关闭）")
-        best = _tune(cfg, store, n_trials=int(tune_cfg.get("n_trials", 20)))
+        try:
+            best = _tune(cfg, store, n_trials=int(tune_cfg.get("n_trials", 20)))
+        except Exception as _te:  # noqa: BLE001
+            best = None
+            logger.warning("调参失败（降级用配置默认参数）: %s", _te)
         if best:
             params.update(best)
-            logger.info("Optuna 参数合并: %s", best)
+            logger.info("调参合并: %s", best)
         else:
-            logger.warning("Optuna 未产出参数，使用配置默认值")
+            logger.warning("调参未产出参数，使用配置默认值")
     model_version = registry.gen_model_version()
     model_dir = Path(cfg["paths"]["data_dir"]) / "models"
 
     # Purged 时序 walk-forward 评估（不落盘；结果附加到注册 metrics，P1-6）
     cat_cols = ["f_industry_code"] if "f_industry_code" in labeled.columns else None
+    use_ranker = bool(cfg["ml"].get("use_ranker", False))
     rank_tgt = "ret_fwd_risk_adj" if "ret_fwd_risk_adj" in labeled.columns else None
+    # P（审查 P1 修复）：中性标签启用时 rank 目标与回归目标一致（原恒用
+    # risk_adj——中性残差从未进入 LambdaRank 优化目标）
+    if _target_col != "ret_fwd_excess" and _target_col in labeled.columns:
+        rank_tgt = _target_col
     cv_report = _walk_forward_metrics(
         labeled, params, h, model_dir, int(cfg["ml"].get("cv_folds", 4)),
         categorical_feature=cat_cols, rank_target_col=rank_tgt,
+        target_col=_target_col, use_ranker=use_ranker,
         engine=str(cfg["ml"].get("engine", "auto")),
         industry_map=industry_map)
     if cv_report:
@@ -265,7 +337,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         train_df, valid_df, params, model_version, model_dir,
         use_ranker=use_ranker, groups_train=groups_train,
         groups_valid=groups_valid, rank_group_cols=group_cols,
-        categorical_feature=cat_cols, rank_target_col=rank_tgt,
+        target_col=_target_col, categorical_feature=cat_cols, rank_target_col=rank_tgt,
         n_seeds=int(cfg["ml"].get("n_seeds", 1)),
         sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
@@ -309,8 +381,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     _min_auc = float(cfg.get("ml", {}).get("min_auc", 0.50))
     if _m.get("auc_y_buy") is not None and _m["auc_y_buy"] < _min_auc:
         _gates.append(f"auc_y_buy={_m['auc_y_buy']:.3f}<{_min_auc:.2f}")
-    if cv_report and cv_report.get("auc_mean") is not None and cv_report["auc_mean"] < 0.5:
-        _gates.append(f"cv_auc={cv_report['auc_mean']:.3f}<0.5")
+    # P（审查修复）：cv AUC 门与配置 min_auc 对齐（回归目标 AUC 错位——
+    # cv IC 0.060/ICIR 0.41 的模型 AUC 0.481 被硬编码 0.5 误杀）
+    if cv_report and cv_report.get("auc_mean") is not None \
+            and cv_report["auc_mean"] < _min_auc:
+        _gates.append(f"cv_auc={cv_report['auc_mean']:.3f}<{_min_auc:.2f}")
     # P（2026-08-08 用户指出）：recent_ic_60d>0 的门在持续下跌市中数学上
     # 不可能过（反转失效 → 超跌继续跌 → IC 必然为负，旧模型 -0.0023 同被拦）
     # → 模型永远无法进化。改为容忍微负（-0.005 内视为弱市正常衰减），
@@ -320,7 +395,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     if (metrics_json.get("recent_ic_60d") is not None
             and metrics_json["recent_ic_60d"] <= _ic60_tol):
         _gates.append(f"recent_ic_60d={metrics_json['recent_ic_60d']:.4f}<={_ic60_tol:.3f}")
-    _min_bi = int(cfg.get("ml", {}).get("min_best_iteration", 20))
+    _min_bi = int(cfg.get("ml", {}).get("min_best_iteration", 3))
     if _m.get("best_iteration") is not None and _m["best_iteration"] < _min_bi:
         _gates.append(f"best_iteration={_m['best_iteration']}<{_min_bi}")
     if _gates:

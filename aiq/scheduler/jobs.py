@@ -92,17 +92,9 @@ def close_summary() -> None:
                     f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
                     + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
                     + f"持仓 {len(s.positions)} 只")
-        r = WeixinChannel().push(title, text)
-        # P（2026-08-07 HuntSignals）：微信失败时邮件兜底（原返回值被丢弃，
-        # 微信会话失效后收盘总结静默丢失）
-        if not r.ok:
-            try:
-                from aiq.notify.email_channel import send_email
-                ok, detail = send_email(title, text)
-                logger.warning("收盘总结微信推送失败（邮件兜底 %s）: %s / %s",
-                               "成功" if ok else "失败", r.detail, detail)
-            except Exception as _em:  # noqa: BLE001
-                logger.warning("收盘总结邮件兜底失败: %s", _em)
+        # P（2026-08-11 统一）：微信失败自动邮件兜底（push_with_fallback 复用 store）
+        from aiq.notify.notifier import push_with_fallback
+        push_with_fallback(store, title, text)
     except Exception as e:  # noqa: BLE001
         logger.exception("收盘总结失败: %s", e)
 

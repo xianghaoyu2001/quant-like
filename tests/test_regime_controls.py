@@ -290,7 +290,7 @@ def _bars(closes: list[float]) -> pd.DataFrame:
 
 def test_trend_filter_skips_when_low_pass_rate():
     """持续下跌池 → 全市场通过率 <15% → 跳过过滤，全部买入放行（防死锁）。"""
-    from aiq.pipeline.stages import _adaptive_trend_filter
+    from aiq.signals.decision import _adaptive_trend_filter
 
     n = 80
     down = _bars([100.0 - i for i in range(n)])
@@ -304,7 +304,7 @@ def test_trend_filter_skips_when_low_pass_rate():
 
 def test_trend_filter_filters_downtrend_stock():
     """多头市场（通过率高）→ 未站上 MA20/MA60 的个股降级 hold。"""
-    from aiq.pipeline.stages import _adaptive_trend_filter
+    from aiq.signals.decision import _adaptive_trend_filter
 
     n = 80
     up = _bars([100.0 + i for i in range(n)])
@@ -322,7 +322,7 @@ def test_trend_filter_filters_downtrend_stock():
 
 def test_trend_filter_skips_in_bear():
     """regime=bear → 极端行情跳过过滤，全部买入放行（模型信号优先）。"""
-    from aiq.pipeline.stages import _adaptive_trend_filter
+    from aiq.signals.decision import _adaptive_trend_filter
 
     n = 80
     down = _bars([100.0 - i for i in range(n)])
@@ -334,7 +334,7 @@ def test_trend_filter_skips_in_bear():
 
 def test_trend_filter_passes_when_insufficient_data():
     """数据不足（<61 根）→ 跳过该股过滤，不误杀买入。"""
-    from aiq.pipeline.stages import _adaptive_trend_filter
+    from aiq.signals.decision import _adaptive_trend_filter
 
     closes = [100.0 - i for i in range(30)]   # 下跌但数据不足
     recs = [{"symbol": "600001", "action": "buy", "is_candidate": True,

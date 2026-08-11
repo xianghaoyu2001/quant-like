@@ -224,8 +224,9 @@ def latest_cycle() -> str | None:
 @st.cache_data(ttl=60)
 def cycle_signals(cycle_id: str) -> pd.DataFrame:
     rows = store.query(
-        "SELECT symbol, ml_score, news_score, rl_weight, final_score, action, confidence, "
-        "is_candidate FROM signal WHERE cycle_id=? ORDER BY final_score DESC", (cycle_id,))
+        "SELECT symbol, ml_score, raw_score, news_score, rl_weight, final_score, "
+        "action, confidence, is_candidate, reasons FROM signal WHERE cycle_id=? "
+        "ORDER BY final_score DESC", (cycle_id,))
     return pd.DataFrame(rows)
 
 
@@ -430,7 +431,12 @@ with tab_sig:
             trail = max(0.05, 0.10 * (1 - min(max(pnl, 0.0), 0.4)))
             return f"止盈 {peak * (1 - trail):.2f} / 止损 {cost * 0.92:.2f}"
         df["卖出参考"] = df["symbol"].map(_sell_ref)
-        show = df[["显示名", "持仓", "推荐度", "算法分", "LLM分", "RL建议", "现价", "卖出参考", "最终分"]].rename(
+        # P（2026-08-08 A+B）：模型原始分列（加成拖低一目了然）+ 被拒原因列
+        df["模型原始分"] = df["raw_score"].fillna(0).round(3)
+        _reasons = df["reasons"].fillna("")
+        df["原因"] = _reasons.where(_reasons.astype(str) != "", other="—")
+        show = df[["显示名", "持仓", "推荐度", "算法分", "模型原始分", "LLM分", "RL建议",
+                  "现价", "卖出参考", "最终分", "原因"]].rename(
             columns={"显示名": "股票"})
         st.subheader(f"最近周期 {cid}（信号 {len(df)} 条）")
         st.caption("现价 = 腾讯实时行情（30 秒缓存，候选/持仓行）+ 周期快照（其余行）；"
@@ -444,6 +450,8 @@ with tab_sig:
                     "最终分", min_value=0.0, max_value=1.0, format="%.2f"),
                 "算法分": st.column_config.ProgressColumn(
                     "算法分", min_value=0.0, max_value=100.0, format="%.1f"),
+                "模型原始分": st.column_config.NumberColumn(
+                    "模型原始分", format="%.3f"),
                 "LLM分": st.column_config.NumberColumn("LLM分", format="%.1f"),
                 "RL建议": st.column_config.TextColumn("RL建议"),
             })

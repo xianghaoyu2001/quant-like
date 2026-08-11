@@ -34,7 +34,7 @@ from aiq.config import load_config
 from aiq.data.sqlite_store import SqliteStore
 from aiq.ml import registry
 from aiq.ml.walk_forward import predict_walk_forward
-from aiq.signals.aggregator import ACTION_SCORE, combine, rank_normalize
+
 from aiq.signals.risk_rules import holding_risk_sell
 
 logger = logging.getLogger(__name__)
@@ -100,50 +100,80 @@ def load_llm_cache(store: SqliteStore, start: str, end: str,
     return news_scores, agent_by_date
 
 
+def _breadth_by_date(bars_lookup: dict[str, pd.DataFrame | None]) -> dict[str, float]:
+    """预聚合：每日全市场上涨占比（breadth，回测侧无实时快照）。
+
+    一次性遍历全部 bars，返回 {date: 上涨占比}（当日样本 <10 只的日期跳过）。
+    """
+    ups: dict[str, int] = {}
+    tot: dict[str, int] = {}
+    for _s, b in bars_lookup.items():
+        if b is None or b.empty or len(b) < 2:
+            continue
+        b = b.sort_values("trade_date")
+        c = b["close"].astype(float)
+        chg = (c / c.shift(1) - 1.0).dropna()
+        for _d, _v in zip(b["trade_date"].astype(str).iloc[1:], chg):
+            _d = _d[:10]
+            tot[_d] = tot.get(_d, 0) + 1
+            if _v > 0:
+                ups[_d] = ups.get(_d, 0) + 1
+    return {d: ups.get(d, 0) / n for d, n in tot.items() if n >= 10}
+
+
 def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
                          news_scores_by_date: dict, agent_by_date: dict,
                          holdings_by_date: dict[str, set[str]] | None = None,
-                         board_map: dict[str, str] | None = None) -> dict:
-    """按日重建实盘路径信号（combine + 持仓风控），返回 {date: [(symbol, score)]}。
+                         board_map: dict[str, str] | None = None,
+                         index_bars: pd.DataFrame | None = None,
+                         bars_lookup: dict[str, pd.DataFrame | None] | None = None) -> dict:
+    """按日重建实盘路径信号（共享决策链 = 实盘 AggregateStage），返回 {date: [(symbol, score)]}。
 
-    holdings_by_date: {date: set(symbol)} 持仓（上一遍回测演进）；None 时按
-    agent/新闻利空出卖出信号但无持仓兜底。
+    P（2026-08-09 同构重构）：此前直接 combine(g["score"])——无动量加成/超跌
+    过滤/趋势过滤，回测与实盘决策链分叉（整年回测测的不是部署的算法）。
+    现改为 build_decision_chain（aiq.signals.decision），与实盘共享单一来源；
+    回测侧 breadth 从 bars_lookup 预聚合；风控卖出由引擎钩子替代
+    （apply_risk_rules 需要持仓元信息，回放侧无该管道——引擎层实现）。
     """
-    sig = cfg.get("signals", {})
-    w_ml = float(sig.get("w_ml", 0.45))
-    w_news = float(sig.get("w_news", 0.30))
-    w_agent = float(sig.get("w_agent", 0.25))
-    buy_thr = float(sig.get("buy_threshold", 0.65))
-    sell_thr = float(sig.get("sell_threshold", 0.35))
-    dyn_on = bool(sig.get("dynamic_threshold", True))
-    dyn_q = float(sig.get("buy_top_quantile", 0.95))
-    sell_ml_thr = float(sig.get("sell_ml_threshold", 0.25))
+    from aiq.signals.decision import build_decision_chain
     out: dict[str, list[tuple[str, float]]] = {}
+    breadth_by_date = _breadth_by_date(bars_lookup or {}) if bars_lookup else {}
+    if index_bars is not None and not index_bars.empty:
+        index_bars = index_bars.sort_values("trade_date")
     for d, g in features.groupby("date", sort=True):
         dstr = str(d)[:10]
         ml = dict(zip(g["symbol"], g["score"].astype(float)))
         news = news_scores_by_date.get(dstr, {})
         agents = agent_by_date.get(dstr, {})
         holdings = (holdings_by_date or {}).get(dstr, set())
-        # 动态分位阈值（用当日 ML 分近似，弱市兜底候选）
-        dyn_thr = None
-        if dyn_on and len(ml) >= 10:
-            q = float(np.quantile(list(ml.values()), dyn_q))
-            dyn_thr = max(0.5, min(q, 0.9))
-        recs = combine(ml, news, agents, w_ml=w_ml, w_news=w_news, w_agent=w_agent,
-                       buy_threshold=buy_thr, sell_threshold=sell_thr,
-                       holdings=holdings, board_map=board_map,
-                       dynamic_buy_threshold=dyn_thr)
-        # P（2026-08-07 HuntPipeline 对齐实盘）：实盘已于 08-04 删除
-        # holding_risk_sell（"ML 排名垫底"是数学必然，每天必有持仓落入 →
-        # 每天必出卖出，08-03 22 卖实证；卖出仅由 apply_risk_rules 硬规则触发）——
-        # 回放保留该调用会产出实盘永不产生的假卖出（换手/收益系统性失真）。
-        # 注：apply_risk_rules（时间/成本/移动止盈/MA/事件）需持仓元信息
-        # （qty/avg_cost/peak_price），回放侧目前无该管道——引擎层语义差异
-        # 记录为已知限制（HuntPipeline #3，需回测引擎改造）。
+        # as-of 指数切片（regime 判据需当日之前 >=70 根）
+        ib = None
+        if index_bars is not None and not index_bars.empty:
+            ib = index_bars[index_bars["trade_date"].astype(str) <= dstr]
+        # P（审查 P0 修复）：bars_provider 必须按决策日 as-of 切片——整窗帧含
+        # 未来 bar，趋势过滤用窗末收盘/MA 决策 = look-ahead（系统性高估回测）
+        def _asof_bars(syms, _d=dstr):
+            out = {}
+            for s in syms:
+                b = (bars_lookup or {}).get(s)
+                if b is not None and not b.empty:
+                    out[s] = b[b["trade_date"].astype(str) <= _d]
+            return out
+
+        recs, _regime = build_decision_chain(
+            cfg, ml, g, news, agents, holdings, board_map, ib,
+            snapshot=None, store=store, now=dstr, cycle_id=dstr,
+            breadth_override=breadth_by_date.get(dstr),
+            bars_provider=_asof_bars if bars_lookup else None)
         active = [r for r in recs if r["action"] in ("buy", "sell")]
         if active:
-            out[dstr] = [(r["symbol"], r["final_score"]) for r in active]
+            # P（2026-08-10 动态仓位）：regime 仓位系数随信号输出（与实盘
+            # PaperStage 的 position_frac 一致——回测-实盘同构；engine 按
+            # position_frac/基础仓位缩放 target 权重，现金保留）
+            from aiq.signals.regime import regime_params as _rp
+            _pf = float(_rp(cfg, _regime)["position_frac"])
+            out[dstr] = {"recs": [(r["symbol"], r["final_score"]) for r in active],
+                         "position_frac": _pf}
     return out
 
 
@@ -161,7 +191,7 @@ def _holdings_evolve(bt_result, dates: list[str]) -> dict[str, set[str]]:
 
 @exclusive("backtest")
 def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
-                        end: str | None = None, top_k: int = 5,
+                        end: str | None = None, top_k: int | None = None,
                         passes: int = 2, store=None):
     """全链路回放回测（决策路径 = 实盘）。返回 BacktestResult。"""
     from aiq.backtest.engine import run_backtest as bt_engine
@@ -215,11 +245,19 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     for i in range(max(1, passes)):
         prog("信号", 60 + 10 * i, f"重建实盘信号（第 {i + 1} 遍）")
         signals = build_replay_signals(cfg, store, features, news_scores,
-                                       agent_by_date, holdings_by_date, board_map)
+                                       agent_by_date, holdings_by_date, board_map,
+                                       index_bars, bars_by_symbol)
         n_sig_days = len(signals)
-        result = bt_engine(cfg=bt_cfg, signals=signals, bars_lookup=bars_by_symbol,
+        # P（2026-08-10 qlib 式组合）：目标持仓数缺省取 signals.top_k_recommend
+        # （分散 40——候选 40 只、max_drop 5 限换手）
+        _top_k = top_k if top_k is not None else int(
+            (cfg.get("signals") or {}).get("top_k_recommend", 5))
+        # P（审查 P2 修复）：事件卖出接线（news_scores 已 as-of 聚合——实盘
+        # apply_risk_rules 有新闻情绪≤-0.4 强利空卖出，回测缺失则系统性偏乐观）
+        result = bt_engine(cfg=cfg, signals=signals, bars_lookup=bars_by_symbol,
                            benchmark=bars_by_symbol.get(cfg["backtest"]["benchmark"]),
-                           top_k=top_k, run_id=registry.gen_run_id())
+                           top_k=_top_k, run_id=registry.gen_run_id(),
+                           news_by_date=news_scores or None)
         holdings_by_date = _holdings_evolve(result, result.dates)
         logger.info("回放第 %d 遍：%d 个决策日有信号，成交 %d 笔",
                     i + 1, n_sig_days, len(result.trades))

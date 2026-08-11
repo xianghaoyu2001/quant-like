@@ -189,6 +189,11 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         scaler.partial_fit(_sc.iloc[_i:_i + _CHUNK])
     train_x[scaler_cols] = scaler.transform(_sc)
     valid_x[scaler_cols] = scaler.transform(valid_x[scaler_cols])
+    # P（2026-08-09 参照 qlib robust_zscore）：zscore 后 clip ±3——污染/除权
+    # 残留在特征里仍产生 ±30000% 极端值，GBDT 分裂被极端值主导（早停 1-4 棵的
+    # 特征侧根因之一）。qlib 标准：CSZScoreNorm/ZScoreNorm 均 clip [-3,3]。
+    train_x[scaler_cols] = train_x[scaler_cols].clip(-3.0, 3.0)
+    valid_x[scaler_cols] = valid_x[scaler_cols].clip(-3.0, 3.0)
     # 大表内存：float32（特征已 float32，scaler 输出 float64 会翻倍）
     train_x = train_x.astype("float32")
     valid_x = valid_x.astype("float32")
@@ -212,8 +217,14 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         y_train = _grades(train_df)
         y_valid = _grades(valid_df)
     else:
-        y_train = train_df[target_col].astype(float)
-        y_valid = valid_df[target_col].astype(float)
+        # P（2026-08-09 参照 qlib CSZScoreNorm）：回归目标 winsorize ±3σ
+        # （用训练集统计——除权/污染极端标签不扭曲回归损失）
+        y_train = train_df[target_col].astype(float).to_numpy()
+        y_valid = valid_df[target_col].astype(float).to_numpy()
+        _mu = float(np.nanmean(y_train))
+        _sd = float(np.nanstd(y_train)) or 1.0
+        y_train = np.clip(y_train, _mu - 3 * _sd, _mu + 3 * _sd)
+        y_valid = np.clip(y_valid, _mu - 3 * _sd, _mu + 3 * _sd)
 
     # 情绪事件类列缺失=无事件：fill 0（与 dropna_cols 的 1% 阈值配套）
     fillers = {}
@@ -312,25 +323,31 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             model = lgb.LGBMRegressor(
                 n_estimators=n_estimators, objective="regression", verbose=-1,
                 early_stopping_rounds=early_stop, **p)
+        # P（审计 M1）：早停/选模指标改截面 rank IC——NDCG@1 在按
+        # (date,board) 分组、组内 ~1700 只的弱区分下只关心"当日第一名是否
+        # 排对"，纯噪声度量（193622 best_iteration=4 实证）；IC 与优化
+        # 目标同向且可解释。sklearn 包装器 eval_metric callable 签名
+        # (y_true, y_pred)。
+        # P（2026-08-11 用户指出）：回归分支同样必须用 rank_IC 早停——MAE
+        # 在第 1 棵最小（预测逼近均值），best_iteration=1 的"单树模型"是
+        # 指标错位事故（lgb_20260811_005737 实证）；排序目标才是选股用途。
+        def _ic_feval(y_true, y_pred):
+            if len(y_pred) < 20 or np.std(y_pred) < 1e-12:
+                return "rank_ic", 0.0, True
+            _ic, _ = spearmanr(y_pred, y_true)
+            return "rank_ic", float(_ic), True
         if use_ranker:
-            # P（审计 M1）：早停/选模指标改截面 rank IC——NDCG@1 在按
-            # (date,board) 分组、组内 ~1700 只的弱区分下只关心"当日第一名是否
-            # 排对"，纯噪声度量（193622 best_iteration=4 实证）；IC 与优化
-            # 目标同向且可解释。sklearn 包装器 eval_metric callable 签名
-            # (y_true, y_pred)。
-            def _ic_feval(y_true, y_pred):
-                if len(y_pred) < 20 or np.std(y_pred) < 1e-12:
-                    return "rank_ic", 0.0, True
-                _ic, _ = spearmanr(y_pred, y_true)
-                return "rank_ic", float(_ic), True
             model.fit(tl, y_train, group=groups_train,
                       eval_X=vl, eval_y=y_valid, eval_group=[groups_valid],
                       eval_metric=_ic_feval,
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
         else:
             model.fit(tl, y_train, eval_X=vl, eval_y=y_valid,
-                      eval_metric="mae",
+                      eval_metric=_ic_feval,
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+        # P（2026-08-09）：min_best fallback 已移除——实证（161913/153108 整年
+        # 回测 -19.5%~-23.7%）强制多树过拟合训练集（ic_valid 0.010 vs 早停 0.018），
+        # 早停的 best_iteration=验证 IC 最优树数=信号容量，纯早停（min_best=1）。
         return model, model.predict(vl)
 
     models: list = []
@@ -404,8 +421,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "engine": "blend" if xgb_model is not None else (
                          "xgboost" if use_xgb else "lightgbm")}
     # P（2026-08-07 HuntMlFeat）：XGBoost sklearn 属性名是 best_iteration（无
-    # 尾下划线，3.x），LightGBM 是 best_iteration_——原只查 LGB 名导致纯 XGB
-    # 引擎下 min_best_iteration 质量门静默失效（低迭代轮数模型照样注册）
+    # 尾下划线，3.x），LightGBM 是 best_iteration_
     _bi = getattr(models[0], "best_iteration_", None)
     if _bi is None:
         _bi = getattr(models[0], "best_iteration", None)
@@ -575,7 +591,8 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
                        len(missing), ",".join(missing[:10]))
         for _c in missing:
             features[_c] = np.nan
-    x = features[cols].astype("float32")
+    # P（审查 P5 修复）：先副本再补列——不污染调用方帧
+    x = features[cols].copy().astype("float32")
     # P（2026-08-07 HuntMlFeat #3）：推理用 artifact 固化的 industry_map 重算
     # f_industry_code——当期 map 可能已变化（新增行业/改名），编码错位会让
     # 行业特征静默失效（H3 修复的残留风险）。旧 artifact 无 map → 保持输入值。
@@ -595,6 +612,8 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     _sc = rt["scaler_cols"]
     if _sc:
         x[_sc] = scaler.transform(x[_sc]).astype("float32")
+        # P（2026-08-09）：推理侧与训练侧一致的 winsorize（clip ±3）
+        x[_sc] = x[_sc].clip(-3.0, 3.0)
     x = _fill(x, cols, fillers)
 
     n_seeds = rt["n_seeds"]
