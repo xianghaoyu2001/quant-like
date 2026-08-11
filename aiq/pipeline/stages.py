@@ -51,7 +51,7 @@ from aiq.pipeline.auto import is_paused, resolve_intraday_times
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
-                                    holding_risk_sell)
+                                    holding_risk_sell, holdings_rebalance_sell)
 
 logger = logging.getLogger(__name__)
 
@@ -618,6 +618,15 @@ class AggregateStage(Stage):
                     bars_lookup = {}
             recs = apply_risk_rules(recs, meta, bars_lookup, ctx.news_scores,
                                     rules_cfg, ctx.now.date().isoformat())
+            # P（2026-08-11 持仓替换）：实盘补齐回测引擎的 TopkDropout 语义——
+            # 持仓不在 top5 且分低于新买最低分 → 卖（不卖高买低）。此前
+            # holding_risk_sell 未接线，满仓后组合锁死（回测 +30% vs 实盘 0 换手
+            # 的分叉根源）。顺序：风控卖出 → 替换卖出 → 组合上限。
+            _sig = ctx.cfg.get("signals", {})
+            if bool(_sig.get("holdings_rebalance", True)):
+                recs = holdings_rebalance_sell(recs, ctx.predictions,
+                                               holdings_set,
+                                               top_k=int(_sig.get("top_k_recommend", 5)))
             try:
                 ind_map = load_industry_map(ctx.store)
             except Exception:  # noqa: BLE001

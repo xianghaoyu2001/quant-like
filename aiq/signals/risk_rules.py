@@ -150,6 +150,42 @@ def holding_risk_sell(recs: list[dict], holdings: set[str],
     return out
 
 
+def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
+                            holdings: set[str], top_k: int = 5) -> list[dict]:
+    """持仓替换（与回测引擎 TopkDropout 同构——2026-08-11 实盘补缺）。
+
+    回测引擎（backtest.engine）：持仓不在 target(top5) 且分数低于新买最低分
+    → 卖出换入新高分（"不卖高买低"）——这是回测收益的核心来源；实盘此前
+    只有风控卖出（holding_risk_sell 未接线），满仓后组合锁死 0 换手。
+
+    本函数在决策链之后执行：持仓股（未触发风控卖出）若
+    ①不在当日新买候选（top_k）且 ②raw_score < 新买候选最低分 → 转 sell。
+    双条件对齐引擎语义——持仓分数仍高于新候选的保留（不无意义换手）。
+    """
+    if not holdings or not ml_scores:
+        return recs
+    new_buys = [r for r in recs if r["action"] == "buy"]
+    if not new_buys:
+        return recs  # 无新买候选——不主动卖（防空仓漂移）
+    _min_new = min(float(r.get("raw_score") or 0.0) for r in new_buys)
+    buy_syms = {r["symbol"] for r in new_buys}
+    out = list(recs)
+    for r in out:
+        sym = str(r["symbol"]).zfill(6)
+        if sym not in holdings or r["action"] == "sell":
+            continue
+        if sym in buy_syms:
+            continue  # 持仓恰是候选——保留
+        raw = r.get("raw_score")
+        if raw is None or float(raw) >= _min_new:
+            continue  # 持仓分仍高于新买最低分——保留（不卖高买低）
+        r["action"] = "sell"
+        r["confidence"] = min(r.get("confidence", 0.0), 0.4)
+        r["reasons"].append(
+            f"持仓替换：分 {float(raw):.3f} < 新买最低 {_min_new:.3f}，让位新高分")
+    return out
+
+
 def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                            industry_map: dict[str, str] | None,
                            cfg_rules: dict) -> list[dict]:
@@ -181,16 +217,23 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
     # 新买预估名义占比（与 signals.position_frac 同量级，用于同批互查）
     nominal = min(max(0.05, max_ind / 3 if max_ind > 0 else 0.05), 0.2)
 
+    # P（2026-08-11 持仓替换）：本批卖出（风控/替换）释放的名额可被新买占用——
+    # 原实现满仓即拒（实盘锁死 0 换手）。n_sell 由调用方统计 recs 的 sell。
+    n_sell = sum(1 for r in recs if r["action"] == "sell")
+    slots = n_hold + n_sell
+
     out = []
     for r in recs:
         sym = str(r["symbol"]).zfill(6)
         if r["action"] != "buy":
             out.append(r)
             continue
-        if max_pos > 0 and n_hold >= max_pos:
+        if max_pos > 0 and slots >= max_pos:
             r["action"] = "hold"
             r["reasons"].append(f"持仓数已达上限 {max_pos}")
             continue
+        if max_pos > 0:
+            slots += 1
         if max_pos > 0:
             # P（2026-08-05 审计 C12 修复）：批内放行递增——原实现 n_hold 循环外
             # 只算一次，同周期多个候选全部放行（实测 5 旧持仓 + 4 新买 = 9 只
