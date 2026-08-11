@@ -196,10 +196,14 @@ def build_decision_chain(cfg: dict,
         except Exception as _me:  # noqa: BLE001
             logger.warning("动量加成失败（用纯模型分）: %s", _me)
 
+    # P（2026-08-11 A/B）：板块分池归一化开关——board_pool_normalize=true
+    # （默认，现状）：按 main/300/688 分池归一化（防板块垄断，但全市场第 2
+    # 高分可能因板块内第 2 被挤出前 5）；false：全市场单池归一化（纯排名）
+    _pool_bm = board_map if bool(sig.get("board_pool_normalize", True)) else None
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
                    w_ml=w_ml, w_news=w_news, w_agent=w_agent,
                    buy_threshold=buy_thr, sell_threshold=sell_thr,
-                   holdings=holdings_set, board_map=board_map,
+                   holdings=holdings_set, board_map=_pool_bm,
                    dynamic_buy_threshold=dyn_thr,
                    top_k_recommend=int(sig.get("top_k_recommend", 5)),
                    news_clamp=float(sig.get("news_clamp", 0.3)))
