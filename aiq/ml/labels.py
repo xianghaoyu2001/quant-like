@@ -73,7 +73,11 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
     cost_rate: 双边交易成本（佣金+印花税+滑点）从收益中扣除；0 表示不扣。
     P（重写）：前向收益口径由 forward_returns 单点提供，不再在组内循环重复实现。
     """
-    out = features.copy()
+    # P（2026-08-12 OOM 修复）：原地加列——整表 copy（546 万×180 ≈ 3.9GB）使
+    # 训练峰值翻倍（copy + 标签列赋值的 pandas 块合并 _merge_blocks 再分配
+    # 1.3GB，16GB 机器环境竞争时 OOM，实测 040051/调参重训各一次）。本函数
+    # 只新增标签列不改既有列；调用方（train.py）随后 del features——原地安全。
+    out = features
     ret = np.full(len(out), np.nan, dtype=float)
     vol20 = np.full(len(out), np.nan, dtype=float)
 
