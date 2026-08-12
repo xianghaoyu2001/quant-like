@@ -598,7 +598,9 @@ class AggregateStage(Stage):
             cycle_id=ctx.cycle_id,
             bars_provider=(lambda syms: ctx.view.bars_bulk_map(list(syms))
                            if ctx.view is not None else None),
-            rl_advise=(lambda recs: _rl_advise(ctx.cfg, ctx.store, recs, ctx.snapshot)))
+            # P（2026-08-12 RL A/B 结论）：rl_weight 无决策价值且参与有害
+            # （常数输出→等权化，整年回测 -13.7pp）——禁用推理（rl_advise=None）
+            rl_advise=None)
         rp = regime_params(ctx.cfg, ctx.regime)
         recs = ctx.recs
         ctx.rl_weights = {r["symbol"]: r.get("rl_weight", 0.0) for r in recs}

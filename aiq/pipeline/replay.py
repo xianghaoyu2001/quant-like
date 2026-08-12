@@ -126,7 +126,8 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
                          holdings_by_date: dict[str, set[str]] | None = None,
                          board_map: dict[str, str] | None = None,
                          index_bars: pd.DataFrame | None = None,
-                         bars_lookup: dict[str, pd.DataFrame | None] | None = None) -> dict:
+                         bars_lookup: dict[str, pd.DataFrame | None] | None = None,
+                         rl_advise=None) -> dict:
     """按日重建实盘路径信号（共享决策链 = 实盘 AggregateStage），返回 {date: [(symbol, score)]}。
 
     P（2026-08-09 同构重构）：此前直接 combine(g["score"])——无动量加成/超跌
@@ -160,11 +161,20 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
                     out[s] = b[b["trade_date"].astype(str) <= _d]
             return out
 
+        # P（2026-08-12 RL A/B）：回放可选接入 rl_advise（rl_weight 落 recs——
+        # A/B 验证 RL 权重是否有决策价值；None=不计算）
+        _rl = None
+        if rl_advise is not None:
+            try:
+                _rl = lambda recs, _d=dstr: rl_advise(recs, _d)
+            except Exception:  # noqa: BLE001
+                _rl = None
         recs, _regime = build_decision_chain(
             cfg, ml, g, news, agents, holdings, board_map, ib,
             snapshot=None, store=store, now=dstr, cycle_id=dstr,
             breadth_override=breadth_by_date.get(dstr),
-            bars_provider=_asof_bars if bars_lookup else None)
+            bars_provider=_asof_bars if bars_lookup else None,
+            rl_advise=_rl)
         active = [r for r in recs if r["action"] in ("buy", "sell")]
         if active:
             # P（2026-08-10 动态仓位）：regime 仓位系数随信号输出（与实盘

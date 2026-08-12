@@ -74,7 +74,7 @@ llm:
   daily_budget_rmb: 20.0            # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
 
 rl:
-  enabled: true
+  enabled: false                # 2026-08-12 A/B 证实无价值（常数输出等权化 -13.7pp）——禁用
   train_window_years: 2
   max_weight: 0.3                   # 单股最大仓位
   lambda_drawdown: 0.3              # 回撤惩罚（原 1.0——日超额 ~0.002 vs 回撤惩罚 0.05 失衡）

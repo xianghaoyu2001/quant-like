@@ -415,6 +415,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # RL 失败不阻塞 LGB 训练结果（try/except 包裹）。
     try:
         from scripts.train_rl import train_rl_from_store
+        # P（2026-08-12 RL A/B 结论）：rl_weight 无决策价值（常数输出等权化，
+        # 整年回测 -13.7pp）——禁用 RL 顺带重训（省训练时间 + 消除 _mkt_series
+        # 报错噪音）；cfg rl.enabled=false 时同样跳过
+        if not bool(cfg.get("rl", {}).get("enabled", True)):
+            logger.info("RL 已禁用（rl.enabled=false），跳过顺带重训")
+            return v
         prog("RL 重训", 92, "PPO 仓位模型顺带重训")
         # 只用 OOS 评分：模型训练截止日之后 label_h+embargo 个交易日开始（P1-2）
         oos_start = _rl_oos_start(store, end, h)
