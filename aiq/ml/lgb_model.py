@@ -168,6 +168,12 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     train_df = train_df.sort_values(sort_keys).reset_index(drop=True)
     valid_df = valid_df.sort_values(sort_keys).reset_index(drop=True)
     cols = dropna_cols(train_df)
+    # P（2026-08-12 训练 OOM 修复）：先 defrag——碎片化 DataFrame（上游逐列
+    # 赋值）在列子集 astype 时触发 pandas _merge_blocks 大复制（实测 171×282 万
+    # float32 = 1.8GB 分配失败，凌晨 3 次 OOM）。copy 一次性整理列块，
+    # astype 不再反复 consolidate；cat 列 category dtype 经 copy 保留。
+    train_df = train_df.copy()
+    valid_df = valid_df.copy()
     # P：入口强制 float32——上游任一列升成 float64 时，sklearn 会把整表升为
     # float64（420 万行 × 90 列 = 2.8GB 一次分配），大表直接 OOM（8-3 重训事故）
     train_x = train_df[cols].astype("float32")
@@ -552,6 +558,9 @@ def _load_runtime(model_path: str) -> dict:
         "engine": str(art.get("engine", "lightgbm")),
         "xgb_model": xgb_model, "n_seeds": int(art.get("n_seeds", 1) or 1),
         "seed_models": [],
+        # P（2026-08-12 ReviewModelTrain P1）：industry_map 透传——此前 rt
+        # 丢弃该键，predict 的"固化 map 重算"成死代码，行业码静默错位
+        "industry_map": art.get("industry_map"),
         # P（2026-08-07）：类别列元数据（旧 artifact 无 → 空，保持数值行为兼容）
         "cat_cols": list(art.get("cat_cols") or []),
         "cat_categories": art.get("cat_categories") or {},
@@ -581,18 +590,18 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     """
     model_path = str(model_path)
     rt = _load_runtime(model_path)
-    model, cols, scaler, fillers = (rt["model"], rt["cols"], rt["scaler"],
-                                    rt["fillers"])
     missing = [c for c in cols if c not in features.columns]
     if missing:
         # P：缺失列先以 NaN 建列，缩放后按训练填充值补全（HuntMlFeat：填充值
         # 是缩放后空间统计量，先填会被 scaler 二次标准化 → 全行系统偏移）
         logger.warning("模型需要但输入缺失 %d 列（缩放后用训练填充值补全）: %s",
                        len(missing), ",".join(missing[:10]))
-        for _c in missing:
-            features[_c] = np.nan
-    # P（审查 P5 修复）：先副本再补列——不污染调用方帧
-    x = features[cols].copy().astype("float32")
+    # P（2026-08-12 ReviewModelTrain P1）：先副本再补列——此前在调用方帧上
+    # 补 NaN（列污染）；补列必须在 x 副本上进行
+    x = features[cols].copy()
+    for _c in missing:
+        x[_c] = np.nan
+    x = x.astype("float32")
     # P（2026-08-07 HuntMlFeat #3）：推理用 artifact 固化的 industry_map 重算
     # f_industry_code——当期 map 可能已变化（新增行业/改名），编码错位会让
     # 行业特征静默失效（H3 修复的残留风险）。旧 artifact 无 map → 保持输入值。
@@ -630,7 +639,9 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     if rt["seed_models"]:
         for sm in rt["seed_models"]:
             pred = pred + sm.predict(x_cat)
-        pred = pred / n_seeds
+        # P（2026-08-12 ReviewModelTrain P2）：按实际参与平均的模型数除——
+        # 原按 n_seeds 除，seed 文件缺失时全部分数静默缩放（calibrator/阈值失真）
+        pred = pred / (1 + len(rt["seed_models"]))
     # 双引擎集成（blend）：XGBoost 分数与 LightGBM 平均（修复后=真 LGB+XGB）
     xm = rt["xgb_model"]
     _blend_ok = False

@@ -14,6 +14,20 @@ from typing import Any
 
 import yaml
 
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """YAML 加载器：重复键直接报错（SafeLoader 默认静默取后者）。"""
+
+    def construct_mapping(self, node, deep=False):
+        seen: set = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise ValueError(
+                    f"config.yaml 重复键: {key}（yaml 同键静默覆盖——请合并两段）")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
 logger = logging.getLogger(__name__)
 
 if getattr(sys, "frozen", False):
@@ -111,7 +125,9 @@ def load_config() -> dict[str, Any]:
     cfg: dict = _deep_merge(_DEFAULTS, {})  # deep copy defaults
     if CONFIG_PATH.exists():
         with CONFIG_PATH.open(encoding="utf-8") as f:
-            user_cfg = yaml.safe_load(f) or {}
+            # P（2026-08-12 重写）：重复键检测——yaml 同键静默覆盖曾两次
+            # 造成配置段丢失（ml 段、llm/rl/signals 段）——现在直接报错
+            user_cfg = yaml.load(f, Loader=_UniqueKeyLoader) or {}
         cfg = _deep_merge(cfg, user_cfg)
     # P（2026-08-04 审计 Deploy）：schema 默认兜底在 yaml 之上——旧实现 _DEFAULTS
     # 的过时值（rl.lambda_turnover=0.3 vs schema 0.05、backtest.benchmark=000688

@@ -129,6 +129,16 @@ def cmd_train(args) -> int:
 def cmd_backtest(args) -> int:
     from aiq.pipeline.backtest import run_offline_backtest
     cfg = load_config()
+    if getattr(args, "scan", False):
+        # P（2026-08-12 4C）：扫描进 cli（原 D:/ai-quant-data/scan_strategy.py）
+        import json
+        from aiq.data.sqlite_store import SqliteStore
+        from pathlib import Path
+        from aiq.backtest.scan import scan_strategy
+        store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+        results = scan_strategy(store, cfg)
+        print(json.dumps(results, ensure_ascii=False, indent=1))
+        return 0
     result = run_offline_backtest(cfg, start=args.start, end=args.end,
                                   top_k=args.top_k, min_score=args.min_score)
     print("回测完成：")
@@ -323,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--end", default=None)
     p_bt.add_argument("--top-k", type=int, default=5)
     p_bt.add_argument("--min-score", type=float, default=None)
+    p_bt.add_argument("--scan", action="store_true", help="策略参数扫描（牛熊仓位×加权幂次，整年 OOS）")
     p_replay = sub.add_parser("replay", help="全链路回放回测（决策路径=实盘）")
     p_replay.add_argument("--start", default=None)
     p_replay.add_argument("--end", default=None)

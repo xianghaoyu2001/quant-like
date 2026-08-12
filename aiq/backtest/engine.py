@@ -327,24 +327,23 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                         continue
                     peaks[_sym] = max(peaks.get(_sym, 0.0), float(_close))
                     _d = days_held.get(_sym, 0)
-                    _cost = _pos.avg_cost or 0.0
-                    _reasons: list[str] = []
-                    if _cost > 0 and float(_close) < _cost * (1 - _stop_loss):
-                        _reasons.append(f"成本止损({float(_close):.2f}<-{_stop_loss:.0%})")
-                    _pk = peaks.get(_sym, 0.0)
-                    if _pk > 0 and float(_close) < _pk * (1 - _trail):
-                        _reasons.append(f"移动止盈({float(_close):.2f}<-峰值{_pk:.2f}的{_trail:.0%})")
-                    if _d >= _time_stop:
-                        _reasons.append(f"时间止损(持有{_d}日>={_time_stop})")
+                    # P（2026-08-12 Portfolio 层重写）：退出规则单一实现 =
+                    # aiq.portfolio.rules.exit_reasons（此前与实盘
+                    # apply_risk_rules 语义分叉：固定止盈线/无盈利门槛/无买入冷却）
                     _ma20 = _ma_asof(_close_seqs.get(_sym), date, _ma_period)
                     _ma20p = _ma_asof(_close_seqs.get(_sym), date, _ma_period, offset=1)
-                    if (_ma20 and _ma20p and float(_close) < _ma20
-                            and _ma20 >= _ma20p * 0.995):
-                        _reasons.append(f"跌破MA{_ma_period}走平/向上")
+                    _bought_today = buy_dates.get(_sym) == date
+                    _ns = None
                     if news_by_date is not None:
                         _ns = (news_by_date.get(date) or {}).get(_sym)
-                        if _ns is not None and _ns <= _event_thr:
-                            _reasons.append(f"事件利空({_ns:.2f})")
+                    from aiq.portfolio.rules import exit_reasons
+                    _reasons = exit_reasons(
+                        close=float(_close),
+                        avg_cost=float(_pos.avg_cost) if _pos.avg_cost else None,
+                        peak=peaks.get(_sym, 0.0) or None,
+                        days_held=_d, bought_today=_bought_today,
+                        ma20=_ma20, ma20_prev=_ma20p,
+                        news_score=_ns, rules=rr)
                     if _reasons:
                         pending_sells[_sym] = ";".join(_reasons)
         # 待卖清单：次日开盘成交（收盘触发→次日撮合）

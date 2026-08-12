@@ -111,7 +111,10 @@ def test_feature_contract_covers_model_cols(store, synth_bars):
         sentiment_by_date=sentiment, industry_map=industry_map,
         market_state_by_date=market_state, snapshot=snap)
     assert not df.empty
-    missing = [c for c in cols if c not in df.columns]
+    # P（2026-08-12 2A）：f_cs_* 已弃用（R2 零增量移除）——旧模型含 cs 列时
+    # 缺失由 predict 补 NaN 容忍；非 cs 列不得缺失
+    missing = [c for c in cols if c not in df.columns
+               and not (c.startswith("f_cs_f_") or c.startswith("f_cs_ind_"))]
     assert not missing, f"MISSING {len(missing)} 列: {missing}"
 
 
@@ -145,7 +148,7 @@ def test_feature_contract_cached_path_keeps_cs_cols(store, synth_bars, tmp_path)
         sentiment_by_date=sentiment, industry_map=industry_map,
         market_state_by_date=market_state)
     assert not df.empty
-    assert "f_cs_f_breakout_20" in df.columns, "f_cs_* 列被训练路径丢弃（链式断点回归）"
-    assert "f_cs_f_ret_1" in df.columns
-    missing = [c for c in cols if c not in df.columns]
+    # P（2026-08-12 2A）：f_cs_* 已弃用——断言训练/实盘路径列集一致（不含 cs）
+    missing = [c for c in cols if c not in df.columns
+               and not (c.startswith("f_cs_f_") or c.startswith("f_cs_ind_"))]
     assert not missing, f"训练路径 MISSING {len(missing)} 列: {missing}"

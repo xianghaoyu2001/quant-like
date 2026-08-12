@@ -27,15 +27,16 @@ def _df() -> pd.DataFrame:
 def test_industry_cs_columns_generated():
     ind = {"600001": "白酒", "600002": "白酒", "000001": "银行", "000002": "银行"}
     out = _add_industry_cs(_df(), ind)
-    assert "f_cs_ind_pe" in out.columns
+    # P（2026-08-12 2A）：f_cs_ind_* 行业内分位已弃用（R2 零增量）——
+    # 仅 f_industry_code（类别编码）保留
     assert "f_industry_code" in out.columns
-    # P1 内存优化：行业中性化仅对核心 6 列（pe/pb/roe/净利yoy/ret20/ret60）生成
+    assert "f_cs_ind_pe" not in out.columns
     assert "f_cs_ind_ret_5" not in out.columns
-    # 行业内排名（rank(pct=True)：组内 2 值时低者 0.5、高者 1.0）
+    # 行业编码稳定（按 map 全集排序——白酒=0/银行=1）
     row = out[(out["date"] == "2024-01-02") & (out["symbol"] == "600001")]
-    assert float(row["f_cs_ind_pe"].iloc[0]) == 0.5
-    row2 = out[(out["date"] == "2024-01-02") & (out["symbol"] == "600002")]
-    assert float(row2["f_cs_ind_pe"].iloc[0]) == 1.0
+    assert float(row["f_industry_code"].iloc[0]) == 0.0
+    row2 = out[(out["date"] == "2024-01-02") & (out["symbol"] == "000001")]
+    assert float(row2["f_industry_code"].iloc[0]) == 1.0
 
 
 def test_industry_cs_no_map_returns_unchanged():

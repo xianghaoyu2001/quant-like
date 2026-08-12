@@ -87,34 +87,17 @@ def build_decision_chain(cfg: dict,
                          now=None,
                          cycle_id: str = "",
                          breadth_override: float | None = None,
-                         bars_provider=None,
-                         rl_advise=None) -> tuple[list[dict], str]:
+                         bars_provider=None) -> tuple[list[dict], str]:
     """实盘/回测共享决策链。返回 (recs, regime)。
 
     breadth_override: 回测侧无实时快照时由调用方注入当日上涨占比；None 时
     从 snapshot 计算（实盘路径）。
     bars_provider: callable(list[str]) -> dict[str, DataFrame|None]；None 时
     趋势过滤跳过（无行情视图）。
-    rl_advise: callable(recs) -> dict[str, float]（rl_weight）；None 时 rl_weight=0。
     now: 决策时刻（Timestamp 或 'YYYY-MM-DD' 字符串）。
     """
     sig = cfg.get("signals", {})
-    w_ml = float(sig.get("w_ml", 0.45))
-    w_news = float(sig.get("w_news", 0.30))
-    w_agent = float(sig.get("w_agent", 0.25))
-    # P1-2.7 自动校准权重优先（app_state 有记录时覆盖 config 默认）
-    if sig.get("weight_calibrate_auto", True) and store is not None:
-        try:
-            from aiq.signals.calibrate import current_weights
-            cw = current_weights(store)
-            if cw and len(cw) >= 2:
-                w_ml = float(cw.get("ml_score", w_ml))
-                w_news = float(cw.get("news_score", w_news))
-                w_agent = float(cw.get("agent_sig", w_agent))
-                logger.info("采用自动校准权重: ml=%.3f news=%.3f agent=%.3f",
-                            w_ml, w_news, w_agent)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("读取自动校准权重失败（用配置默认）: %s", e)
+    # P（2026-08-12 重写）：否决制——w_* 加权参数与自动校准已删（从未加权）
     buy_thr = float(sig.get("buy_threshold", 0.65))
     sell_thr = float(sig.get("sell_threshold", 0.35))
     if board_map is None:
@@ -167,14 +150,6 @@ def build_decision_chain(cfg: dict,
     logger.info("[%s] regime=%s breadth=%s position_frac=%.2f max_positions=%d trailing=%.2f",
                 cycle_id, regime, f"{breadth:.2f}" if breadth is not None else "-",
                 rp["position_frac"], rp["max_positions"], rp["trailing_stop_pct"])
-    # P1 动态分位阈值：当日 final_score 高于 p(buy_top_quantile) → 候选买入
-    dyn_thr = None
-    if sig.get("dynamic_threshold", True):
-        scores_list = list(ml_scores.values())
-        if scores_list:
-            q = float(np.quantile(scores_list, rp["buy_top_quantile"]))
-            dyn_thr = max(0.5, min(q, 0.9))
-
     # P（2026-08-08 动量加成）：f_momentum_20_60 与模型分 rank 平均，按 regime 取权重。
     _mbw = float(sig.get("momentum_blend_weight", 0.0))
     if regime == "bear":
@@ -188,9 +163,12 @@ def build_decision_chain(cfg: dict,
             _sym = [str(s) for s in features["symbol"]]
             _sc = np.array([ml_scores.get(s, 0.0) for s in _sym], dtype=float)
             _sr = pd.Series(_sc).rank(pct=True).to_numpy()
+            # P（2026-08-12 ReviewPredictPath P2）：NaN 防护——rank 不处理 NaN，
+            # 混合后 ml_scores_adj 含 NaN → combine 退化为插入序任意选股
             _mr = pd.Series(features["f_momentum_20_60"].astype(float))
-            _mr = _mr.rank(pct=True).to_numpy()
-            _adj = (_mbw * _sr + (1.0 - _mbw) * _mr).astype(float)
+            _mr = _mr.rank(pct=True).fillna(0.5).to_numpy()
+            _sr_clean = np.nan_to_num(_sr, nan=0.5)
+            _adj = (_mbw * _sr_clean + (1.0 - _mbw) * _mr).astype(float)
             ml_scores_adj = dict(zip(_sym, _adj))
             logger.info("[%s] 动量加成 regime=%s w=%.1f", cycle_id, regime, _mbw)
         except Exception as _me:  # noqa: BLE001
@@ -201,15 +179,17 @@ def build_decision_chain(cfg: dict,
     # 高分可能因板块内第 2 被挤出前 5）；false：全市场单池归一化（纯排名）
     _pool_bm = board_map if bool(sig.get("board_pool_normalize", True)) else None
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
-                   w_ml=w_ml, w_news=w_news, w_agent=w_agent,
                    buy_threshold=buy_thr, sell_threshold=sell_thr,
                    holdings=holdings_set, board_map=_pool_bm,
-                   dynamic_buy_threshold=dyn_thr,
                    top_k_recommend=int(sig.get("top_k_recommend", 5)),
                    news_clamp=float(sig.get("news_clamp", 0.3)))
-    rl_weights = rl_advise(recs) if rl_advise is not None else {}
-    for r in recs:
-        r["rl_weight"] = rl_weights.get(r["symbol"], 0.0)
+
+    # P（2026-08-12 4B-1）：已持仓股不重复给 buy 信号（不加仓——信号层/推送
+    # 观感干净；holdings_rebalance_sell 的替换比对不受影响）
+    for _r in recs:
+        if _r["action"] == "buy" and _r["symbol"] in holdings_set:
+            _r["action"] = "hold"
+            _r["reasons"].append("已持仓，不加仓")
 
     # ---- P：卖出→买入 24h 冷却 ----
     cooldown_h = float(sig.get("sell_buy_cooldown_hours", 24))
@@ -337,5 +317,16 @@ def build_decision_chain(cfg: dict,
             for r in star_buys[keep:]:
                 r["action"] = "hold"
                 r["reasons"].append(f"科创板候选超上限 {max_star:.0%}，降级观望")
+
+    # P（2026-08-12 4B-2）：低宽度（<50%）平滑建仓——防刷新后弱市激进建满
+    # （实测 3 周期买 8 只超跌）；只保留分最高的前 N 只
+    _max_low = int(sig.get("max_buys_low_breadth", 3))
+    if _max_low > 0 and breadth is not None and breadth < 0.50:
+        _bs = [r for r in recs if r["action"] == "buy"]
+        if len(_bs) > _max_low:
+            _bs.sort(key=lambda r: r["final_score"], reverse=True)
+            for r in _bs[_max_low:]:
+                r["action"] = "hold"
+                r["reasons"].append(f"低宽度建仓平滑：仅保留前 {_max_low} 只")
 
     return recs, regime

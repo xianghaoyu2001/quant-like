@@ -229,7 +229,8 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     out["f_gap_1"] = df["open"].astype(float) / close.shift(1) - 1
 
     # 涨跌停距离（若日线带 limit_up/down）
-    if "limit_up" in df.columns and df["limit_up"].notna().any():
+    if ("limit_up" in df.columns and "limit_down" in df.columns
+            and df["limit_up"].notna().any()):
         lu, ld = df["limit_up"].astype(float), df["limit_down"].astype(float)
         out["f_limit_up_dist"] = close / lu - 1
         out["f_limit_down_dist"] = close / ld - 1

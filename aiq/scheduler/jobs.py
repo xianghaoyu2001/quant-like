@@ -172,18 +172,8 @@ def retrain_check() -> None:
 
 
 def weight_calibrate() -> None:
-    """信号权重自动校准（P1-2.7）：带护栏写入 app_state，聚合层自动采用。"""
-    cfg = load_config()
-    store = _store(cfg)
-    from aiq.signals.calibrate import auto_calibrate
-    try:
-        res = auto_calibrate(store, cfg, days=90, apply=True)
-        if res:
-            logger.info("权重校准完成: 建议 %s", res.get("weights_clamped"))
-        else:
-            logger.info("权重校准：样本不足，跳过")
-    except Exception as e:  # noqa: BLE001
-        logger.exception("权重校准失败: %s", e)
+    """信号权重校准已停用（2026-08-12 否决制——w_* 加权参数已删）。"""
+    logger.info("信号权重校准已停用（否决制——w_* 参数删除）")
 
 
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:

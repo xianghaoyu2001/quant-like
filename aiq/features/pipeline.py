@@ -201,13 +201,9 @@ def _add_industry_cs(df: pd.DataFrame,
     if not industry_map or df.empty or "symbol" not in df.columns:
         return df
     # P（2026-08-07 性能）：去掉 df.copy()（只加列不改原列）
+    # P（2026-08-12 重写 2A）：f_cs_ind_* 行业内分位移除（R2：零增量）——
+    # 仅保留 f_industry_code（行业类别编码，模型最大特征）
     ind = df["symbol"].astype(str).map(industry_map).fillna("未知")
-    for col in _INDUSTRY_NEUTRAL_COLS:
-        if col in df.columns and df[col].nunique() > 1:
-            cs = df.groupby(["date", ind], sort=False)[col].rank(
-                pct=True, na_option="keep")
-            if cs.notna().any():
-                df[f"f_cs_ind_{col[2:]}"] = cs
     # P（2026-08-04 三路审计 H3）：稳定行业编码——旧实现 ind.astype("category")
     # 按"当批股票"动态编号：训练批（全市场）与推理批（universe 子集）行业集合
     # 不同 → 同一行业两条路径 code 错位（XGB 分支当数值列学到的映射在推理时
@@ -462,7 +458,9 @@ def _bulk_one_serial(symbol: str, bars: pd.DataFrame | None,
     return _raw_rows_from_fb(symbol, fb, _fund_lookup(fund), index_map, min_date=min_date)
 
 
-_FEATURE_SRC_FILES = ("pipeline.py", "technical.py", "fundamental.py")
+# P（2026-08-12 ReviewFeatures P2）：incremental.py 的 _drop_polluted/
+# _normalize_bars 直接影响 raw 特征值——清洗/归一化变更必须使缓存失效
+_FEATURE_SRC_FILES = ("pipeline.py", "technical.py", "fundamental.py", "incremental.py")
 
 
 def feature_cache_path(data_dir, data_version: str) -> "Path":
@@ -491,7 +489,11 @@ def _incr_worker_payload(payload: dict) -> list[dict]:
             lookup = _fund_lookup(fund)
             last_date = payload["last"].get(sym)
             if last_date:
-                fb = _tech.features_bulk(bars.tail(payload["min_new"]))
+                # P（2026-08-12 ReviewFeatures P1）：250 日窗口因子
+                # （f_dist_high_250/low_250）需要完整前置——原 tail(min_new)
+                # 截断产生偏差/NaN/永久丢行（数值复现：缺口 100 根时 50-79 行
+                # 与全历史重算分歧）。扩 250 根保证任何追加行窗口完整。
+                fb = _tech.features_bulk(bars.tail(int(payload["min_new"]) + 250))
                 if fb.empty:
                     continue
                 rows = _raw_rows_from_fb(sym, fb, lookup, payload["index_map"])
@@ -588,9 +590,13 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     # P（2026-08-07）：修复链式断点——原实现第二次赋值从 raw 重新开始，
     # _add_cross_sectional 的 f_cs_* 列被静默丢弃（训练 66 列 vs 实盘 111 列）。
     # 审计 R2 的 f_cs_* 移除不在本计划范围（待重训后单独评估），训练列集须与实盘一致。
-    df = _add_cross_sectional(raw)
+    # P（2026-08-12 重写 2A）：f_cs_* 移除——R2 审计已判"树模型可拟合单调
+    # 变换、预分位零增量"（44 列副本）。函数保留仅供历史回放对照。
+    df = raw
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
+    # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
+    # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
@@ -671,6 +677,8 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_cross_sectional(df)
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
+    # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
+    # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）

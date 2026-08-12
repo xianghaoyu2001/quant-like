@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -103,6 +104,11 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
                                  "start": seg_start, "end": prev_dstr})
             cur_ver = m["model_version"]
             cur_path = registry.resolve_model_path(m["path"], data_dir)
+            # P（2026-08-12 ReviewPredictPath P2）：文件缺失 → 显式失败——
+            # 原静默剔除整段信号，回测仍"成功"产出（收益曲线缺段）
+            if not Path(cur_path).is_file():
+                raise RuntimeError(
+                    f"模型 {cur_ver} 文件缺失: {cur_path}（拒绝静默缺段）")
             seg_start = dstr
         prev_dstr = dstr
         try:

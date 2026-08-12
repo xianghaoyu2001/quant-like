@@ -85,7 +85,6 @@ def test_news_negative_only_reasons():
     """新闻分不进 final_score（ML 池内分位唯一决策量），原值保留在 news_score。"""
     recs = combine({"600519": 1.0, "600001": 0.1, "600002": 0.2},
                    news_scores={"600519": -0.9},
-                   w_ml=0.45, w_news=0.3, w_agent=0.25,
                    buy_threshold=0.65, sell_threshold=0.35)
     r = next(x for x in recs if x["symbol"] == "600519")
     assert r["news_score"] == pytest.approx(-0.9, abs=1e-6)  # 原值保留（信息字段）
@@ -98,7 +97,6 @@ def test_news_negative_does_not_force_sell():
     """强利空新闻不驱动 combine 卖出（卖出仅由风控硬规则触发，LLM/ML 隔离）。"""
     recs = combine({"600519": 1.0, "600001": 0.1, "600002": 0.2},
                    news_scores={"600519": -0.9},
-                   w_ml=0.45, w_news=0.3, w_agent=0.25,
                    buy_threshold=0.65, sell_threshold=0.35,
                    holdings={"600519"})
     r = next(x for x in recs if x["symbol"] == "600519")
@@ -205,9 +203,7 @@ def _agg_ctx(store, regime: str, cycle_id: str):
 
     cfg = {
         "signals": {
-            "w_ml": 0.45, "w_news": 0.3, "w_agent": 0.25,
             "buy_threshold": 0.65, "sell_threshold": 0.35,
-            "dynamic_threshold": False, "buy_top_quantile": 0.95,
             "position_frac": 0.05, "max_frac": 0.15,
             "rl_mode": "veto", "weight_calibrate_auto": False,
             "regime": {"bull": {"position_frac": 0.08},

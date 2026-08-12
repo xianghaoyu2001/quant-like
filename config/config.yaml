@@ -73,29 +73,8 @@ llm:
   agent_concurrency: 4              # 智能体/新闻/情绪 并行度（DeepSeek 慢调用，并发提速；429 时调低）
   daily_budget_rmb: 20.0            # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
 
-rl:
-  enabled: false                # 2026-08-12 A/B 证实无价值（常数输出等权化 -13.7pp）——禁用
-  train_window_years: 2
-  max_weight: 0.3                   # 单股最大仓位
-  lambda_drawdown: 0.3              # 回撤惩罚（原 1.0——日超额 ~0.002 vs 回撤惩罚 0.05 失衡）
-  lambda_turnover: 0.0              # 换手惩罚关闭（参照 FinRL：费用已自然惩罚换手——
-                                    # 双罚叠加是 PPO 学会不动的根因 rl_weight 0.0001 实证）
-  lambda_cvar: 0.1                  # CVaR 尾部损失惩罚（原 0.2）
-  lambda_tracking: 0.0              # 跟踪误差惩罚（0=关闭）
-  fee_rate: 0.0013                  # 单边交易费用率（佣金+滑点近似，RL 奖励用）
-  adjust_threshold: 0.05            # 权重差异超过 5% 才出调仓建议
-  seed: 42
-  train_top_n: 20
-  train_timesteps: 300000           # PPO 总步数（GPU 上分钟级，原 6 万步样本太少）
-  oos_min_annual_return: 0.0        # OOS 回放评估门槛（5 seed 中位数）：不达标不覆盖旧模型
-  n_envs: 8                         # 并行环境数（向量化训练，样本多样性）
-  n_steps: 1024                     # 每环境 rollout 步数
-  start_frac: 0.5                   # 训练环境随机起点比例（评估保持从 0 确定性回放）
 
 signals:
-  w_ml: 0.45                        # 信号聚合权重（P1-9 校准脚本可给出建议值）
-  w_news: 0.30
-  w_agent: 0.25
   buy_threshold: 0.65               # 最终分 ≥ 此值 → 买入
   sell_threshold: 0.35              # 最终分 ≤ 此值（且 LLM/新闻负面）→ 卖出
   sell_ml_threshold: 0.25           # 持仓风控：ML 相对分低于此值的持仓股强制卖出建议
@@ -104,11 +83,7 @@ signals:
                                     # （8-3 事故修复：双条件防归一化漂移误杀）
   position_frac: 0.05               # 单只基础建议仓位
   max_frac: 0.15                    # RL 增持后单只预算上限
-  dynamic_threshold: true           # 动态分位阈值（final_score 高于当日分位 → 买入候选）
-  buy_top_quantile: 0.95
-  sell_bottom_quantile: 0.05
   rl_mode: veto                     # veto / blend / ignore（RL 与信号融合策略）
-  weight_calibrate_auto: true       # 月度自动校准信号权重
   # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
   regime:
     bull:
@@ -123,7 +98,8 @@ signals:
       trailing_stop_pct: 0.08       # 止损收紧
       buy_top_quantile: 0.97        # 候选更严
   news_clamp: 0.3                   # 新闻分对最终分贡献 clamp ±0.3（防一票否决满分 ML 分）
-  sell_buy_cooldown_hours: 24       # 卖出→买入冷却（同股 24h 内不反手买）
+  sell_buy_cooldown_hours: 24
+  max_buys_low_breadth: 3              # 低宽度（<50%）每周期最多买入数——平滑建仓       # 卖出→买入冷却（同股 24h 内不反手买）
   trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因，不再需要关闭）
   momentum_blend_weight: 0.0            # A/B 证实冗余（模型已含动量族）——2026-08-11 关闭
   bear_momentum_blend_weight: 0.0

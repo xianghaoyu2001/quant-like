@@ -19,6 +19,16 @@ def rank_normalize(scores: dict[str, float]) -> dict[str, float]:
     """
     if not scores:
         return {}
+    # P（2026-08-12 ReviewPredictPath P2）：去 NaN + 常数守卫——NaN 键在
+    # sorted 比较恒 False（占池名额挤掉真实高分）、常数输入退化为插入序任意
+    # 选股（旧退化模型在回测中每天"任意买入"无告警）
+    _clean = {s2: float(v2) for s2, v2 in scores.items()
+              if v2 is not None and v2 == v2}
+    if len(_clean) < 2:
+        return {s2: 0.5 for s2 in scores}
+    if np.std(list(_clean.values())) < 1e-12:
+        return {s2: 0.5 for s2 in scores}
+    scores = _clean
     arr = np.array(list(scores.values()))
     if np.std(arr) < 1e-12 or len(np.unique(arr)) <= 1:
         return {k: 0.5 for k in scores}
@@ -38,6 +48,16 @@ def _normalize_pool(scores: dict[str, float],
     """
     if not scores:
         return {}
+    # P（2026-08-12 ReviewPredictPath P2）：去 NaN + 常数守卫——NaN 键在
+    # sorted 比较恒 False（占池名额挤掉真实高分）、常数输入退化为插入序任意
+    # 选股（旧退化模型在回测中每天"任意买入"无告警）
+    _clean = {s2: float(v2) for s2, v2 in scores.items()
+              if v2 is not None and v2 == v2}
+    if len(_clean) < 2:
+        return {s2: 0.5 for s2 in scores}
+    if np.std(list(_clean.values())) < 1e-12:
+        return {s2: 0.5 for s2 in scores}
+    scores = _clean
     if board_map:
         out: dict[str, float] = {}
         for b in dict.fromkeys(board_map.values()):
@@ -64,27 +84,19 @@ def _normalize_pool(scores: dict[str, float],
 def combine(ml_scores: dict[str, float],
             news_scores: dict[str, float] | None = None,
             agent_verdicts: dict[str, dict] | None = None,
-            w_ml: float = 0.5, w_news: float = 0.3, w_agent: float = 0.2,
             buy_threshold: float = 0.65, sell_threshold: float = 0.35,
             top_k_recommend: int = 5, min_recommend_score: float = 0.35,
             holdings: set[str] | None = None,
             board_map: dict[str, str] | None = None,
-            dynamic_buy_threshold: float | None = None,
-            require_llm_for_candidate: bool = True,
-            min_raw_score: float = 0.15,
             news_clamp: float = 0.3) -> list[dict]:
-    """（2026-08-04 第一性原理重写）信号融合：final = ML 池内分位（唯一决策量）。
+    """（2026-08-04 第一性原理重写 + 2026-08-12 参数清理）信号融合。
 
-    删除旧实现的三处结构性错误（审计 SignalPipeline R1-R4）：
-    ① news/agent 线性加权——news 已进 ML 特征表（同源三重计数），且 signal 表
-       news 覆盖率仅 0.5%；agent 裁定与 ML 排名系统性负相关（sell 裁定组 raw 分
-       最高 0.374）——加权两份负相关噪声 = 噪声；
-    ② 绝对阈值（buy 0.65/sell 0.35）——量纲不可加（ml 分位 vs news/agent [-1,1]），
-       final 上限 0.79 使阈值结构上难达；
-    ③ 动态分位阈值 + LLM 复核门——模型退化时把噪声摊成 [0,1] 引发"买入潮"
-       （07-31 事故：80 买），LLM 池=买入池耦合使任一层退化归零整条链。
-    news/agent 仅保留为 reasons 信息字段（可解释性），不影响分数与动作。
-    买入 = ML 排名前 top_k_recommend；卖出 = 仅由风控硬规则在 stages 层触发。
+    否决制（明确）：final = ML 池内分位（唯一决策量）——news/agent 只进
+    reasons 信息字段与过滤链否决，不参与加权。
+    删除死参数：w_ml/w_news/w_agent（从未加权——加权制已否决）、
+    dynamic_buy_threshold（从未使用）、require_llm_for_candidate/min_raw_score
+    （仅签名出现）。买入 = ML 排名前 top_k_recommend；
+    卖出 = 仅由风控硬规则在 stages 层触发。
     """
     ml_norm = _normalize_pool(ml_scores, holdings, top_k_recommend, board_map)
     news_scores = news_scores or {}

@@ -37,26 +37,6 @@ def _bars_from_store(store: SqliteStore, symbols: list[str], data_version: str,
     return out
 
 
-def _rl_oos_start(store: SqliteStore, end: str, label_h: int) -> str | None:
-    """RL 评分窗口起点：训练集最后一个含标签交易日（≈end-label_h 交易日）次日。
-
-    forward_returns 需要未来 h 日 → 最后 h 个交易日无标签被 dropna，有效训练截止
-    ≈ end - label_h 交易日；RL 从其后评分（这些特征行模型未参与 fit，无 in-sample
-    泄漏）。旧实现从 end 本身（=MAX(trade_date)）之后找 label_h+embargo 个交易日
-    → 恒无 → RL 顺带重训永死（2026-08-04 审计 H5：RL 3 天未更新）。
-    """
-    dates = [r["trade_date"] for r in store.query(
-        "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date<=? "
-        "ORDER BY trade_date DESC LIMIT ?", (end, label_h + 1))]
-    if len(dates) < label_h + 1:
-        return None
-    cutoff = dates[-1]
-    after = store.query(
-        "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date>? "
-        "ORDER BY trade_date LIMIT ?", (cutoff, label_h))
-    return after[0]["trade_date"] if len(after) >= label_h else None
-
-
 def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           model_dir: Path, folds: int = 4,
                           categorical_feature: list[str] | None = None,
@@ -199,8 +179,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                           cfg["ml"]["label_threshold"], cost_rate=cost_rate)
     # P（2026-08-07 性能 + HuntPipeline 修复）：训练前释放特征大帧（5.9M×109
     # float32 ≈ 2.5GB）——训练峰值由分块 scaler + 后处理原地化控制后，features
-    # 驻留仍是 16GB 机器 OOM 的边际压力。RL 顺带重训在注册后从缓存重载
-    # （见 RL 段），不再直接引用本变量。
+    # 驻留仍是 16GB 机器 OOM 的边际压力。
     del features
     import gc as _gc
     _gc.collect()
@@ -327,7 +306,9 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                          f"IC={cv_report['ic_mean']:.3f}")
 
     # 排序目标：按 (日期, 板块) 分组（LambdaRank，板块内排名避免科创板高波动被压制）
-    use_ranker = cfg["ml"].get("use_ranker", True)
+    # P（2026-08-12 ReviewModelTrain P3）：默认值与 cv 侧统一（False）——
+    # 键缺失时两处不再分叉
+    use_ranker = cfg["ml"].get("use_ranker", False)
     group_cols = ["date", "board"] if "board" in train_df.columns else ["date"]
     groups_train = train_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
     groups_valid = valid_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
@@ -360,7 +341,9 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         rv["_pred"] = lgb_model.predict(artifact.path, rv)
         rdates = sorted(rv["date"].unique())[-60:]
         rv = rv[rv["date"].isin(rdates)]
-        _tgt = "ret_fwd_excess"
+        # P（2026-08-12 ReviewModelTrain P2）：recent_ic 口径与训练目标一致
+        # （原硬编码 ret_fwd_excess——中性标签启用时会误判健康模型）
+        _tgt = _target_col if _target_col in rv.columns else "ret_fwd_excess"
         _ics = []
         for _, g in rv.groupby("date"):
             if len(g) >= 10:
@@ -408,46 +391,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         "trained_at": now().isoformat(),
         "params_json": _json.dumps(params, ensure_ascii=False),
         "metrics_json": _json.dumps(metrics_json, ensure_ascii=False),
-        "train_end_date": end,
+        # P（2026-08-12 ReviewModelTrain P3）：存真实训练截止（与 metrics 一致）——
+        # 原存窗口末值 end，评估回测的模型可用起点被推迟 ~20% 窗口
+        "train_end_date": metrics_json.get("train_end_date", end),
     })
-
-    # 顺带重训 RL（PPO）仓位模型——否则调度器只更新 LightGBM，RL 永不自动更新。
-    # RL 失败不阻塞 LGB 训练结果（try/except 包裹）。
-    try:
-        from scripts.train_rl import train_rl_from_store
-        # P（2026-08-12 RL A/B 结论）：rl_weight 无决策价值（常数输出等权化，
-        # 整年回测 -13.7pp）——禁用 RL 顺带重训（省训练时间 + 消除 _mkt_series
-        # 报错噪音）；cfg rl.enabled=false 时同样跳过
-        if not bool(cfg.get("rl", {}).get("enabled", True)):
-            logger.info("RL 已禁用（rl.enabled=false），跳过顺带重训")
-            return v
-        prog("RL 重训", 92, "PPO 仓位模型顺带重训")
-        # 只用 OOS 评分：模型训练截止日之后 label_h+embargo 个交易日开始（P1-2）
-        oos_start = _rl_oos_start(store, end, h)
-        if oos_start is None:
-            logger.warning("模型训练截止后交易日不足，跳过 RL 顺带重训")
-        else:
-            # P（2026-08-07）：features 训练前已 del 释放内存（2.5GB）——
-            # RL 从缓存重载（命中时仅后处理 ~10 分钟；不走 load_scored_pool
-            # 的无缓存全市场重算，避免 dict 列表 OOM）
-            from aiq.features.pipeline import compute_features_cached as _cfc_rl
-            _rl_feats = _cfc_rl(bars_by_symbol, fund_by_symbol, cache_file,
-                                index_bars=index_bars, industry_map=industry_map,
-                                sentiment_by_date=load_sentiment_by_date(store),
-                                market_state_by_date=market_state,
-                                feature_version="train", workers=_fw or None)
-            rl_path = train_rl_from_store(cfg, store,
-                                          top_n=int(cfg["rl"].get("train_top_n", 20)),
-                                          timesteps=int(cfg["rl"].get("train_timesteps", 300_000)),
-                                          oos_start=oos_start,
-                                          features=_rl_feats, bars_by_symbol=bars_by_symbol,
-                                          index_bars=index_bars)
-            if rl_path:
-                logger.info("RL 模型已顺带重训: %s", rl_path)
-            else:
-                logger.warning("RL 顺带重训跳过（无评分/特征）")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("RL 顺带重训失败（不影响 LGB 结果）: %s", e)
 
     prog("完成", 100, f"训练完成：{model_version}", status="done")
     return model_version

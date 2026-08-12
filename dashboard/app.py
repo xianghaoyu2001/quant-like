@@ -224,7 +224,7 @@ def latest_cycle() -> str | None:
 @st.cache_data(ttl=60)
 def cycle_signals(cycle_id: str) -> pd.DataFrame:
     rows = store.query(
-        "SELECT symbol, ml_score, raw_score, news_score, rl_weight, final_score, "
+        "SELECT symbol, ml_score, raw_score, news_score, final_score, "
         "action, confidence, is_candidate, reasons FROM signal WHERE cycle_id=? "
         # P（2026-08-11）：按真实模型分排序（final_score 是池内归一化——池外
         # 全 0.5 无区分——用户看到\"算法分最高没进 LLM\"的假象）
@@ -355,7 +355,14 @@ with tab_sig:
         df["名称"] = df["symbol"].map(names).fillna("")
         _act = df["action"].map(ACTION_COLOR)
         _cand = (df["action"] == "buy") & (df.get("is_candidate", 0).fillna(0) == 1)
-        df["推荐度"] = _act.where(~_cand, _act + "(候选)") + " " + (
+        # P（2026-08-12 4B-3）：已持仓的 hold 标"持有中"（与观望区分——
+        # 用户曾困惑"持仓股为何显示观望"）
+        _held = {str(r[0]) for r in store.query(
+            "SELECT symbol FROM paper_position WHERE qty>0").fetchall()}
+        _hold_held = (df["action"] == "hold") & df["symbol"].isin(_held)
+        df["推荐度"] = _act.where(~_cand, _act + "(候选)")
+        df["推荐度"] = df["推荐度"].where(~_hold_held, "持有中")
+        df["推荐度"] = df["推荐度"] + " " + (
             df["confidence"] * 100).round(0).astype(int).astype(str) + "%"
         df["算法分"] = (df["ml_score"] * 100).round(1)
         llm_val = (df["symbol"].map(vmap).fillna(df["news_score"].fillna(0)) * 100).round(1)

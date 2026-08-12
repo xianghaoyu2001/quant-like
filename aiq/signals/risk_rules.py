@@ -58,11 +58,7 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
     rules = cfg_rules or {}
     if not rules.get("enabled", True):
         return recs
-    time_stop = int(rules.get("time_stop_days", 15))
-    stop_loss = float(rules.get("stop_loss_pct", 0.08))
-    trailing = float(rules.get("trailing_stop_pct", 0.10))
     ma_period = int(rules.get("ma_stop_period", 20))
-    event_thr = float(rules.get("event_sell_threshold", -0.4))
 
     out: list[dict] = []
     for r in recs:
@@ -75,43 +71,25 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         # （MA20/时间止损），防止"买入 30 分钟后因归一化漂移反手卖"的假信号；
         # 硬性规则（成本止损/事件利空）保留。T+1 本就当日不可卖，冷却主要消噪。
         bought_today = str(meta.get("buy_date") or "")[:10] == str(today)[:10]
-        reasons: list[str] = []
-        # 时间止损：持有过久强制复核（当日买入冷却期内不触发）
         days = compute_hold_days(meta.get("buy_date"), today)
-        if not bought_today and days >= time_stop:
-            reasons.append(f"持有 {days} 交易日强制复核")
-        # 成本止损
         avg_cost = meta.get("avg_cost")
         last = meta.get("last_price") or meta.get("last_close")
-        if avg_cost and last and avg_cost > 0:
-            pnl_pct = last / avg_cost - 1.0
-            if pnl_pct <= -stop_loss:
-                reasons.append(f"跌破成本 {pnl_pct:.1%}（止损线 -{stop_loss:.0%}）")
-        # 移动止盈：峰值回撤
         peak = meta.get("peak_price")
-        if peak and last and peak > 0 and last > avg_cost:
-            pnl_pct2 = last / avg_cost - 1.0
-            # P（2026-08-05 高位抛售）：动态止盈线——盈利越厚越紧（涨 10% 回撤
-            # 10% 才卖=白涨；涨 40% 回撤 5% 就该锁利）。原固定 trailing 在
-            # 高波动市场要么被噪声打掉要么回吐一半（历史 0 次触发）
-            dyn_trail = max(0.05, trailing * (1.0 - min(max(pnl_pct2, 0.0), 0.4)))
-            dd = last / peak - 1.0
-            if dd <= -dyn_trail:
-                reasons.append(f"峰值回撤 {dd:.1%}（动态止盈 -{dyn_trail:.0%}，浮盈 {pnl_pct2:.0%}）")
-        # 技术止损：跌破均线（当日买入冷却 + 最小持有期 2 交易日）
-        # P（2026-08-05）：加趋势方向条件——仅当 MA20 走平或向上时跌破才卖；
-        # 下跌趋势中价格长期在 MA 下方是常态（暴跌反弹股 688307：83→35 后现价
-        # < MA20 是必然），无方向条件的 "现价<MA" 会把抄底持仓误杀（001309 案例）
+        # P（2026-08-12 Portfolio 层重写）：退出规则单一实现 =
+        # aiq.portfolio.rules.exit_reasons（此前与 backtest.engine 风控钩子
+        # 语义分叉 6 处）
+        ma = ma_prev = None
         if not bought_today and days >= 2 and bars_lookup is not None:
             ma = _ma(bars_lookup.get(sym), ma_period)
             ma_prev = _ma(bars_lookup.get(sym), ma_period, offset=1)
-            if ma and last and last < ma and ma_prev is not None \
-                    and ma >= ma_prev * 0.995:
-                reasons.append(f"跌破 MA{ma_period}（{ma:.2f}，均线走平/向上）")
-        # 事件止损：强利空新闻
-        ns = news_scores.get(sym)
-        if ns is not None and ns <= event_thr:
-            reasons.append(f"新闻情绪 {ns:.2f} 强利空")
+        from aiq.portfolio.rules import exit_reasons
+        reasons = exit_reasons(
+            close=float(last) if last else 0.0,
+            avg_cost=float(avg_cost) if avg_cost else None,
+            peak=float(peak) if peak else None,
+            days_held=days, bought_today=bought_today,
+            ma20=ma, ma20_prev=ma_prev,
+            news_score=news_scores.get(sym), rules=rules)
         if not reasons:
             out.append(r)
             continue
@@ -167,7 +145,13 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
     new_buys = [r for r in recs if r["action"] == "buy"]
     if not new_buys:
         return recs  # 无新买候选——不主动卖（防空仓漂移）
-    _min_new = min(float(r.get("raw_score") or 0.0) for r in new_buys)
+    # P（2026-08-12 ReviewPredictPath P1）：去 NaN——min() 对 NaN 顺序相关，
+    # 首元素 NaN 时 _min_new 恒 NaN → 全部持仓被误判"低于新买"→批量清仓
+    _raws = [float(r.get("raw_score") or 0.0) for r in new_buys]
+    _raws = [v for v in _raws if v == v]
+    if not _raws:
+        return recs
+    _min_new = min(_raws)
     buy_syms = {r["symbol"] for r in new_buys}
     out = list(recs)
     for r in out:
