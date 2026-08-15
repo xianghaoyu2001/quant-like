@@ -270,7 +270,8 @@ def main() -> int:
                                      market_state_by_date=market_state,
                                        sentiment_by_date=sentiment_by_date,
                                        industry_map=load_industry_map(store),
-                                       valuation_by_symbol=valuation_by_symbol)
+                                       valuation_by_symbol=valuation_by_symbol,
+                                         include_legacy_cs=True)
     labeled = make_labels(features, bars_by_symbol, H, cfg["ml"]["label_threshold"])
     labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
     if "f_mkt_regime" not in labeled.columns:

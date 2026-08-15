@@ -126,9 +126,17 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
         out["f_obv_slope"] = _obv.diff(5) / vol.replace(0, np.nan)  # OBV 斜率（量价累计）
         out["f_vol_z60"] = (vol - vol.rolling(60, min_periods=20).mean()) \
             / vol.rolling(60, min_periods=20).std().replace(0, np.nan)
-        _vc = pd.concat([close, vol], axis=1).rolling(10, min_periods=6) \
-            .corr().iloc[0::2, 1::2].reset_index(drop=True)
-        out["f_volprice_corr_10"] = _vc.iloc[:, 0]
+        _n = 10
+        _sx = close.rolling(_n, min_periods=6).sum()
+        _sy = vol.rolling(_n, min_periods=6).sum()
+        _sxx = (close * close).rolling(_n, min_periods=6).sum()
+        _syy = (vol * vol).rolling(_n, min_periods=6).sum()
+        _sxy = (close * vol).rolling(_n, min_periods=6).sum()
+        _cov = _n * _sxy - _sx * _sy
+        _den = np.sqrt(((_n * _sxx - _sx * _sx) * (_n * _syy - _sy * _sy)).clip(lower=0))
+        out["f_volprice_corr_10"] = _cov / _den.replace(0, np.nan)
+            
+        
     # 波动形态族
     _r = close.pct_change()
     out["f_skew_20"] = _r.rolling(20, min_periods=10).skew()      # 收益偏度

@@ -37,12 +37,15 @@ def _load_bars(store: SqliteStore, symbols: list[str], dv: str,
 
 def run_offline_backtest(cfg: dict | None = None, model_path: str | None = None,
                          start: str | None = None, end: str | None = None,
-                         top_k: int = 5, min_score: float | None = None):
-    return _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score)
+                         top_k: int = 5, min_score: float | None = None,
+                          allow_future_trained: bool = False):
+    return _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
+                                      allow_future_trained)
 
 
 @exclusive("backtest")
-def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
+def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
+                               allow_future_trained=False):
     from aiq.backtest.engine import run_backtest as bt_engine
 
     from aiq.pipeline.progress import write_progress as _wp
@@ -75,7 +78,7 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
         from aiq.ml.walk_forward import predict_walk_forward
         features, timeline = predict_walk_forward(
             models, store, features, int(cfg["ml"]["label_h"]),
-            cfg["paths"]["data_dir"])
+            cfg["paths"]["data_dir"], allow_future_trained=allow_future_trained)
         prog("预测", 50, f"Walk-forward 预测完成（{len(timeline)} 段模型时间线）")
     else:
         if model_path is None:

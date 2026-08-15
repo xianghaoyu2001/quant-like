@@ -436,6 +436,35 @@ def _neutralize_snapshot_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+
+def _add_legacy_cross_sectional(df: pd.DataFrame,
+                                industry_map: dict[str, str] | None = None) -> pd.DataFrame:
+    """兼容旧模型的特征：生成已弃用的 f_cs_* / f_cs_ind_* 列。
+
+    新训练/实盘不再使用这些列；仅回测/回放需要让 2026-08-12 之前训练的
+    历史模型按训练时口径预测，否则旧模型缺列后只能用训练均值填充。
+    """
+    if df.empty:
+        return df
+    _feats = [c for c in feature_columns(df)
+              if c not in ("f_industry_code", "f_mkt_regime")]
+    _dkey = df["date"].astype(str)
+    _cs_parts = {}
+    for _c in _feats:
+        if _c in df.columns:
+            _cs_parts[f"f_cs_{_c}"] = df.groupby(_dkey)[_c].rank(pct=True)
+    if industry_map:
+        _ind = df["symbol"].astype(str).map(industry_map).fillna("未知")
+        for _c in _INDUSTRY_NEUTRAL_COLS:
+            if _c in df.columns:
+                _legacy_name = _c[2:] if _c.startswith("f_") else _c
+                _cs_parts[f"f_cs_ind_{_legacy_name}"] = (
+                    df.groupby([_dkey, _ind])[_c].rank(pct=True))
+    if _cs_parts:
+        df = pd.concat([df, pd.DataFrame(_cs_parts, index=df.index)], axis=1)
+    return df
+
+
 def _to_float32(df: pd.DataFrame) -> pd.DataFrame:
     """数值列统一转 float32（大表内存减半；symbol/date 等非数值列不动）。"""
     if df.empty:
@@ -670,6 +699,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           market_state_by_date: dict[str, dict] | None = None,
                           snapshot: pd.DataFrame | None = None,
                           min_date: str | None = None,
+                            include_legacy_cs: bool = False,
                           valuation_by_symbol: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
     """批量特征表（唯一实现，P 重写：训练/实盘/回测共用，列集恒一致）。
 
@@ -753,6 +783,8 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
     df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
     df = _neutralize_snapshot_features(df)
+    if include_legacy_cs:
+        df = _add_legacy_cross_sectional(df, industry_map)
     # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
     df = _to_float32(df)
     df.attrs["feature_version"] = feature_version

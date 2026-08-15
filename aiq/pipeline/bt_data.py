@@ -65,7 +65,8 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
                                      industry_map=load_industry_map(store),
                                      sentiment_by_date=sentiment_by_date,
                                      market_state_by_date=market_state,
-                                       valuation_by_symbol=valuation_by_symbol)
+                                       valuation_by_symbol=valuation_by_symbol,
+                                       include_legacy_cs=True)
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")
     features = features[features["date"].astype(str) >= start]

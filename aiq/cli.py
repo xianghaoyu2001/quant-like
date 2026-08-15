@@ -140,7 +140,8 @@ def cmd_backtest(args) -> int:
         print(json.dumps(results, ensure_ascii=False, indent=1))
         return 0
     result = run_offline_backtest(cfg, start=args.start, end=args.end,
-                                  top_k=args.top_k, min_score=args.min_score)
+                                  top_k=args.top_k, min_score=args.min_score,
+                                   allow_future_trained=args.allow_future_trained)
     print("回测完成：")
     for k, v in result.metrics.items():
         print(f"  {k}: {v}")
@@ -332,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--start", default=None)
     p_bt.add_argument("--end", default=None)
     p_bt.add_argument("--top-k", type=int, default=5)
+    p_bt.add_argument("--allow-future-trained", action="store_true",
+                      help="研究评估模式：忽略 trained_at，仅要求 train_end_date 在决策日之前")
     p_bt.add_argument("--min-score", type=float, default=None)
     p_bt.add_argument("--scan", action="store_true", help="策略参数扫描（牛熊仓位×加权幂次，整年 OOS）")
     p_replay = sub.add_parser("replay", help="全链路回放回测（决策路径=实盘）")
