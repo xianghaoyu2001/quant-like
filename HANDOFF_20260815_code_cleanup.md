@@ -1,7 +1,7 @@
 # HANDOFF：2026-08-15 代码清理与 P0 修复交接
 
 > 接收方：下一个接手该项目的 AI / 工程师。
-> 状态：**代码已修改，但尚未在本机执行 pytest / ruff / git / 回测 / 打包部署。**
+> 状态：pytest 全量 **153 passed**；compileall 通过；git 已提交（本地领先 origin 2 commits）。短窗口 backtest/replay smoke test 通过。**尚未执行：生产打包部署、H1 OOS 基线、ruff。**
 > 说明：本次修改由 AI 在只读/文件编辑环境中完成，无法运行命令验证。
 
 ---
