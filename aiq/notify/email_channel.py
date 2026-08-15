@@ -25,6 +25,13 @@ logger = logging.getLogger(__name__)
 
 def send_email(subject: str, text: str, html: str | None = None) -> tuple[bool, str]:
     """发送邮件。返回 (ok, detail)。html 提供时用 HTML 正文（表格等），text 作纯文本回退。"""
+    # P（2026-08-14 修复）：独立进程（aiq push/脚本）直接调本函数时 .env 未加载，
+    # os.environ 读不到 MAIL_* → 邮件兜底静默失效。先确保 .env 已注入。
+    try:
+        from aiq.config import load_env
+        load_env()
+    except Exception:  # noqa: BLE001
+        pass
     host = os.environ.get("MAIL_SMTP_HOST", "smtp.qq.com")
     port = int(os.environ.get("MAIL_SMTP_PORT", "465"))
     user = os.environ.get("MAIL_USER", "").strip()

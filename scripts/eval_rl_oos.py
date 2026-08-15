@@ -27,11 +27,18 @@ def main() -> int:
     parser.add_argument("--top-n", type=int, default=20)
     parser.add_argument("--timesteps", type=int, default=30_000)
     parser.add_argument("--test-ratio", type=float, default=0.3)
+    parser.add_argument("--max-symbols", type=int, default=0,
+                        help="子样本股票数（0=全市场；16GB 内存全市场易 OOM，"
+                             "建议 300~500 验证修复效果）")
     args = parser.parse_args()
 
     cfg = load_config()
     store = SqliteStore(pathlib.Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
-    pool = load_scored_pool(store, cfg)
+    if args.max_symbols > 0:
+        # 子样本：限 symbol 数后传给 load_scored_pool（其内部按 >900 根过滤）
+        pool = load_scored_pool(store, cfg, top_n=args.top_n, _max_symbols=args.max_symbols)
+    else:
+        pool = load_scored_pool(store, cfg, top_n=args.top_n)
     if pool is None:
         print("无可用数据/模型，退出")
         return 1
@@ -47,8 +54,11 @@ def main() -> int:
     from aiq.rl.env import PortfolioEnv
     from aiq.rl.position_adjust import decode_target_weights
     from stable_baselines3 import PPO
+    # P（2026-08-13 签名修复）：env 参数名是 market_ret，归档时 eval 脚本用
+    # market= —— TypeError 导致 RL 收益验证在归档前就无法运行（RL 不可用的
+    # 又一处真实断链，非"无决策价值"）
     env = PortfolioEnv(returns=returns[:split], scores=scores[:split],
-                       market=market[:split], max_weight=cfg["rl"]["max_weight"],
+                       market_ret=market[:split], max_weight=cfg["rl"]["max_weight"],
                        lambda_drawdown=cfg["rl"]["lambda_drawdown"],
                        lambda_turnover=cfg["rl"]["lambda_turnover"],
                        fee_rate=cfg["rl"].get("fee_rate", 0.0013),
@@ -96,17 +106,39 @@ def main() -> int:
         w = decode_target_weights(action, n, max_w)
         return {s: float(w[i + 1]) for i, s in enumerate(syms)}
 
-    # 3. 回测对比（同一 signals/bar 数据）
+    # 3. 回测对比（同一 signals/bar 数据，两组合走同一 target_provider 路径）
     from aiq.backtest.engine import run_backtest
     bt_cfg = cfg["backtest"]
-    signals = {d: [] for d in test_dates}
+    # P（2026-08-13 对比组二次修复）：等权组必须与 RL 组**对称**——旧实现让
+    # 等权组走 engine 的分数加权路径（_top_k_weights + rebalance_threshold=0.05），
+    # top_k=20 时单只权重被摊薄到阈值边缘被过滤 → 0 交易，对比形同虚设。
+    # 正解：等权组也用 target_provider 返回每日 top-n 等权权重，两组合仅
+    # 权重计算方式不同（RL=PPO，等权=1/k），执行路径完全一致。
+    signals = {}
+    for _d in test_dates:
+        _dk = str(_d)[:10] if not isinstance(_d, str) else _d[:10]
+        _ranked = sorted(score_by_date.get(_dk, score_by_date.get(str(_d), {})).items(),
+                         key=lambda kv: kv[1], reverse=True)[:n]
+        signals[_dk] = list(_ranked)
+
+    def eq_provider(date: str, broker):
+        """等权权重：每日 top-n 各 1/k（k=当日实际候选数）。"""
+        _dk = str(date)[:10] if not isinstance(date, str) else date[:10]
+        ranked = sorted(score_by_date.get(_dk, {}).items(),
+                        key=lambda kv: kv[1], reverse=True)[:n]
+        if len(ranked) < 2:
+            return {}
+        w = 1.0 / len(ranked)
+        return {s: w for s, _ in ranked}
+
     bars = pool["bars_by_symbol"]
     idx_rows = store.load_bars(cfg["backtest"].get("benchmark", "000688"),
                                registry.current_data_version())
     bench = pd.DataFrame(idx_rows) if len(idx_rows) else None
     res_rl = run_backtest(bt_cfg, signals, bars, benchmark=bench, top_k=n,
                           target_provider=rl_provider)
-    res_eq = run_backtest(bt_cfg, signals, bars, benchmark=bench, top_k=n)
+    res_eq = run_backtest(bt_cfg, signals, bars, benchmark=bench, top_k=n,
+                          target_provider=eq_provider)
 
     # 4. 输出对比
     def row(name: str, res) -> None:

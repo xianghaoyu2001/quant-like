@@ -49,6 +49,14 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     if len(idx_rows) >= 100:
         index_bars = pd.DataFrame(idx_rows)
         index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
+    valuation_by_symbol: dict[str, pd.DataFrame] = {}
+    try:
+        val_rows = store.load_valuation_many(list(bars_by_symbol.keys()), dv)
+        for sym, rows in val_rows.items():
+            if rows:
+                valuation_by_symbol[sym] = pd.DataFrame(rows)
+    except Exception as e:  # noqa: BLE001
+        log.warning("回测估值数据加载失败（估值特征全 NaN）: %s", e)
     sentiment_by_date = load_sentiment_by_date(store)
     market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
                                       sentiment_by_date=sentiment_by_date)
@@ -56,7 +64,8 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
                                      index_bars=index_bars,
                                      industry_map=load_industry_map(store),
                                      sentiment_by_date=sentiment_by_date,
-                                     market_state_by_date=market_state)
+                                     market_state_by_date=market_state,
+                                       valuation_by_symbol=valuation_by_symbol)
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")
     features = features[features["date"].astype(str) >= start]
@@ -64,4 +73,5 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
         prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
     return {"bars_by_symbol": bars_by_symbol, "fund_by_symbol": fund_by_symbol,
             "index_bars": index_bars, "features": features,
-            "sentiment_by_date": sentiment_by_date, "market_state": market_state}
+            "sentiment_by_date": sentiment_by_date, "market_state": market_state,
+              "valuation_by_symbol": valuation_by_symbol}

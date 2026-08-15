@@ -13,9 +13,9 @@ from aiq.common.timezone import now
 from aiq.common.task_lock import exclusive
 from aiq.config import load_config
 from aiq.data.sqlite_store import SqliteStore
-from aiq.features.pipeline import compute_features_bulk
+
 from aiq.ml import lgb_model, registry
-from aiq.ml.labels import make_labels
+
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +60,10 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
     # 含 benchmark 注入（000300）、指数相对收益列、市场状态列的完整一致性。
     from aiq.pipeline.bt_data import prepare_bt_data
     prep = prepare_bt_data(store, cfg, start, end, dv, tag="bt", prog=prog)
-    bars_by_symbol, fund_by_symbol = prep["bars_by_symbol"], prep["fund_by_symbol"]
-    features, index_bars = prep["features"], prep["index_bars"]
-    labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"], cfg["ml"]["label_threshold"])
-    prog("标签", 40, f"标签生成 {len(labeled)} 行")
+    bars_by_symbol = prep["bars_by_symbol"]
+    features = prep["features"]
+
+
 
     walk_forward = bool(cfg.get("backtest", {}).get("walk_forward", True))
     timeline: list[dict] = []
@@ -93,9 +93,9 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score):
     for d, g in features.groupby("date", sort=True):
         signals[str(d)] = list(zip(g["symbol"], g["score"].astype(float)))
 
-    bt_cfg = cfg["backtest"]
+
     prog("回测", 70, "回测引擎撮合中（逐日回放）")
-    result = bt_engine(cfg=bt_cfg, signals=signals, bars_lookup=bars_by_symbol,
+    result = bt_engine(cfg=cfg, signals=signals, bars_lookup=bars_by_symbol,
                        benchmark=bars_by_symbol.get(cfg["backtest"]["benchmark"]),
                        top_k=top_k, min_score=min_score, run_id=registry.gen_run_id())
     # P：0 信号路径——引擎提前返回空指标；基准收益/牛熊分段仍要报告

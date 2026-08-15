@@ -48,6 +48,7 @@ class LgbParams(BaseModel):
     n_estimators: int = 1000
     n_jobs: int = 8          # 多线程训练（默认单线程是训练慢主因，8 核机器）
     learning_rate: float = 0.05
+    max_depth: int = 6          # 与 config.yaml 一致；缺失会导致 load_app_config() 丢字段
     num_leaves: int = 31
     min_child_samples: int = 20
     feature_fraction: float = 0.8
@@ -139,9 +140,6 @@ class RlConfig(BaseModel):
 
 
 class SignalsConfig(BaseModel):
-    w_ml: float = 0.45
-    w_news: float = 0.30
-    w_agent: float = 0.25
     buy_threshold: float = 0.65
     sell_threshold: float = 0.35
     sell_ml_threshold: float = 0.25
@@ -153,7 +151,6 @@ class SignalsConfig(BaseModel):
     buy_top_quantile: float = 0.95      # final_score 高于当日 p95 → 买入候选
     sell_bottom_quantile: float = 0.05
     rl_mode: Literal["veto", "blend", "ignore"] = "veto"  # RL 与信号融合策略
-    weight_calibrate_auto: bool = True  # 月度自动校准信号权重
     # ---- P：牛熊 regime 参数表与聚合护栏 ----
     regime: dict[str, dict] = Field(default_factory=dict)  # bull/neutral/bear 覆盖
     news_clamp: float = 0.3             # 新闻分对最终分贡献 clamp（防一票否决）
@@ -166,13 +163,9 @@ class SignalsConfig(BaseModel):
     neutral_momentum_blend_weight: float = 0.4  # 中性档：折中
     max_star_frac: float = 0.3          # 科创板候选占比上限
     bear_width_halving: bool = True     # 熊市宽度 <40% 时基础仓位减半
-
-    @model_validator(mode="after")
-    def _weights_sum(self) -> "SignalsConfig":
-        s = self.w_ml + self.w_news + self.w_agent
-        if abs(s - 1.0) > 0.01:
-            raise ValueError(f"信号权重之和应为 1.0，当前 {s:.3f}（w_ml+w_news+w_agent）")
-        return self
+    board_pool_normalize: bool = True   # 板块分池归一化（main/300/688；false=全市场单池）
+    weak_extreme_drawdown: float = -0.25  # 弱市极端超跌候选过滤（f_ret_20 < 此值 → 剔除）
+    max_buys_low_breadth: int = 3       # 低宽度（<50%）每周期最多买入数——平滑建仓
 
 
 class RiskRulesConfig(BaseModel):
@@ -185,6 +178,11 @@ class RiskRulesConfig(BaseModel):
     event_sell_threshold: float = -0.4  # 新闻情绪 ≤ -0.4 → 立即卖出
     max_industry_frac: float = 0.25 # 单行业持仓上限（0 = 不限制）
     max_positions: int = 8          # 持仓数上限
+    # 高位抛售（进攻型退出，P 2026-08-15；默认关，回测验证后开启）
+    sell_high_rsi: bool = False     # RSI(14) 超买抛售（浮盈时）
+    sell_high_rsi_threshold: float = 75.0
+    sell_high_bias: float = 0.0     # 乖离率 |close/MA20-1| 超阈值抛售（0=关）
+    sell_high_mom: bool = False     # 动量衰竭：5日收益<0 且 20日收益>10% 抛售
     circuit_breaker_drawdown: float = 0.10  # 组合峰值回撤 >10% → 减半仓（0=关闭）
 
 
@@ -221,7 +219,6 @@ class ScheduleConfig(BaseModel):
     intraday_times: list[str] = []
     daily_update: str = "15:30"
     retrain_check: str = "sun 20:00"
-    weight_calibrate: str = "sun 06:00"  # 信号权重自动校准
     snapshot_retention_days: int = 5      # 盘中快照保留（最近 N 天全量，更早聚合归档）
 
 

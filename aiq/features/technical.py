@@ -32,6 +32,11 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     out["f_ret_60"] = close.pct_change(60)
     out["f_ret_120"] = close.pct_change(120)
     out["f_momentum_20_60"] = out["f_ret_20"] - out["f_ret_60"]
+    # P（2026-08-13 因子挖掘）：中短动量差 = 近5日动量 − 20日动量（短期加速）。
+    # 实证（research/factor_ic2.py + eval_forward_sel.py）：单因子 IC +0.050、
+    # 前向选择最优组合唯一保留（模型级 IC 0.0682→0.0741，+8.6%）；与现有
+    # f_momentum_20_60（中期-长期）互补，捕捉不同周期动量差。
+    out["f_mom_20_5"] = out["f_ret_5"] - out["f_ret_20"]
 
     # P（2026-08-10 抄 qlib Alpha158）：K 线位置因子（日内结构——实体/影线/
     # 收盘位置，IC 增量候选）——公式逐字照搬 qlib contrib/data/loader.py kbar 段
@@ -56,6 +61,14 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
         _amt60 = _amt.rolling(60, min_periods=20).mean()
         _std60 = _amt.rolling(60, min_periods=20).std()
         out["f_amt_z60"] = (_amt - _amt60) / _std60.replace(0, np.nan)
+        # P（2026-08-13 因子挖掘）：Amihud 非流动性——|日收益|/成交额，5 日对数平滑。
+        # 实证（research/factor_ic.py + eval_ablation.py）：单因子 IC +0.038/正占比 61%，
+        # 模型级消融 IC +15%（0.0597→0.0689），是唯一稳健贡献的新因子；A 股经典
+        # 非流动性溢价。fundamental.market_cap 历史全 NULL 无法市值中性化，此为
+        # 流动性维度代理。树模型可学反向，负 IC 同样有价值。
+        _r1 = close.pct_change(1)
+        _illiq = (_r1.abs() / _amt.replace(0, np.nan)) * 1e8
+        out["f_amihud_5"] = np.log1p(_illiq.rolling(5, min_periods=3).mean())
 
     # P（2026-08-10 因子挖掘——基于衰减分析知识设计变体，非抄公开因子）：
     # ①量比长窗口（volume_ratio_5 稳定有效 0.063——变体 10/20）

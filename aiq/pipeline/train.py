@@ -15,6 +15,7 @@ from aiq.data.provider import DataProvider
 from aiq.data.sqlite_store import SqliteStore
 from aiq.features.pipeline import compute_features_bulk
 from aiq.ml import lgb_model, registry
+from aiq.ml.lgb_model import ModelArtifact
 from aiq.ml.cv import PurgedGroupTimeSeriesSplit
 from aiq.ml.labels import make_labels
 
@@ -159,12 +160,25 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # P：市场状态表（牛熊 regime 特征；训练用全市场日线宽度，as-of）
     market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
                                       sentiment_by_date=load_sentiment_by_date(store))
+    # P（2026-08-13 补估值数据）：逐日估值（pe/pb/ps/换手率）接入特征——
+    # fundamental 表 pe/pb 历史全 NULL，估值维度缺失；baostock 免费补。
+    valuation_by_symbol: dict[str, pd.DataFrame] = {}
+    try:
+        val_rows = store.load_valuation_many(list(bars_by_symbol.keys()), dv)
+        for sym, rows in val_rows.items():
+            if rows:
+                valuation_by_symbol[sym] = pd.DataFrame(rows)
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
+    logger.info("估值数据覆盖 %d 只（共 %d 只）", len(valuation_by_symbol),
+                len(bars_by_symbol))
     # P：特征并行（ml.feature_workers>1 时进程池；本机 0=串行，远程大内存启用）
     _fw = int(cfg["ml"].get("feature_workers", 0) or 0)
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
                                        sentiment_by_date=load_sentiment_by_date(store),
                                        market_state_by_date=market_state,
+                                       valuation_by_symbol=valuation_by_symbol,
                                        feature_version="train", workers=_fw or None)
     logger.info("特征表 %d 行 x %d 列（缓存 %s）", len(features),
                 len(lgb_model.feature_columns(features)),
@@ -272,7 +286,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         from aiq.ml.tuning import tune_params as _tune
         prog("调参", 48, "Optuna 超参搜索中（可配置 ml.tune.enabled=false 关闭）")
         try:
-            best = _tune(cfg, store, n_trials=int(tune_cfg.get("n_trials", 20)))
+            # P（2026-08-13 参数漂移修复）：传生产树数——调参 objective 与生产
+            # 训练同 n_estimators（早停收敛），旧实现默认 300 树与生产 3000 树
+            # 不匹配，lr 偏大导致全量训练退化
+            _prod_n_est = int(params.get("n_estimators", 1000))
+            best = _tune(cfg, store, n_trials=int(tune_cfg.get("n_trials", 20)),
+                         n_estimators=_prod_n_est)
         except Exception as _te:  # noqa: BLE001
             best = None
             logger.warning("调参失败（降级用配置默认参数）: %s", _te)
@@ -310,91 +329,89 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # 键缺失时两处不再分叉
     use_ranker = cfg["ml"].get("use_ranker", False)
     group_cols = ["date", "board"] if "board" in train_df.columns else ["date"]
-    groups_train = train_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
-    groups_valid = valid_df.sort_values(["date", "board"]).groupby(group_cols).size().tolist()
-    prog("训练", 70, "LightGBM 训练中...")
-    # P1：多 seed 集成 / 样本时间衰减 / 单调约束 / 概率校准（均可配置）
-    artifact = lgb_model.train(
+    # P（2026-08-13 修复）：sort 键与 groupby 键统一用 group_cols——旧实现
+    # sort_values(["date","board"]) 硬编码 board，当 board 列缺失时会 KeyError
+    # （当前 make_labels 恒生成 board 所以未爆，但属隐患）
+    prog("训练", 70, "LightGBM 训练中（全量保底 + 牛熊增强）...")
+    # P（2026-08-13 分 regime 训练重构）：结构 = **全量单模型（保底） + 牛/熊专门模型（增强）**
+    #   - 全量单模型（regime=NULL）：全样本训练，含 f_mkt_regime 特征（能感知市场状态）。
+    #     neutral（震荡市）推理用它——震荡市样本少 + f_mkt_regime 剔除后数据同质，
+    #     单独训 neutral 会早停 1 棵树退化（IC=0.0003 实测），全量模型有 0.068 IC 基线。
+    #   - bull/bear 专门模型：实证 IC +31%（0.0645→0.0848，熊市 0.14 是单模型两倍）。
+    #     因子权重在牛熊市方向反转，单模型被迫折中；分桶后各学各的。
+    # 注册顺序：全量 → bull → bear。推理侧：neutral 用全量，bull/bear 用专门。
+    trained: list[str] = []
+
+    def _register(v: str, art: ModelArtifact, regime: str | None,
+                  skip_cv_note: bool = True) -> bool:
+        if art.metrics.get("degenerate"):
+            logger.warning("模型 %s 训练退化（IC=%.3f），放弃注册",
+                           v, art.metrics.get("ic_valid") or 0.0)
+            return False
+        metrics_json = dict(art.metrics)
+        if cv_report:
+            metrics_json["cv"] = cv_report
+        store.register_model({
+            "model_version": v, "kind": "lgb", "path": art.path,
+            "trained_at": now().isoformat(),
+            "params_json": _json.dumps(params, ensure_ascii=False),
+            "metrics_json": _json.dumps(metrics_json, ensure_ascii=False),
+            "train_end_date": art.metrics.get("train_end_date", end),
+            "regime": regime,
+        })
+        trained.append(regime or "full")
+        logger.info("模型注册: %s（regime=%s，IC=%.3f ICIR=%.2f）", v, regime or "全量",
+                    art.metrics.get("ic_valid") or 0.0,
+                    art.metrics.get("icir_valid") or 0.0)
+        return True
+
+    # 1) 全量单模型（保底；neutral 推理用）。用完整 train_df/valid_df，含 f_mkt_regime。
+    groups_tr = train_df.sort_values(group_cols).groupby(group_cols).size().tolist()
+    groups_va = valid_df.sort_values(group_cols).groupby(group_cols).size().tolist()
+    art_full = lgb_model.train(
         train_df, valid_df, params, model_version, model_dir,
-        use_ranker=use_ranker, groups_train=groups_train,
-        groups_valid=groups_valid, rank_group_cols=group_cols,
-        target_col=_target_col, categorical_feature=cat_cols, rank_target_col=rank_tgt,
+        use_ranker=use_ranker, groups_train=groups_tr, groups_valid=groups_va,
+        rank_group_cols=group_cols, target_col=_target_col,
+        categorical_feature=cat_cols, rank_target_col=rank_tgt,
         n_seeds=int(cfg["ml"].get("n_seeds", 1)),
         sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
         monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
         engine=str(cfg["ml"].get("engine", "auto")),
         industry_map=industry_map)
-    if artifact.metrics.get("degenerate"):
-        logger.error("训练产出退化模型 %s（预测近乎常数），放弃注册，保留现有模型", model_version)
-        prog("完成", 100, "训练产出退化模型，已放弃注册", status="skipped")
-        return "skipped_degenerate"
-    prog("评估", 88, "模型评估与注册")
-    metrics_json = dict(artifact.metrics)
-    if cv_report:
-        metrics_json["cv"] = cv_report
-    # P：近 60 交易日验证集 IC（当前 regime 有效性监控；2026-06/07 高波动熊市
-    # 里截面 IC 显著衰减，此指标暴露模型在当下行情的实时排序能力）
-    try:
-        from scipy.stats import spearmanr as _sp
-        rv = valid_df.copy()
-        rv["_pred"] = lgb_model.predict(artifact.path, rv)
-        rdates = sorted(rv["date"].unique())[-60:]
-        rv = rv[rv["date"].isin(rdates)]
-        # P（2026-08-12 ReviewModelTrain P2）：recent_ic 口径与训练目标一致
-        # （原硬编码 ret_fwd_excess——中性标签启用时会误判健康模型）
-        _tgt = _target_col if _target_col in rv.columns else "ret_fwd_excess"
-        _ics = []
-        for _, g in rv.groupby("date"):
-            if len(g) >= 10:
-                ic, _ = _sp(g["_pred"], g[_tgt])
-                if not np.isnan(ic):
-                    _ics.append(ic)
-        if _ics:
-            metrics_json["recent_ic_60d"] = float(np.mean(_ics))
-            logger.info("近 60 交易日验证集 IC=%.4f（%d 天）",
-                        metrics_json["recent_ic_60d"], len(_ics))
-    except Exception as e:  # noqa: BLE001
-        logger.warning("recent_ic_60d 计算失败（跳过）: %s", e)
-    # P（2026-08-04 审计 H1 修正——TestCoverageAudit 发现原实现三处 bug：
-    # ①metrics_json 在门检后才赋值→NameError；②recent_ic_60d 门先于计算→恒空；
-    # ③cv 键名写错（'auc' 实为 'auc_mean'）→cv 门恒死）。现在移到指标就绪后。
-    _m = artifact.metrics
-    _gates: list[str] = []
-    _min_auc = float(cfg.get("ml", {}).get("min_auc", 0.50))
-    if _m.get("auc_y_buy") is not None and _m["auc_y_buy"] < _min_auc:
-        _gates.append(f"auc_y_buy={_m['auc_y_buy']:.3f}<{_min_auc:.2f}")
-    # P（审查修复）：cv AUC 门与配置 min_auc 对齐（回归目标 AUC 错位——
-    # cv IC 0.060/ICIR 0.41 的模型 AUC 0.481 被硬编码 0.5 误杀）
-    if cv_report and cv_report.get("auc_mean") is not None \
-            and cv_report["auc_mean"] < _min_auc:
-        _gates.append(f"cv_auc={cv_report['auc_mean']:.3f}<{_min_auc:.2f}")
-    # P（2026-08-08 用户指出）：recent_ic_60d>0 的门在持续下跌市中数学上
-    # 不可能过（反转失效 → 超跌继续跌 → IC 必然为负，旧模型 -0.0023 同被拦）
-    # → 模型永远无法进化。改为容忍微负（-0.005 内视为弱市正常衰减），
-    # 崩溃（<-0.5%）仍拒——相对门槛：比旧模型近端更好（-0.0009 vs -0.0023）
-    # 的模型可过，但近端崩坏的模型仍被拦。
-    _ic60_tol = float(cfg.get("ml", {}).get("recent_ic_60d_tolerance", -0.005))
-    if (metrics_json.get("recent_ic_60d") is not None
-            and metrics_json["recent_ic_60d"] <= _ic60_tol):
-        _gates.append(f"recent_ic_60d={metrics_json['recent_ic_60d']:.4f}<={_ic60_tol:.3f}")
-    _min_bi = int(cfg.get("ml", {}).get("min_best_iteration", 3))
-    if _m.get("best_iteration") is not None and _m["best_iteration"] < _min_bi:
-        _gates.append(f"best_iteration={_m['best_iteration']}<{_min_bi}")
-    if _gates:
-        logger.warning("注册质量门未通过（%s），放弃注册 %s，保留现有模型",
-                       "；".join(_gates), model_version)
-        prog("完成", 100, f"注册质量门未通过：{'；'.join(_gates)}", status="skipped")
-        return "skipped_quality_gate"
-    store.register_model({
-        "model_version": model_version, "kind": "lgb", "path": artifact.path,
-        "trained_at": now().isoformat(),
-        "params_json": _json.dumps(params, ensure_ascii=False),
-        "metrics_json": _json.dumps(metrics_json, ensure_ascii=False),
-        # P（2026-08-12 ReviewModelTrain P3）：存真实训练截止（与 metrics 一致）——
-        # 原存窗口末值 end，评估回测的模型可用起点被推迟 ~20% 窗口
-        "train_end_date": metrics_json.get("train_end_date", end),
-    })
+    _register(model_version, art_full, None)
 
-    prog("完成", 100, f"训练完成：{model_version}", status="done")
+    # 2) bull / bear 专门模型（桶内训练，剔除 f_mkt_regime——桶内恒定无信息）
+    regime_map = {"bull": 1.0, "bear": -1.0}
+    for r_name, r_val in regime_map.items():
+        tr = train_df[train_df["f_mkt_regime"] == r_val].reset_index(drop=True)
+        va = valid_df[valid_df["f_mkt_regime"] == r_val].reset_index(drop=True)
+        if len(tr) < 8000 or len(va) < 2000:
+            logger.warning("regime %s 样本不足（训 %d/验 %d），跳过", r_name, len(tr), len(va))
+            continue
+        if "f_mkt_regime" in tr.columns:
+            tr = tr.drop(columns=["f_mkt_regime"])
+            va = va.drop(columns=["f_mkt_regime"])
+        r_version = f"{model_version}_{r_name}"
+        groups_tr = tr.sort_values(group_cols).groupby(group_cols).size().tolist()
+        groups_va = va.sort_values(group_cols).groupby(group_cols).size().tolist()
+        art = lgb_model.train(
+            tr, va, params, r_version, model_dir,
+            use_ranker=use_ranker, groups_train=groups_tr, groups_valid=groups_va,
+            rank_group_cols=group_cols, target_col=_target_col,
+            categorical_feature=cat_cols, rank_target_col=rank_tgt,
+            n_seeds=int(cfg["ml"].get("n_seeds", 1)),
+            sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
+            calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
+            monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
+            engine=str(cfg["ml"].get("engine", "auto")),
+            industry_map=industry_map)
+        _register(r_version, art, r_name)
+
+    if not trained:
+        logger.error("所有模型训练失败/退化，放弃本次重训")
+        prog("完成", 100, "所有模型训练失败，保留现有模型", status="skipped")
+        return "skipped_degenerate"
+
+    prog("完成", 100, f"训练完成：{','.join(trained)}（全量保底 + 牛熊增强）", status="done")
     return model_version

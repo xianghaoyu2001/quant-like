@@ -53,7 +53,7 @@ from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holding_risk_sell, holdings_rebalance_sell)
 
-from aiq.pipeline.stages._shared import Stage
+from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +85,23 @@ class FeatureStage(Stage):
         market_state = build_market_state(
             view.market_index("000300"), sentiment_by_date=sentiment,
             snapshot=ctx.snapshot, asof_date=ctx.now.date().isoformat())
+        # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
+        # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
+        valuation_by_symbol: dict[str, pd.DataFrame] = {}
+        try:
+            _val = ctx.store.load_valuation_many(
+                list(ctx.universe), registry.current_data_version())
+            for _sym, _rows in _val.items():
+                if _rows:
+                    valuation_by_symbol[_sym] = pd.DataFrame(_rows)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
         features = compute_features(getattr(ctx, "asof", ctx.now), view, ctx.universe,
                                     feature_version,
                                     sentiment_by_date=sentiment,
                                     industry_map=load_industry_map(ctx.store),
-                                    market_state_by_date=market_state)
+                                    market_state_by_date=market_state,
+                                    valuation_by_symbol=valuation_by_symbol)
         if features is None or features.empty:
             raise CycleFatal("特征计算为空")
         ctx.features = features

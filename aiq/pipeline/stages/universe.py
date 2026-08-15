@@ -53,7 +53,7 @@ from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holding_risk_sell, holdings_rebalance_sell)
 
-from aiq.pipeline.stages._shared import Stage
+from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
 logger = logging.getLogger(__name__)
 

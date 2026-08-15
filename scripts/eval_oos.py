@@ -53,13 +53,30 @@ def main() -> int:
             "SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
         if not f.empty:
             fund_by_symbol[sym] = f
+    from aiq.features.pipeline import load_sentiment_by_date
+    sentiment_by_date = load_sentiment_by_date(store)
+    valuation_by_symbol: dict[str, pd.DataFrame] = {}
+    try:
+        for _sym, _rows in store.load_valuation_many(list(bars_by_symbol.keys()), dv).items():
+            if _rows:
+                valuation_by_symbol[_sym] = pd.DataFrame(_rows)
+    except Exception as _e:  # noqa: BLE001
+        print(f"估值加载失败（估值特征全 NaN）: {_e}")
 
     idx_rows = store.load_bars("000300", dv)
     index_bars = pd.DataFrame(idx_rows) if len(idx_rows) > 100 else None
     if index_bars is not None:
         index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
+    from aiq.data.industry import load_industry_map
+    from aiq.features.pipeline import build_market_state
+    market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
+                                      sentiment_by_date=sentiment_by_date)
     print("构建特征表...")
-    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "oos", index_bars=index_bars)
+    features = compute_features_bulk(bars_by_symbol, fund_by_symbol, "oos", index_bars=index_bars,
+                                     sentiment_by_date=sentiment_by_date,
+                                     industry_map=load_industry_map(store),
+                                     market_state_by_date=market_state,
+                                     valuation_by_symbol=valuation_by_symbol)
     labeled = make_labels(features, bars_by_symbol, h, cfg["ml"]["label_threshold"])
     labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
     dates = sorted(labeled["date"].unique())
@@ -85,7 +102,7 @@ def main() -> int:
             continue
         train_df = labeled[labeled["date"].isin(train_dates)]
         oos_df = labeled[labeled["date"].isin(oos_dates)]
-        cols = lgb_model._dropna_cols(train_df)
+        cols = lgb_model.dropna_cols(train_df)
         # 与生产一致（Codex P1）：LGBMRanker，按 (date, board) 分组，组内超额收益百分位 0-4 级
         import lightgbm as lgb
         from sklearn.preprocessing import StandardScaler

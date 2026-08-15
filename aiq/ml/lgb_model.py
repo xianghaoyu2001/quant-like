@@ -165,15 +165,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     # 否则 LambdaRank 分组错位（audit HIGH bug：features 按 symbol 循环生成，
     # 而 groups 按 date 排序，行序不一致导致分组错误）
     sort_keys = [c for c in rank_group_cols if c in train_df.columns]
+    # P（2026-08-12 训练 OOM 修复）：defrag 在 sort 之前——碎片化帧（make_labels
+    # 逐列 insert）的 sort_values 本身触发 _consolidate_inplace（实测 69 万×186
+    # 的 492MB vstack 失败）。copy 一次性整理列块，sort/astype 不再反复
+    # consolidate；cat 列 category dtype 经 copy 保留。
+    train_df = train_df.copy()
+    valid_df = valid_df.copy()
+    # 统一按 (日期[,板块]) 排序：X 行序必须与 groups（按相同键分组的组大小）一致，
+    # 否则 LambdaRank 分组错位（audit HIGH bug：features 按 symbol 循环生成，
+    # 而 groups 按 date 排序，行序不一致导致分组错误）
     train_df = train_df.sort_values(sort_keys).reset_index(drop=True)
     valid_df = valid_df.sort_values(sort_keys).reset_index(drop=True)
     cols = dropna_cols(train_df)
-    # P（2026-08-12 训练 OOM 修复）：先 defrag——碎片化 DataFrame（上游逐列
-    # 赋值）在列子集 astype 时触发 pandas _merge_blocks 大复制（实测 171×282 万
-    # float32 = 1.8GB 分配失败，凌晨 3 次 OOM）。copy 一次性整理列块，
-    # astype 不再反复 consolidate；cat 列 category dtype 经 copy 保留。
-    train_df = train_df.copy()
-    valid_df = valid_df.copy()
     # P：入口强制 float32——上游任一列升成 float64 时，sklearn 会把整表升为
     # float64（420 万行 × 90 列 = 2.8GB 一次分配），大表直接 OOM（8-3 重训事故）
     train_x = train_df[cols].astype("float32")
@@ -590,18 +593,24 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     """
     model_path = str(model_path)
     rt = _load_runtime(model_path)
+    # P（2026-08-13 架构重写修复 P0）：predict 曾直接引用 cols/scaler/fillers/model
+    # 四个名字，但从未定义（它们只在 _load_runtime 返回的 rt 字典里）——每次推理
+    # 都抛 NameError，ML 全链路在服务端即死（训练可跑、周期/回测/回放/评估全挂）。
+    # 统一从 rt 解包，与 _load_runtime 的返回结构一一对应，根治而非打补丁。
+    cols = rt["cols"]
+    scaler = rt["scaler"]
+    fillers = rt["fillers"]
+    model = rt["model"]
     missing = [c for c in cols if c not in features.columns]
     if missing:
         # P：缺失列先以 NaN 建列，缩放后按训练填充值补全（HuntMlFeat：填充值
         # 是缩放后空间统计量，先填会被 scaler 二次标准化 → 全行系统偏移）
         logger.warning("模型需要但输入缺失 %d 列（缩放后用训练填充值补全）: %s",
                        len(missing), ",".join(missing[:10]))
-    # P（2026-08-12 ReviewModelTrain P1）：先副本再补列——此前在调用方帧上
-    # 补 NaN（列污染）；补列必须在 x 副本上进行
-    x = features[cols].copy()
-    for _c in missing:
-        x[_c] = np.nan
-    x = x.astype("float32")
+    # P（2026-08-13 修复）：reindex 一次性按训练列序选列、缺失列补 NaN——
+    # 旧实现 features[cols].copy() 在存在缺失列时先抛 KeyError（"补列"循环
+    # 在其后、从未真正生效），缺列容错名存实亡；reindex 语义正确且不污染调用方帧。
+    x = features.reindex(columns=cols).astype("float32")
     # P（2026-08-07 HuntMlFeat #3）：推理用 artifact 固化的 industry_map 重算
     # f_industry_code——当期 map 可能已变化（新增行业/改名），编码错位会让
     # 行业特征静默失效（H3 修复的残留风险）。旧 artifact 无 map → 保持输入值。

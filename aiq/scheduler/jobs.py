@@ -171,11 +171,6 @@ def retrain_check() -> None:
         logger.exception("自训练失败: %s", e)
 
 
-def weight_calibrate() -> None:
-    """信号权重校准已停用（2026-08-12 否决制——w_* 加权参数已删）。"""
-    logger.info("信号权重校准已停用（否决制——w_* 参数删除）")
-
-
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     """APScheduler 版作业表（dev 用；spec 唯一来源 = scheduler/specs.py，
     与 exe 的 SimpleScheduler 共享同一清单，P）。"""
@@ -208,9 +203,4 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
             sched.add_job(retrain_check, CronTrigger(day_of_week=day,
                                                      hour=hh, minute=mm),
                           id=sp.job_id, executor="train")
-        else:  # weight_calibrate
-            day, hh, mm = _parse_retrain_time(sp.spec)
-            sched.add_job(weight_calibrate, CronTrigger(day_of_week=day,
-                                                        hour=hh, minute=mm),
-                          id=sp.job_id)
     return sched

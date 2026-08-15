@@ -37,7 +37,7 @@ ml:
   monotone_caps: false              # 关闭验证（弱信号先验效果差嫌疑——回测对比）
   calibrate_prob: false             # 关闭验证（验证集双重使用——回测对比）
   engine: lightgbm                  # 单引擎（用户决定：XGB 不要——qlib 基准 LGB>=XGB，省训练时间）
-  ensemble: ["lgb_20260804_193622", "lgb_20260808_123134", "lgb_20260811_014916"]  # +新（171列新特征——三模型 rank 平均）  # 实盘周期多模型 rank-平均（旧=整体稳，新=近端强，下跌市实证更优）；空=单模型
+  ensemble: []                    # 空=使用最新分 regime 模型（旧三模型 ensemble 已停用）
   tune:
     enabled: false                  # 搜索已完成（最优参数已写入 lgb_params）
     n_trials: 40
@@ -67,37 +67,42 @@ llm:
   json_mode: true
   tokens_per_cjk_char: 0.6          # 中文 token 估算系数
   analysis_top_n: 20                # 每轮 LLM 深度分析候选数（含持仓）
-  ensure_top_k: 5                   # 最终分前 N 名强制进 LLM 池（防模型退化时池错位）
+  
   deep_dive_top_n: 5                # 完整 5 角色链股票数（其余候选单次组合经理裁定，P2-6 省钱）
   analyze_holdings: true            # 是否每轮分析当前持仓股
   agent_concurrency: 4              # 智能体/新闻/情绪 并行度（DeepSeek 慢调用，并发提速；429 时调低）
   daily_budget_rmb: 20.0            # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
 
+# RL（PPO 仓位建议）——2026-08-13 恢复代码后 A/B 复验：OOS 回测 RL 58.6% vs
+# 等权 top-k 71.2%（-12.7pp，夏普 0.73 vs 0.96），确认无决策价值，维持禁用。
+rl:
+  enabled: false                    # false=不训练/不加载 PPO（代码已修复可用，可随时开启复验）
+
 
 signals:
-  buy_threshold: 0.65               # 最终分 ≥ 此值 → 买入
-  sell_threshold: 0.35              # 最终分 ≤ 此值（且 LLM/新闻负面）→ 卖出
-  sell_ml_threshold: 0.25           # 持仓风控：ML 相对分低于此值的持仓股强制卖出建议
-  raw_threshold_quantile: 0.3        # raw 守卫分布分位（2026-08-04 根治）
-  sell_ml_raw_threshold: -0.45      # 持仓风控绝对分守卫（2026-08-04 修复：新模型未校准输出 median≈-0.5，0.15 落在 99.2 分位导致恒卖）
-                                    # （8-3 事故修复：双条件防归一化漂移误杀）
+  
+  
+  
+  
+  
+                                    
   position_frac: 0.05               # 单只基础建议仓位
   max_frac: 0.15                    # RL 增持后单只预算上限
-  rl_mode: veto                     # veto / blend / ignore（RL 与信号融合策略）
+  
   # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
   regime:
     bull:
       position_frac: 0.08           # 牛市放大基础仓位
       max_positions: 10             # 持仓数上限放宽
       trailing_stop_pct: 0.15       # 移动止盈放宽（让利润奔跑）
-      buy_top_quantile: 0.90        # 候选分位放宽（更多候选）
+      
     neutral: {}
     bear:
       position_frac: 0.03           # 熊市缩仓
       max_positions: 6
       trailing_stop_pct: 0.08       # 止损收紧
-      buy_top_quantile: 0.97        # 候选更严
-  news_clamp: 0.3                   # 新闻分对最终分贡献 clamp ±0.3（防一票否决满分 ML 分）
+      
+  
   sell_buy_cooldown_hours: 24
   max_buys_low_breadth: 3              # 低宽度（<50%）每周期最多买入数——平滑建仓       # 卖出→买入冷却（同股 24h 内不反手买）
   trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因，不再需要关闭）
@@ -141,7 +146,6 @@ schedule:
   intraday_times: []                # 显式周期时间（可选，优先级高于间隔）
   daily_update: "15:30"
   retrain_check: "sun 20:00"
-  weight_calibrate: "sun 06:00"     # 信号权重自动校准时间
   snapshot_retention_days: 5        # 盘中快照保留（更早的按日聚合归档）
 
 risk_rules:
@@ -154,6 +158,12 @@ risk_rules:
   max_industry_frac: 0.25           # 单行业持仓上限（按市值占比，0=不限制）
   max_positions: 8                  # 持仓数上限
   circuit_breaker_drawdown: 0.0      # 已关闭（08-08 用户决定：08-06 恢复 artifact 污染峰值基准）；恢复设 0.10
+  # ---- 高位抛售（进攻型退出，P 2026-08-15；默认关，需回测验证后开启）----
+  # 只在浮盈时触发（避开"亏损割肉后追高"反向暴露）；当日买入冷却。
+  sell_high_rsi: false              # RSI(14) 超买抛售（浮盈时）
+  sell_high_rsi_threshold: 75
+  sell_high_bias: 0.0               # 乖离率 |close/MA20-1| 超阈值抛售（0=关；建议 0.18）
+  sell_high_mom: false              # 动量衰竭：5日收益<0 且 20日收益>10% 抛售
 
 logging:
   level: INFO

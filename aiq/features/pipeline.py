@@ -145,39 +145,6 @@ def _add_relative(row: dict, date: str, index_map: dict[str, dict[str, float]]) 
             row[f"f_rel_ret_{n}"] = row[k] - idx[ik]
 
 
-def _add_cross_sectional(df: pd.DataFrame) -> pd.DataFrame:
-    """横截面分位特征：每个特征按日分组做 rank(pct=True)。
-
-    注意（2026-08-04 第一性原理审计 FeatureAlgo R2）：本族 f_cs_* 是另一组
-    特征的秩副本——树模型可拟合任意单调变换，预分位几乎零增量信息，
-    却把特征数翻倍（90 列 ≈ 44 列副本）。**已从特征管线移除**（调用点删除），
-    保留函数仅供历史回放/对照。真横截面特征（市值 log/PB/行业相对动量）
-    待下一阶段以 PIT 口径单独设计。
-    """
-    if df.empty:
-        return df
-    # P（2026-08-07 性能）：不 copy + **批量 assign**——逐列原地赋值 44 次会
-    # 造成 DataFrame 碎片化（fragmented），后续每次 groupby/rank 都触发全表
-    # consolidate（5.9M 行反复复制，后处理 10 分钟 → 70+ 分钟实测回退）。
-    # 收集后一次性 assign：单次复制、帧保持 consolidated。
-    feats = feature_columns(df)
-    if not feats:
-        return df
-    new_cols: dict[str, pd.Series] = {}
-    for col in feats:
-        n_unique = df[col].nunique()
-        if n_unique <= 1:
-            continue
-        grouped = df.groupby("date", sort=True)[col]
-        cs = grouped.rank(pct=True, na_option="keep")
-        if cs.isna().all():
-            continue
-        new_cols[f"f_cs_{col}"] = cs.astype("float32")
-    if new_cols:
-        df = df.assign(**new_cols)
-    return df
-
-
 def _add_board_flags(df: pd.DataFrame) -> pd.DataFrame:
     """板块指示特征：科创板(688/689)/创业板(300/301/302)/主板，供模型学习板块差异。
 
@@ -195,7 +162,7 @@ def _add_industry_cs(df: pd.DataFrame,
                      industry_map: dict[str, str] | None = None) -> pd.DataFrame:
     """行业内截面分位特征（P1-7）：按 (date, industry) 分组对关键特征做 rank(pct)。
 
-    行业为静态分类（无未来信息），分组与 _add_cross_sectional 同款 as-of 纪律；
+    行业为静态分类（无未来信息），分组按 as-of 纪律；
     无行业映射时不生成列，行为与旧版一致。另输出 f_industry_code 供 LGB categorical。
     """
     if not industry_map or df.empty or "symbol" not in df.columns:
@@ -269,7 +236,59 @@ def _add_snapshot_features(df: pd.DataFrame,
     return df
 
 
-_MKT_STATE_KEYS = ("ret20", "vol20", "breadth", "zt_count", "dispersion")
+def _add_valuation(df: pd.DataFrame,
+                   valuation_by_symbol: dict[str, pd.DataFrame] | None) -> pd.DataFrame:
+    """逐日估值特征（统一生成；无数据 → NaN）。
+
+    P（2026-08-13 补数据）：fundamental 表 pe/pb/market_cap 历史全 NULL，估值维度
+    缺失；baostock 提供逐日 peTTM/pbMRQ/psTTM/换手率。实证（research/eval_valuation.py）：
+    pb_mrq 低市净率价值效应单因子 IC -0.032、模型级 +5% IC。列**总是生成**（无数据
+    NaN），训练/实盘列集恒一致。
+    """
+    df["f_pe_ttm"] = np.nan
+    df["f_pb_mrq"] = np.nan
+    df["f_ps_ttm"] = np.nan
+    df["f_turnover"] = np.nan
+    df["f_market_cap_log"] = np.nan
+    if not valuation_by_symbol or df.empty:
+        return df
+    parts = []
+    for sym, v in valuation_by_symbol.items():
+        if v is None or v.empty:
+            continue
+        v = v.copy()
+        v["date"] = pd.to_datetime(v["trade_date"]).dt.strftime("%Y-%m-%d")
+        v = v[["symbol", "date", "pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate", "market_cap"]]
+        # P（2026-08-13 补市值）：流通市值 log——fundamental.market_cap 全 NULL 的替代，
+        # 由新浪 outstanding_share × close 反推。市值是 A 股最强因子之一（小市值效应），
+        # 此前因数据缺失无法中性化；log 平滑长尾。
+        v["f_market_cap_log"] = np.log(pd.to_numeric(v["market_cap"], errors="coerce"))
+        v = v.rename(columns={"pe_ttm": "f_pe_ttm", "pb_mrq": "f_pb_mrq",
+                              "ps_ttm": "f_ps_ttm", "turnover_rate": "f_turnover"})
+        v = v.drop(columns=["market_cap"])
+        parts.append(v)
+    if not parts:
+        return df
+    val = pd.concat(parts, ignore_index=True)
+    # P（2026-08-13 列名一致性修复）：merge 时左表已初始化 f_* 占位列、右表同名
+    # → pandas 自动加 _val 后缀（f_turnover_val），训练侧学到带后缀列名；而实盘
+    # FeatureStage 未传 valuation_by_symbol 时走 init-NaN 分支生成无后缀列 → 训练/
+    # 推理列名不一致，估值特征在生产全失效。merge 后统一用右表实际值列名（无后缀）。
+    out = df.merge(val, on=["symbol", "date"], how="left", suffixes=("", "_val"))
+    for _c in ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm", "f_turnover", "f_market_cap_log"):
+        _suff = f"{_c}_val"
+        if _suff in out.columns:
+            out[_c] = out[_suff]
+            out = out.drop(columns=[_suff])
+    # P（2026-08-13 ffill 修复）：akshare 百度接口的 pe/pb 是半月频（15 天间隔），
+    # 直接 merge 到日频特征表覆盖率仅 ~10%，会被 dropna_cols 的 50% 阈值剔除。
+    # 估值在下一次更新前保持有效——按 symbol 分组、日期排序后前向填充（ffill），
+    # as-of 安全（只用 <= 当日已公布的估值），覆盖率提升到接近日频。
+    # market_cap/turnover 本身是日频（新浪接口），无需 ffill。
+    out = out.sort_values(["symbol", "date"])
+    for _c in ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm"):
+        out[_c] = out.groupby("symbol")[_c].ffill()
+    return out
 
 
 def build_market_state(index_bars: pd.DataFrame | None = None,
@@ -286,30 +305,16 @@ def build_market_state(index_bars: pd.DataFrame | None = None,
     - zt_count：当日涨停家数（limit_up_pool 情绪快照）
     """
     out: dict[str, dict] = {}
-    if index_bars is not None and len(index_bars) >= 70:
-        idx = index_bars.copy()
-        idx["trade_date"] = pd.to_datetime(idx["trade_date"]).dt.strftime("%Y-%m-%d")
-        idx = idx.sort_values("trade_date").reset_index(drop=True)
-        c = idx["close"].astype(float)
-        ret20 = c.pct_change(20)
-        vol20 = c.pct_change().rolling(20).std()
-        _ma20 = c.rolling(20).mean()
-        _ma60 = c.rolling(60).mean()
-        for i, d in enumerate(idx["trade_date"]):
-            rec: dict = {}
-            if not np.isnan(ret20.iloc[i]):
-                rec["ret20"] = float(ret20.iloc[i])
-            if not np.isnan(vol20.iloc[i]):
-                rec["vol20"] = float(vol20.iloc[i])
-            # P（2026-08-09 用户方向）：regime 分类特征——指数趋势腿
-            # （收盘 vs MA20 vs MA60 → +1 多头 / -1 空头 / 0 纠缠），
-            # 逐日 as-of。让模型学到"熊市状态下的超跌 ≠ 机会"
-            # （此前只有连续量市场特征，无状态分类——熊市接飞刀缺口）。
-            if (not np.isnan(_ma20.iloc[i])) and (not np.isnan(_ma60.iloc[i])):
-                _l, _m20, _m60 = c.iloc[i], _ma20.iloc[i], _ma60.iloc[i]
-                rec["regime"] = (1 if (_l > _m20 and _m20 > _m60)
-                                  else -1 if (_l < _m20 and _m20 < _m60) else 0)
-            out[str(d)] = rec
+    # P（2026-08-14 方案A 统一口径）：regime 判定与推理侧 detect_regime 完全一致——
+    # 此前训练侧 build_market_state 只用指数趋势腿（MA20/60），推理侧 MlStage 用
+    # detect_regime 三腿（趋势+宽度+涨停热度，score≥2 bull / ≤-2 bear），一致率仅 65.8%
+    # （tr_bull 311 天里仅 130 天推理判 bull）→ 分 regime 模型在生产大量日子被错用。
+    # 修复：先逐日算 breadth/zt_avg，再对每个日期调用 detect_regime（单一判法来源）。
+    # 注意：历史段 sentiment_by_date 稀疏（涨停池仅近 16 天）→ zt_avg 大多 None，
+    # detect_regime 内部对 None 腿自动跳过，语义与推理一致（推理同样可能缺涨停数据）。
+    from aiq.signals.regime import detect_regime
+
+    # 1) 先算各日期的 breadth（宽度：实盘快照 / 训练全市场日线，as-of）
     snap_ok = snapshot is not None and not snapshot.empty
     if snap_ok:
         d0 = None
@@ -341,12 +346,46 @@ def build_market_state(index_bars: pd.DataFrame | None = None,
                 rec["breadth"] = float(br)
                 if not np.isnan(dp):
                     rec["dispersion"] = float(dp)
+    # 2) 先算各日期 zt_count（涨停家数，from sentiment_by_date）
+    zt_series: dict[str, float] = {}
     if sentiment_by_date:
         for d, syms in sentiment_by_date.items():
             n = sum(1 for f in syms.values() if f.get("f_is_zt"))
             if n:
-                rec = out.setdefault(str(d), {})
-                rec["zt_count"] = float(n)
+                zt_series[str(d)] = float(n)
+                out.setdefault(str(d), {})["zt_count"] = float(n)
+    # 3) 逐日 regime：用 detect_regime（单一判法），输入 asof 指数 + 当日宽度 + 近20日涨停均值
+    if index_bars is not None and len(index_bars) >= 70:
+        idx = index_bars.copy()
+        idx["trade_date"] = pd.to_datetime(idx["trade_date"]).dt.strftime("%Y-%m-%d")
+        idx = idx.sort_values("trade_date").reset_index(drop=True)
+        c = idx["close"].astype(float)
+        ret20 = c.pct_change(20)
+        vol20 = c.pct_change().rolling(20).std()
+        _ma20 = c.rolling(20).mean()
+        _ma60 = c.rolling(60).mean()
+        # 涨停近 20 日均值（as-of：只用 <= d 的 zt_count）
+        zt_dates = sorted(zt_series.keys())
+        zt_arr = np.array([zt_series[d] for d in zt_dates])
+        for i, d in enumerate(idx["trade_date"]):
+            rec: dict = {}
+            if not np.isnan(ret20.iloc[i]):
+                rec["ret20"] = float(ret20.iloc[i])
+            if not np.isnan(vol20.iloc[i]):
+                rec["vol20"] = float(vol20.iloc[i])
+            # as-of 涨停均值（d 及之前最近 20 个有涨停数据的日期）
+            zt_avg = None
+            pos = np.searchsorted(np.array(zt_dates, dtype="datetime64[D]"),
+                                  np.datetime64(d, "D"), side="right") - 1
+            if pos >= 0:
+                _w = zt_arr[max(0, pos - 19):pos + 1]
+                zt_avg = float(np.mean(_w)) if len(_w) >= 5 else None
+            # 宽度：优先当日计算值，否则用 bars_by_symbol 的当日值（循环内已填）
+            br = out.get(d, {}).get("breadth")
+            # 调用 detect_regime（与推理侧同一判法）
+            reg = detect_regime(idx.iloc[:i + 1], breadth=br, zt_avg=zt_avg)
+            rec["regime"] = {"bull": 1.0, "neutral": 0.0, "bear": -1.0}[reg]
+            out[str(d)] = {**out.get(d, {}), **rec}
     return out
 
 
@@ -355,12 +394,15 @@ def compute_features(asof: datetime, view: PointInTimeView,
                      workers: int | None = None,
                      sentiment_by_date: dict | None = None,
                      industry_map: dict[str, str] | None = None,
-                     market_state_by_date: dict[str, dict] | None = None) -> pd.DataFrame:
+                     market_state_by_date: dict[str, dict] | None = None,
+                     valuation_by_symbol: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
     """单决策点特征（P 重写）：bulk 的当日切片——训练/实盘同一实现，列集恒一致。
 
     根因：旧版逐点实现与批量实现是两套代码，快照/市场状态列生成条件不同，
     导致推理列集漂移（predict 缺列→XGB 校验失败→以填充补丁掩盖）。
     重写后唯一入口是 compute_features_bulk（含统一列集），此处只做切片。
+    P（2026-08-13 估值透传）：实盘也必须传 valuation_by_symbol——否则估值特征
+    走 init-NaN 分支（列集虽一致但全 NaN，估值因子实盘失效）。
     """
     snapshot = view.snapshot()
     bars_map = view.bars_bulk_map(universe)
@@ -370,6 +412,7 @@ def compute_features(asof: datetime, view: PointInTimeView,
         bars_map, fund_map, feature_version, index_bars=index_bars,
         industry_map=industry_map, sentiment_by_date=sentiment_by_date,
         market_state_by_date=market_state_by_date, snapshot=snapshot,
+        valuation_by_symbol=valuation_by_symbol,
         # 只需决策日前后窗口（截面分位在当日切片上计算，与全史一致）
         min_date=(pd.Timestamp(asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
     d_today = asof.date().isoformat()
@@ -515,6 +558,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             industry_map: dict[str, str] | None = None,
                             sentiment_by_date: dict | None = None,
                             market_state_by_date: dict[str, dict] | None = None,
+                            valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
                             feature_version: str = "train",
                             min_new_bars: int = 260,
                             workers: int | None = None) -> pd.DataFrame:
@@ -552,7 +596,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
         except Exception:  # noqa: BLE001
             last_by_symbol = {}
 
-    new_rows: list[dict] = []
+    new_dfs: list[pd.DataFrame] = []
 
     if workers and workers > 1:
         # P（2026-08-09 修复）：分块进程池——每任务只 pickle 自己块的 bars
@@ -568,15 +612,26 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                       "min_new": min_new_bars} for i in range(workers)]
         with ProcessPoolExecutor(max_workers=workers) as ex:
             for _res in ex.map(_incr_worker_payload, _payloads):
-                new_rows.extend(_res)
+                if _res:
+                    new_dfs.append(_to_float32(pd.DataFrame(_res)))
     else:
-        _payload = {"chunk": syms, "bars": bars_by_symbol, "fund": fund_by_symbol,
-                    "index_map": index_map, "last": last_by_symbol,
-                    "min_new": min_new_bars}
-        new_rows.extend(_incr_worker_payload(_payload))
+        # P（2026-08-13 OOM 修复）：串行路径按符号分块构建 DataFrame——旧实现
+        # 把全市场 ~546 万行 dict 一次性累积成 list 再 pd.DataFrame()，中间
+        # object 数组峰值 3.38 GiB（16GB 机器全量重建缓存必 OOM；缓存此前靠
+        # 每日增量 append，从未被全量重建过，改特征代码触发缓存失效即暴露）。
+        # 分块后每块 dict→float32 DataFrame 立即释放，峰值降至块级（~300MB）。
+        _CHUNK_SYMS = 400
+        for _i in range(0, len(syms), _CHUNK_SYMS):
+            _chunk = syms[_i:_i + _CHUNK_SYMS]
+            _payload = {"chunk": _chunk, "bars": bars_by_symbol, "fund": fund_by_symbol,
+                        "index_map": index_map, "last": last_by_symbol,
+                        "min_new": min_new_bars}
+            _rows = _incr_worker_payload(_payload)
+            if _rows:
+                new_dfs.append(_to_float32(pd.DataFrame(_rows)))
 
-    if new_rows:
-        ndf = _to_float32(pd.DataFrame(new_rows))
+    if new_dfs:
+        ndf = pd.concat(new_dfs, ignore_index=True)
         raw = ndf if raw is None else pd.concat([raw, ndf], ignore_index=True)
         try:
             _Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
@@ -586,12 +641,10 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    # 后处理（全部向量化，秒级）：横截面分位 / 板块 / 情绪 / 行业内分位 / 市场状态 / 快照列 / 中性化
-    # P（2026-08-07）：修复链式断点——原实现第二次赋值从 raw 重新开始，
-    # _add_cross_sectional 的 f_cs_* 列被静默丢弃（训练 66 列 vs 实盘 111 列）。
-    # 审计 R2 的 f_cs_* 移除不在本计划范围（待重训后单独评估），训练列集须与实盘一致。
+    # 后处理（全部向量化，秒级）：板块 / 情绪 / 行业内分位 / 市场状态 / 快照列 / 中性化
     # P（2026-08-12 重写 2A）：f_cs_* 移除——R2 审计已判"树模型可拟合单调
-    # 变换、预分位零增量"（44 列副本）。函数保留仅供历史回放对照。
+    # 变换、预分位零增量"（44 列副本）；f_cs_ind_* 同步移除，仅保留
+    # f_industry_code（行业类别编码）。
     df = raw
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
@@ -600,6 +653,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_industry_cs(df, industry_map)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
+    df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
     df = _neutralize_snapshot_features(df)
     df = _to_float32(df)
     df.attrs["feature_version"] = feature_version
@@ -615,7 +669,8 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           industry_map: dict[str, str] | None = None,
                           market_state_by_date: dict[str, dict] | None = None,
                           snapshot: pd.DataFrame | None = None,
-                          min_date: str | None = None) -> pd.DataFrame:
+                          min_date: str | None = None,
+                          valuation_by_symbol: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
     """批量特征表（唯一实现，P 重写：训练/实盘/回测共用，列集恒一致）。
 
     快照列（f_change_pct_today/f_turnover_today）与市场状态列**总是生成**
@@ -645,7 +700,11 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # （每 worker pickle 全量数据）。P（重写）：workers>1 时启用**分块进程池**——
     # 每任务只 pickle 自己那块的 bars（~25MB × 并发），远程大内存机器（64 核/251GB）
     # 可配置 ml.feature_workers=N 获得近线性加速（25 分钟 → 2-3 分钟）。
-    rows: list[dict] = []
+    # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
+    # P（2026-08-13 OOM 修复）：串行路径分块构建——全市场 ~546 万行 dict 一次性
+    # pd.DataFrame() 的 object 数组峰值 3.38 GiB，16GB 机器 OOM（与
+    # compute_features_cached 同款，2026-08-13 RL 评估实测 MemoryError）。
+    frames: list[pd.DataFrame] = []
     if workers and workers > 1:
         from concurrent.futures import ProcessPoolExecutor
         from functools import partial
@@ -667,14 +726,24 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
             for res in ex.map(partial(_chunk_task, im=index_map, md=min_date),
                               (c[0] for c in chunks), (c[1] for c in chunks),
                               (c[2] for c in chunks)):
-                rows.extend(res)
+                if res:
+                    frames.append(_to_float32(pd.DataFrame(res)))
     else:
-        for sym in syms:
-            rows.extend(_bulk_one_serial(sym, bars_by_symbol.get(sym),
-                                         fund_by_symbol.get(sym), index_map,
-                                         min_date=min_date))
-    df = pd.DataFrame(rows)
-    df = _add_cross_sectional(df)
+        _CHUNK_SYMS = 400
+        for _i in range(0, len(syms), _CHUNK_SYMS):
+            _chunk = syms[_i:_i + _CHUNK_SYMS]
+            _rows = []
+            for _sym in _chunk:
+                _rows.extend(_bulk_one_serial(_sym, bars_by_symbol.get(_sym),
+                                              fund_by_symbol.get(_sym), index_map,
+                                              min_date=min_date))
+            if _rows:
+                frames.append(_to_float32(pd.DataFrame(_rows)))
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    # P（2026-08-13 一致性修复）：不再调用 _add_cross_sectional——f_cs_* 已弃用
+    # （R2 审计：树模型可拟合任意单调变换，预分位零增量，44 列副本）。此前
+    # compute_features_bulk 仍调用它、compute_features_cached 不调用 → 训练列集
+    # 与实盘/回测列集漂移；统一为"两条路径都不生成 f_cs_*"。
     df = _add_board_flags(df)
     df = _add_sentiment(df, sentiment_by_date or {})
     # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
@@ -682,6 +751,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     df = _add_industry_cs(df, industry_map)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
+    df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
     df = _neutralize_snapshot_features(df)
     # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
     df = _to_float32(df)

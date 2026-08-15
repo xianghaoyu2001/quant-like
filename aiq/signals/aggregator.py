@@ -84,19 +84,17 @@ def _normalize_pool(scores: dict[str, float],
 def combine(ml_scores: dict[str, float],
             news_scores: dict[str, float] | None = None,
             agent_verdicts: dict[str, dict] | None = None,
-            buy_threshold: float = 0.65, sell_threshold: float = 0.35,
-            top_k_recommend: int = 5, min_recommend_score: float = 0.35,
+            top_k_recommend: int = 5,
             holdings: set[str] | None = None,
-            board_map: dict[str, str] | None = None,
-            news_clamp: float = 0.3) -> list[dict]:
-    """（2026-08-04 第一性原理重写 + 2026-08-12 参数清理）信号融合。
+            board_map: dict[str, str] | None = None) -> list[dict]:
+    """（2026-08-04 第一性原理重写 + 2026-08-13 死参数清理）信号融合。
 
     否决制（明确）：final = ML 池内分位（唯一决策量）——news/agent 只进
     reasons 信息字段与过滤链否决，不参与加权。
-    删除死参数：w_ml/w_news/w_agent（从未加权——加权制已否决）、
-    dynamic_buy_threshold（从未使用）、require_llm_for_candidate/min_raw_score
-    （仅签名出现）。买入 = ML 排名前 top_k_recommend；
-    卖出 = 仅由风控硬规则在 stages 层触发。
+    P（2026-08-13 清理）：buy_threshold/sell_threshold/min_recommend_score/
+    news_clamp 四个参数从未被函数体使用（否决制下无绝对阈值、无新闻加权）——
+    此前 docstring 声称"已删"但签名仍保留，属屎山残留；现从签名彻底删除。
+    买入 = ML 排名前 top_k_recommend；卖出 = 仅由风控硬规则在 stages 层触发。
     """
     ml_norm = _normalize_pool(ml_scores, holdings, top_k_recommend, board_map)
     news_scores = news_scores or {}

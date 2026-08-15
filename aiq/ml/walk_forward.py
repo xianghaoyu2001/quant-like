@@ -69,6 +69,42 @@ def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5,
     return best
 
 
+
+def model_for_date_regime(models: list[dict], date: str, buffer: int,
+                          label_h: int = 5, allow_future_trained: bool = False,
+                          regime: str | None = None) -> dict | None:
+    """按 regime 选择 date 当日可用的最新模型（walk-forward 用）。
+
+    - regime in ("bull", "bear")：优先对应 regime 子模型；缺失时回退全量模型（regime IS NULL）。
+    - regime is None（或 "full"/"neutral"）：只用全量模型。
+    与实盘 MlStage 的选择语义一致：neutral 用全量、bull/bear 用专门模型。
+    """
+    requested = None if regime in (None, "neutral", "full") else regime
+
+    def _latest(candidates: list[dict]) -> dict | None:
+        return model_for_date(candidates, date, buffer, label_h=label_h,
+                              allow_future_trained=allow_future_trained)
+
+    if requested is not None:
+        exact = [m for m in models if str(m.get("regime") or "") == requested]
+        picked = _latest(exact)
+        if picked is not None:
+            return picked
+    full = [m for m in models if m.get("regime") is None]
+    return _latest(full)
+
+
+def _group_regime(group: pd.DataFrame) -> str | None:
+    """从特征分组推导当日 regime；列缺失或全 NaN 时返回 None（兼容旧测试/旧特征）。"""
+    if "f_mkt_regime" not in group.columns:
+        return None
+    vals = pd.to_numeric(group["f_mkt_regime"], errors="coerce").dropna()
+    if vals.empty:
+        return None
+    mode = float(vals.mode(dropna=True).iloc[0])
+    return "bull" if mode > 0.5 else ("bear" if mode < -0.5 else "neutral")
+
+
 def predict_walk_forward(models: list[dict], store: SqliteStore,
                          features: pd.DataFrame, label_h: int,
                          data_dir: str,
@@ -93,7 +129,17 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
     n_pred = 0
     for d, g in out.groupby("date", sort=True):
         dstr = str(d)[:10]
-        m = model_for_date(models, dstr, buffer, label_h=label_h,
+        has_regime_col = "f_mkt_regime" in out.columns
+        regime = _group_regime(g) if has_regime_col else None
+        if regime is None and has_regime_col:
+            regime = "neutral"
+        if regime is None:
+            m = model_for_date(models, dstr, buffer, label_h=label_h,
+                               allow_future_trained=allow_future_trained)
+        else:
+            m = model_for_date_regime(models, dstr, buffer, label_h=label_h,
+                                      # allow_future passed on next line
+                                      regime=regime,
                           allow_future_trained=allow_future_trained)
         if m is None:
             logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)

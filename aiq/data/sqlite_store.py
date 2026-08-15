@@ -181,6 +181,13 @@ CREATE TABLE IF NOT EXISTS reduce_event(
     holder TEXT, shares REAL, ratio REAL, price REAL,
     PRIMARY KEY(symbol, announce_date, holder)
 );
+CREATE TABLE IF NOT EXISTS daily_valuation(
+    symbol TEXT NOT NULL, trade_date TEXT NOT NULL,
+    pe_ttm REAL, pb_mrq REAL, ps_ttm REAL, turnover_rate REAL,
+    market_cap REAL,
+    data_version TEXT NOT NULL,
+    PRIMARY KEY(symbol, trade_date, data_version)
+);
 """
 
 
@@ -252,6 +259,21 @@ class SqliteStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(prediction)")}
             if "ts" not in cols:
                 self._conn.execute("ALTER TABLE prediction ADD COLUMN ts TEXT")
+            # 兼容旧库：model_registry 补 regime 列（分 regime 训练——牛/熊/震荡各训
+            # 一个模型，推理按 regime 选；旧库无列视为 None=全市场单模型）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(model_registry)")}
+            if "regime" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE model_registry ADD COLUMN regime TEXT")
+            # 兼容旧库：daily_valuation 补 market_cap 列（流通市值 = close ×
+            # outstanding_share，新浪日线接口提供；fundamental.market_cap 全 NULL 的替代）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(daily_valuation)")}
+            if "market_cap" not in cols:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE daily_valuation ADD COLUMN market_cap REAL")
+                except sqlite3.OperationalError:
+                    pass  # 表尚不存在或并发已加
             # P（2026-08-04 审计 DL#3）：fundamental 主键缺 report_date——announce_date
             # 是推导值（报告期+2/4 个月），同报表重复行 1106 组。重建表：主键改
             # (symbol, report_date, data_version)，announce_date 保留普通列（as-of 过滤用）。
@@ -424,6 +446,44 @@ class SqliteStore:
             out.setdefault(r["symbol"], []).append(r)
         return out
 
+    # ---------- 逐日估值 ----------
+    def upsert_valuation(self, rows: list[dict], data_version: str) -> None:
+        """写入逐日估值（pe/pb/ps/换手率/流通市值），冲突时 COALESCE 保留非空值。
+
+        P（2026-08-13 关键修复）：估值(pe/pb)与换手率+市值分两次抓取，共用本表。
+        旧实现 ON CONFLICT 用 excluded 全覆盖，换手率行（pe/pb=None）会覆盖掉
+        已抓的估值数据——后写入的批次把先写入批次的列清成 NULL。改 COALESCE
+        （excluded 非空才覆盖），两批次互补合并，不会互相擦除。
+        """
+        if not rows:
+            return
+        sql = ("INSERT INTO daily_valuation(symbol, trade_date, pe_ttm, pb_mrq, "
+               "ps_ttm, turnover_rate, market_cap, data_version) "
+               "VALUES(?,?,?,?,?,?,?,?) "
+               "ON CONFLICT(symbol, trade_date, data_version) DO UPDATE SET "
+               "pe_ttm=COALESCE(excluded.pe_ttm, daily_valuation.pe_ttm), "
+               "pb_mrq=COALESCE(excluded.pb_mrq, daily_valuation.pb_mrq), "
+               "ps_ttm=COALESCE(excluded.ps_ttm, daily_valuation.ps_ttm), "
+               "turnover_rate=COALESCE(excluded.turnover_rate, daily_valuation.turnover_rate), "
+               "market_cap=COALESCE(excluded.market_cap, daily_valuation.market_cap)")
+        self.executemany(sql, [
+            (r["symbol"], r["trade_date"], r.get("pe_ttm"), r.get("pb_mrq"),
+             r.get("ps_ttm"), r.get("turnover_rate"), r.get("market_cap"), data_version)
+            for r in rows
+        ])
+
+    def load_valuation_many(self, symbols: Sequence[str],
+                            data_version: str) -> dict[str, list[dict]]:
+        """批量加载逐日估值，返回 {symbol: rows}。"""
+        if not symbols:
+            return {}
+        placeholders = ",".join("?" * len(symbols))
+        sql = f"SELECT * FROM daily_valuation WHERE symbol IN ({placeholders}) AND data_version=?"
+        out: dict[str, list[dict]] = {s: [] for s in symbols}
+        for r in self.query(sql, list(symbols) + [data_version]):
+            out.setdefault(r["symbol"], []).append(r)
+        return out
+
     # ---------- 快照 ----------
     def upsert_snapshot(self, rows: list[dict], ts: str) -> None:
         if not rows:
@@ -552,22 +612,42 @@ class SqliteStore:
     # ---------- 模型注册 ----------
     def register_model(self, m: dict) -> None:
         sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, trained_at, "
-               "params_json, metrics_json, train_end_date) VALUES(?,?,?,?,?,?,?)")
+               "params_json, metrics_json, train_end_date, regime) VALUES(?,?,?,?,?,?,?,?)")
         self.execute(sql, (m["model_version"], m["kind"], m.get("path", ""),
                            m.get("trained_at", ""), m.get("params_json", "{}"),
-                           m.get("metrics_json", "{}"), m.get("train_end_date", "")))
+                           m.get("metrics_json", "{}"), m.get("train_end_date", ""),
+                           m.get("regime")))
 
-    def latest_model(self, kind: str = "lgb") -> dict | None:
+    def latest_model(self, kind: str = "lgb", regime: str | None = None) -> dict | None:
         # P（2026-08-04 H4）：过滤退役模型（退化校准器/质量门淘汰），
-        # 旧库无 status 列时（status IS NULL）视为 active
-        rows = self.query(
-            "SELECT * FROM model_registry WHERE kind=? "
-            "AND (status IS NULL OR status!='retired') "
-            "ORDER BY trained_at DESC LIMIT 1", (kind,))
+        # 旧库无 status 列时（status IS NULL）视为 active。
+        # P（2026-08-13 分 regime）：regime 参数按牛/熊/震荡选对应子模型。
+        # P（2026-08-13 修复）：regime=None 时**优先返回全量单模型（regime IS NULL）**
+        # ——旧实现直接取最新模型，会误取 bull/bear 子模型当全市场用；全量单模型
+        # 才是 neutral（震荡市）的保底选择。无全量单模型时回退最新任意模型（旧库兼容）。
+        if regime is not None:
+            rows = self.query(
+                "SELECT * FROM model_registry WHERE kind=? AND regime=? "
+                "AND (status IS NULL OR status!='retired') "
+                "ORDER BY trained_at DESC LIMIT 1", (kind, regime))
+        else:
+            rows = self.query(
+                "SELECT * FROM model_registry WHERE kind=? AND regime IS NULL "
+                "AND (status IS NULL OR status!='retired') "
+                "ORDER BY trained_at DESC LIMIT 1", (kind,))
+            if not rows:
+                rows = self.query(
+                    "SELECT * FROM model_registry WHERE kind=? "
+                    "AND (status IS NULL OR status!='retired') "
+                    "ORDER BY trained_at DESC LIMIT 1", (kind,))
         return rows[0] if rows else None
 
-    def models_timeline(self, kind: str = "lgb") -> list[dict]:
-        """全部模型按训练时间升序（walk-forward 回测用）。"""
+    def models_timeline(self, kind: str = "lgb", regime: str | None = None) -> list[dict]:
+        """全部模型按训练时间升序（walk-forward 回测用）；regime 可选过滤。"""
+        if regime is not None:
+            return self.query(
+                "SELECT * FROM model_registry WHERE kind=? AND regime=? "
+                "ORDER BY trained_at ASC", (kind, regime))
         return self.query(
             "SELECT * FROM model_registry WHERE kind=? ORDER BY trained_at ASC", (kind,))
 

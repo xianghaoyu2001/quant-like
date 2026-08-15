@@ -143,12 +143,11 @@ class SimpleScheduler:
 def build_simple_jobs(cfg: dict) -> list[Job]:
     """按共享作业清单构建作业表（P：spec 唯一来源 = scheduler/specs.py）。"""
     from aiq.pipeline.cycle import run_cycle
-    from aiq.scheduler.jobs import (close_summary, daily_update,
-                                    retrain_check, weight_calibrate)
+    from aiq.scheduler.jobs import close_summary, daily_update, retrain_check
     from aiq.scheduler.specs import build_job_specs
 
     fn_map = {"close_summary": close_summary, "daily_update": daily_update,
-              "retrain_check": retrain_check, "weight_calibrate": weight_calibrate}
+              "retrain_check": retrain_check}
     jobs: list[Job] = []
     for sp in build_job_specs(cfg):
         if sp.job_id.startswith("intraday_"):

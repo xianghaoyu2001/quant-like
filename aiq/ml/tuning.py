@@ -73,8 +73,19 @@ def tune_params(cfg: dict, store, n_trials: int = 20, n_estimators: int = 300,
     for c, fv in fillers.items():
         tx[c] = tx[c].fillna(fv)
         vx[c] = vx[c].fillna(fv)
-    yt = train_df["ret_fwd"].astype(float)
-    yv = valid_df["ret_fwd"].astype(float)
+    # P（2026-08-13 目标对齐修复）：调参目标与生产训练一致——旧实现用 ret_fwd
+    # （绝对收益），而 lgb_model.train 默认 target_col=ret_fwd_excess（超额收益，
+    # 剥离市场 beta）且 winsorize ±3σ。目标错位 → 调参最优参数在生产目标下不最优。
+    if "ret_fwd_excess" in train_df.columns:
+        tgt = "ret_fwd_excess"
+    else:
+        tgt = "ret_fwd"
+    yt = train_df[tgt].astype(float)
+    yv = valid_df[tgt].astype(float)
+    _mu = float(np.nanmean(yt))
+    _sd = float(np.nanstd(yt)) or 1.0
+    yt = np.clip(yt, _mu - 3 * _sd, _mu + 3 * _sd)
+    yv = np.clip(yv, _mu - 3 * _sd, _mu + 3 * _sd)
 
     # P（2026-08-09 用户方向）：Ray Tune + Optuna TPE（贝叶斯采样）——参数靠
     # 搜索不靠直觉。Ray Windows trial 路径 bug 根治：trial 目录默认名含全部
@@ -94,9 +105,15 @@ def tune_params(cfg: dict, store, n_trials: int = 20, n_estimators: int = 300,
         p = dict(config)
         _d = ray.get(_data_ref)
         import lightgbm as lgb
+        # P（2026-08-13 参数漂移修复）：调参必须与生产训练同配置——旧实现
+        # n_estimators=300 且无早停，而生产用 n_estimators=3000 +
+        # early_stopping_rounds=300。lr 与树数是耦合的（小 lr 需更多树），
+        # 用 300 棵无早停搜出的最优 lr 在 3000 棵树上必然过拟合（此前
+        # "调参结果在全量训练退化 cv IC≈0" 的根因）。加早停 + 用生产树数。
         model = lgb.LGBMRegressor(n_estimators=n_estimators, objective="regression",
-                                  verbose=-1, seed=seed, **p)
-        model.fit(_d["tx"], _d["yt"])
+                                  verbose=-1, seed=seed,
+                                  early_stopping_rounds=100, **p)
+        model.fit(_d["tx"], _d["yt"], eval_set=[(_d["vx"], _d["yv"])])
         pred = model.predict(_d["vx"])
         return {"rank_ic": float(spearmanr(pred, _d["yv"]).statistic)}
 

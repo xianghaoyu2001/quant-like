@@ -77,6 +77,35 @@ def fetch_daily(symbol: str, start: str, end: str) -> pd.DataFrame:
     return df[["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]]
 
 
+def fetch_valuation(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """逐日估值（peTTM/pbMRQ/psTTM/换手率）——填补 fundamental 里 pe/pb 全 NULL 的缺口。
+
+    返回列：symbol/trade_date/pe_ttm/pb_mrq/ps_ttm/turnover_rate。
+    注意：baostock 无历史市值字段；市值由调用方用换手率+成交额反推或忽略。
+    逐日估值按 trade_date 对齐（与 fundamental 按 announce_date 对齐的季度财务
+    语义不同，需单独存储，不能塞进 fundamental 表——见 daily_valuation 表）。
+    """
+    import baostock as bs
+    code = _bs_code(symbol)
+    df = _query_df(bs.query_history_k_data_plus,
+                   code=code,
+                   fields="date,peTTM,pbMRQ,psTTM,turn",
+                   start_date=str(start)[:10],
+                   end_date=str(end)[:10],
+                   frequency="d", adjustflag="3")
+    if df.empty:
+        return df
+    df = df.rename(columns={"date": "trade_date", "peTTM": "pe_ttm",
+                            "pbMRQ": "pb_mrq", "psTTM": "ps_ttm",
+                            "turn": "turnover_rate"})
+    df["symbol"] = symbol
+    for col in ("pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    # baostock 估值缺失用 0/NaN 表示，统一为 NaN
+    df = df.replace(0.0, pd.NA)
+    return df[["symbol", "trade_date", "pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate"]]
+
+
 def fetch_profit_growth(symbol: str, years: int = 4) -> pd.DataFrame:
     """近 years 年的季度盈利/成长数据（带公告日 pubDate）。
 

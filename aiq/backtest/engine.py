@@ -141,6 +141,7 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
     buy_dates: dict[str, str] = {}
     days_held: dict[str, int] = {}
     pending_sells: dict[str, str] = {}  # P（审查修复）：风控触发→次日开盘成交
+    pending_next_sells: dict[str, str] = {}  # 当日收盘新触发，下一交易日开盘由循环开头处理
 
     # P（审查 P1-2 修复）：as-of 收盘序列（风控 MA 用——按 date 截断，防未来函数）
     _close_seqs: dict[str, pd.Series] = {}
@@ -162,6 +163,29 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
         if offset:
             return float(_v.iloc[-1 - offset]) if len(_v) > offset else None
         return float(_v.iloc[-1]) if len(_v) else None
+
+    # P（2026-08-15 高位抛售）：as-of 技术指标（RSI14/乖离率/动量），供进攻型退出。
+    def _tech_asof(seq: pd.Series | None, d: str):
+        """返回 (rsi14, bias_ma20, mom5, mom20)——全部只用 <=d 的数据（as-of）。"""
+        if seq is None or seq.empty:
+            return None, None, None, None
+        _idx = seq.index
+        _asof = seq.loc[(_idx <= d) & (seq.index.notna())]
+        if len(_asof) < 21:
+            return None, None, None, None
+        closes = _asof.astype(float)
+        mom5 = float(closes.iloc[-1] / closes.iloc[-6] - 1) if len(closes) > 5 else None
+        mom20 = float(closes.iloc[-1] / closes.iloc[-21] - 1) if len(closes) > 20 else None
+        ma20 = float(closes.rolling(20).mean().iloc[-1]) if len(closes) >= 20 else None
+        bias = (float(closes.iloc[-1]) / ma20 - 1.0) if ma20 and ma20 > 0 else None
+        rsi14 = None
+        if len(closes) > 15:
+            delta = closes.diff()
+            gain = delta.clip(lower=0).rolling(14).mean()
+            loss = (-delta.clip(upper=0)).rolling(14).mean()
+            rs = gain.iloc[-1] / loss.iloc[-1] if loss.iloc[-1] > 0 else None
+            rsi14 = float(100 - 100 / (1 + rs)) if rs is not None else 100.0
+        return rsi14, bias, mom5, mom20
     # 决策日 → 执行日映射（T 信号，T+1 首个交易日成交；末日无执行日则不成交）
     if trade_dates is None:
         all_dates: set[str] = set()
@@ -190,6 +214,21 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                       if d in signals and _sig_pos[d] % _rebal == 0}
     for i, date in enumerate(trade_dates):
         T = signal_of_exec.get(i)  # 当日要执行的信号日（None=纯估值日）
+        # P（2026-08-15 时序修复）：上一交易日收盘触发的风控卖出在今日开盘成交。
+        # 旧实现把 pending_sells 放在同一日收盘后立即用当日 open 成交（前视），
+        # 且旧实现会让当日买入在收盘风控扫描前变为可卖（T+0）。
+        for _sym, _reason in list(pending_sells.items()):
+              _bk = _bar(_sym, date)
+              if _bk.suspended or np.isnan(_bk.open):
+                  continue
+              _pos = broker.positions.get(_sym)
+              if _pos and _pos.available_qty > 0:
+                  _t = broker.sell(date, _sym, _pos.available_qty, _bk)
+                  if _t:
+                      _t = _t.__dict__
+                      _t["reason"] = _reason
+                      all_trades.append(_t)
+              pending_sells.pop(_sym, None)
         if T is not None:
             # P（2026-08-10 动态仓位）：signals 值为 {"recs", "position_frac"}
             # 时按 regime 仓位系数缩放 target 权重（现金保留——回测与实盘一致）；
@@ -298,7 +337,7 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     t = broker.sell(exec_date, sym, qty, bar)
                 if t:
                     all_trades.append(t.__dict__)
-            broker.next_day()
+                # T+1 结算统一移到每日收盘估值与风控扫描之后
         for _sym in list(broker.positions.keys()):
             days_held[_sym] = days_held.get(_sym, 0) + 1
         for _sym in list(peaks.keys()):
@@ -312,15 +351,48 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
         dates_out.append(date)
         # ---- P（2026-08-09 风控钩子）：每日独立风控扫描（低频再平衡 + 每日止损）----
         if rr_enabled and broker.positions:
+            _close_map = _closes_by_date(broker.positions, bars_lookup, date)
+            for _sym in list(broker.positions.keys()):
+                _pos = broker.positions.get(_sym)
+                if _pos is None or _pos.qty <= 0:
+                    continue
+                _bk = _bar(_sym, date)
+                if _bk.suspended or np.isnan(_bk.open):
+                    continue
+                _close = _close_map.get(_sym)
+                if not _close or np.isnan(_close):
+                    continue
+                peaks[_sym] = max(peaks.get(_sym, 0.0), float(_close))
+                _d = days_held.get(_sym, 0)
+                _ma20 = _ma_asof(_close_seqs.get(_sym), date, _ma_period)
+                _ma20p = _ma_asof(_close_seqs.get(_sym), date, _ma_period, offset=1)
+                _bought_today = buy_dates.get(_sym) == date
+                _ns = None
+                if news_by_date is not None:
+                    _ns = (news_by_date.get(date) or {}).get(_sym)
+                _rsi, _bias, _m5, _m20 = _tech_asof(_close_seqs.get(_sym), date)
+                from aiq.portfolio.rules import exit_reasons
+                _reasons = exit_reasons(
+                    close=float(_close),
+                    avg_cost=float(_pos.avg_cost) if _pos.avg_cost else None,
+                    peak=peaks.get(_sym, 0.0) or None,
+                    days_held=_d, bought_today=_bought_today,
+                    ma20=_ma20, ma20_prev=_ma20p,
+                    news_score=_ns, rules=rr,
+                    rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20)
+                if _reasons:
+                    pending_next_sells[_sym] = ";".join(_reasons)
+        # ---- P（2026-08-09 风控钩子）：每日独立风控扫描（低频再平衡 + 每日止损）----
+        _legacy_risk_block = """
             # P（审查 P1-2/P1-3 修复）：①MA 用 as-of 收盘序列（整窗=look-ahead）；
             # ②风控触发→记录待卖（次日开盘成交——收盘触发次日卖，与实盘一致）
-                _close_map = _closes_by_date(broker.positions, bars_lookup, date)
-                for _sym in list(broker.positions.keys()):
-                    _pos = broker.positions.get(_sym)
-                    if _pos is None or _pos.qty <= 0:
+            _close_map = _closes_by_date(broker.positions, bars_lookup, date)
+            for _sym in list(broker.positions.keys()):
+                _pos = broker.positions.get(_sym)
+                if _pos is None or _pos.qty <= 0:
                         continue
-                    _bk = _bar(_sym, date)
-                    if _bk.suspended or np.isnan(_bk.open):
+                _bk = _bar(_sym, date)
+                if _bk.suspended or np.isnan(_bk.open):
                         continue
                     _close = _close_map.get(_sym)
                     if not _close or np.isnan(_close):
@@ -336,6 +408,8 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     _ns = None
                     if news_by_date is not None:
                         _ns = (news_by_date.get(date) or {}).get(_sym)
+                    # P（2026-08-15 高位抛售）：as-of 技术指标传入（默认关，开关见 rules）
+                    _rsi, _bias, _m5, _m20 = _tech_asof(_close_seqs.get(_sym), date)
                     from aiq.portfolio.rules import exit_reasons
                     _reasons = exit_reasons(
                         close=float(_close),
@@ -343,9 +417,10 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                         peak=peaks.get(_sym, 0.0) or None,
                         days_held=_d, bought_today=_bought_today,
                         ma20=_ma20, ma20_prev=_ma20p,
-                        news_score=_ns, rules=rr)
+                        news_score=_ns, rules=rr,
+                        rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20)
                     if _reasons:
-                        pending_sells[_sym] = ";".join(_reasons)
+  """
         # 待卖清单：次日开盘成交（收盘触发→次日撮合）
         for _sym, _reason in list(pending_sells.items()):
             _bk = _bar(_sym, date)
@@ -359,6 +434,9 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     _t["reason"] = _reason
                     all_trades.append(_t)
             pending_sells.pop(_sym, None)
+        pending_sells = pending_next_sells
+        pending_next_sells = {}
+        broker.next_day()
 
         pos_snapshots.append({s: p.qty for s, p in broker.positions.items()})
 

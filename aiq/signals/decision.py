@@ -87,7 +87,8 @@ def build_decision_chain(cfg: dict,
                          now=None,
                          cycle_id: str = "",
                          breadth_override: float | None = None,
-                         bars_provider=None) -> tuple[list[dict], str]:
+                         bars_provider=None,
+                          persist_regime: bool = True) -> tuple[list[dict], str]:
     """实盘/回测共享决策链。返回 (recs, regime)。
 
     breadth_override: 回测侧无实时快照时由调用方注入当日上涨占比；None 时
@@ -97,9 +98,8 @@ def build_decision_chain(cfg: dict,
     now: 决策时刻（Timestamp 或 'YYYY-MM-DD' 字符串）。
     """
     sig = cfg.get("signals", {})
-    # P（2026-08-12 重写）：否决制——w_* 加权参数与自动校准已删（从未加权）
-    buy_thr = float(sig.get("buy_threshold", 0.65))
-    sell_thr = float(sig.get("sell_threshold", 0.35))
+    # P（2026-08-13 清理）：buy_threshold/sell_threshold 在否决制下从未被消费——
+    # combine 已删除这两个死参数；此处不再读取，避免误导"改阈值能影响买卖"。
     if board_map is None:
         board_map = {s: _board(s) for s in ml_scores}
     holdings_set = set(holdings)
@@ -141,7 +141,8 @@ def build_decision_chain(cfg: dict,
         if store is not None and now is not None:
             _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
             try:
-                save_regime(store, regime, _d)
+                if persist_regime:
+                        save_regime(store, regime, _d)
             except Exception:  # noqa: BLE001
                 pass
     except Exception as e:  # noqa: BLE001
@@ -179,10 +180,8 @@ def build_decision_chain(cfg: dict,
     # 高分可能因板块内第 2 被挤出前 5）；false：全市场单池归一化（纯排名）
     _pool_bm = board_map if bool(sig.get("board_pool_normalize", True)) else None
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
-                   buy_threshold=buy_thr, sell_threshold=sell_thr,
                    holdings=holdings_set, board_map=_pool_bm,
-                   top_k_recommend=int(sig.get("top_k_recommend", 5)),
-                   news_clamp=float(sig.get("news_clamp", 0.3)))
+                   top_k_recommend=int(sig.get("top_k_recommend", 5)))
 
     # P（2026-08-12 4B-1）：已持仓股不重复给 buy 信号（不加仓——信号层/推送
     # 观感干净；holdings_rebalance_sell 的替换比对不受影响）

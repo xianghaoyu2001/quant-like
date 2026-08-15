@@ -1,0 +1,1 @@
+@echo off\r\nchcp 65001 >nul\r\ncd /d "%~dp0.."\r\nset "PY=D:\\ai-quant-data\\venv\\Scripts\\python.exe"\r\n\r\necho [1/2] compileall...\r\n"%PY%" -m compileall -q aiq scripts tests\r\nif errorlevel 1 exit /b 1\r\n\r\necho [2/2] pytest...\r\n"%PY%" -m pytest -q -x --maxfail=1 --durations=10 tests\r\nexit /b %ERRORLEVEL%\r\n

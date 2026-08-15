@@ -96,3 +96,17 @@ def test_no_trade_within_threshold():
     provider = {"2024-01-02": {"600519": 0.4}, "2024-01-03": {"600519": 0.41}}
     res = _run_with_provider(dates, provider)
     assert len(res.trades) == 1                   # 仅建仓一笔
+
+
+
+def test_risk_sell_executes_next_trade_day_not_same_day():
+    """收盘触发风控卖出后，必须下一交易日开盘成交（防前视/当日买卖）。"""
+    dates = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    bars = _bars(dates)
+    signals = {"2024-01-02": [("600519", 0.9)]}
+    res = run_backtest(CFG, signals, bars, top_k=1,
+                       news_by_date={"2024-01-03": {"600519": -0.5}})
+    trades = res.trades
+    assert [t["side"] for t in trades] == ["buy", "sell"]
+    assert trades[0]["ts"] == "2024-01-03"          # T+1 买入
+    assert trades[1]["ts"] == "2024-01-04"          # 风控卖出在下一交易日

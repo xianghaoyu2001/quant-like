@@ -35,11 +35,11 @@ from aiq.data.sqlite_store import SqliteStore
 from aiq.ml import registry
 from aiq.ml.walk_forward import predict_walk_forward
 
-from aiq.signals.risk_rules import holding_risk_sell
+
 
 logger = logging.getLogger(__name__)
 
-_REPLAY_SIGNAL_WEIGHTS = {"ml": 0.45, "news": 0.30, "agent": 0.25}
+
 
 
 def load_llm_cache(store: SqliteStore, start: str, end: str,
@@ -54,7 +54,9 @@ def load_llm_cache(store: SqliteStore, start: str, end: str,
     news_rows = store.query(
         "SELECT n.symbol, n.publish_time, s.score "
         "FROM news n JOIN news_sentiment s ON n.news_id=s.news_id "
-        "WHERE n.publish_time>=? AND n.publish_time<=?",
+        "WHERE n.publish_time>=? AND n.publish_time<=(?||'T23:59:59') "
+          "AND s.model_version=(SELECT MAX(s2.model_version) FROM news_sentiment s2 "
+          "WHERE s2.news_id=n.news_id)",
         (start, end))
     news_by_date: dict[str, dict[str, list[float]]] = {}
     for r in news_rows:
@@ -87,7 +89,7 @@ def load_llm_cache(store: SqliteStore, start: str, end: str,
 
     agent_rows = store.query(
         "SELECT substr(ts,1,10) AS d, symbol, action, conviction, reasoning "
-        "FROM agent_verdict WHERE ts>=? AND ts<=?",
+        "FROM agent_verdict WHERE ts>=? AND ts<=(?||'T23:59:59')",
         (start, end))
     agent_by_date: dict[str, dict[str, dict]] = {}
     for r in agent_rows:
@@ -164,7 +166,8 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
             cfg, ml, g, news, agents, holdings, board_map, ib,
             snapshot=None, store=store, now=dstr, cycle_id=dstr,
             breadth_override=breadth_by_date.get(dstr),
-            bars_provider=_asof_bars if bars_lookup else None)
+            bars_provider=_asof_bars if bars_lookup else None,
+              persist_regime=False)
         active = [r for r in recs if r["action"] in ("buy", "sell")]
         if active:
             # P（2026-08-10 动态仓位）：regime 仓位系数随信号输出（与实盘
@@ -195,11 +198,11 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
                         passes: int = 2, store=None):
     """全链路回放回测（决策路径 = 实盘）。返回 BacktestResult。"""
     from aiq.backtest.engine import run_backtest as bt_engine
-    from aiq.data.industry import load_industry_map
-    from aiq.features.pipeline import (load_sentiment_by_date, build_market_state,
-                                       compute_features_bulk)
-    from aiq.ml.labels import make_labels
-    from aiq.pipeline.backtest import _load_bars
+    
+    
+                                       
+    
+    
     from aiq.pipeline.progress import write_progress as _wp
 
     cfg = cfg or load_config()
@@ -218,7 +221,7 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     # 列缺失 → 预测 KeyError，audit HIGH bug 在回放路径的残留）且重复查情绪两次。
     from aiq.pipeline.bt_data import prepare_bt_data
     prep = prepare_bt_data(store, cfg, start, end, dv, tag="replay", prog=prog)
-    bars_by_symbol, fund_by_symbol = prep["bars_by_symbol"], prep["fund_by_symbol"]
+    bars_by_symbol = prep["bars_by_symbol"]
     features, index_bars = prep["features"], prep["index_bars"]
 
     # P0-1 walk-forward 模型回放

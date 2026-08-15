@@ -51,9 +51,9 @@ from aiq.pipeline.auto import is_paused, resolve_intraday_times
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
-                                    holding_risk_sell, holdings_rebalance_sell)
+                                    holdings_rebalance_sell)
 
-from aiq.pipeline.stages._shared import Stage
+from aiq.pipeline.stages._shared import CycleContext, Stage
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,7 @@ class AggregateStage(Stage):
                         if ctx.view is not None else None),
             snapshot=ctx.snapshot, store=ctx.store, now=ctx.now,
             cycle_id=ctx.cycle_id,
+              persist_regime=not ctx.dry_run,
             bars_provider=(lambda syms: ctx.view.bars_bulk_map(list(syms))
                            if ctx.view is not None else None))
         rp = regime_params(ctx.cfg, ctx.regime)

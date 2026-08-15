@@ -30,6 +30,4 @@ def build_job_specs(cfg: dict) -> list[JobSpec]:
     specs.append(JobSpec("retrain_check",
                          str(cfg["schedule"].get("retrain_check", "sun 20:00")),
                          executor="train"))
-    specs.append(JobSpec("weight_calibrate",
-                         str(cfg["schedule"].get("weight_calibrate", "sun 06:00"))))
     return specs

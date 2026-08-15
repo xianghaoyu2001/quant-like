@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from datetime import date
 from pathlib import Path
@@ -11,6 +12,8 @@ import pandas as pd
 
 from aiq.config import load_config
 from aiq.data.akshare_client import AkshareClient
+
+logger = logging.getLogger(__name__)
 
 _CACHE = None
 _CACHE_MTIME = None

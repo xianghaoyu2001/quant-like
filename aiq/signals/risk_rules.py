@@ -43,6 +43,30 @@ def _ma(bars: pd.DataFrame | None, period: int, offset: int = 0) -> float | None
     return float(closes.rolling(period).mean().iloc[-1 - offset])
 
 
+def _tech_asof(bars: pd.DataFrame | None) -> tuple[float | None, float | None, float | None, float | None]:
+    """as-of 技术指标（RSI14/乖离率/动量）——与回测引擎 _tech_asof 同口径。
+
+    P（2026-08-15 高位抛售）：只用 <=今日 的 bars（调用方传入 as-of 视图），
+    供进攻型退出规则（默认关，见 config risk_rules.sell_high_*）。
+    返回 (rsi14, bias_ma20, mom5, mom20)。
+    """
+    if bars is None or bars.empty or len(bars) < 21:
+        return None, None, None, None
+    closes = bars["close"].astype(float)
+    mom5 = float(closes.iloc[-1] / closes.iloc[-6] - 1) if len(closes) > 5 else None
+    mom20 = float(closes.iloc[-1] / closes.iloc[-21] - 1) if len(closes) > 20 else None
+    ma20 = float(closes.rolling(20).mean().iloc[-1]) if len(closes) >= 20 else None
+    bias = (float(closes.iloc[-1]) / ma20 - 1.0) if ma20 and ma20 > 0 else None
+    rsi14 = None
+    if len(closes) > 15:
+        delta = closes.diff()
+        gain = delta.clip(lower=0).rolling(14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14).mean()
+        rs = gain.iloc[-1] / loss.iloc[-1] if loss.iloc[-1] > 0 else None
+        rsi14 = float(100 - 100 / (1 + rs)) if rs is not None else 100.0
+    return rsi14, bias, mom5, mom20
+
+
 def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
                      bars_lookup: dict[str, pd.DataFrame] | None,
                      news_scores: dict[str, float],
@@ -82,6 +106,9 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         if not bought_today and days >= 2 and bars_lookup is not None:
             ma = _ma(bars_lookup.get(sym), ma_period)
             ma_prev = _ma(bars_lookup.get(sym), ma_period, offset=1)
+        # P（2026-08-15 高位抛售）：as-of 技术指标传入 exit_reasons（默认关）
+        _rsi, _bias, _m5, _m20 = _tech_asof(bars_lookup.get(sym)) \
+            if bars_lookup is not None else (None, None, None, None)
         from aiq.portfolio.rules import exit_reasons
         reasons = exit_reasons(
             close=float(last) if last else 0.0,
@@ -89,7 +116,8 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
             peak=float(peak) if peak else None,
             days_held=days, bought_today=bought_today,
             ma20=ma, ma20_prev=ma_prev,
-            news_score=news_scores.get(sym), rules=rules)
+            news_score=news_scores.get(sym), rules=rules,
+            rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20)
         if not reasons:
             out.append(r)
             continue
@@ -232,6 +260,7 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                 # 会被误拒为"持仓数已达上限"（组合欠配）
                 if max_pos > 0:
                     n_hold -= 1
+                    slots -= 1
                 r["action"] = "hold"
                 r["reasons"].append(
                     f"行业 {ind} 仓位 {cur_share:.0%}（+本次预估 {nominal:.0%}）超上限 {max_ind:.0%}")

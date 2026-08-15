@@ -129,6 +129,17 @@ def should_retrain(store: SqliteStore, cfg: dict) -> tuple[bool, str]:
         return True, f"模型已 {age_days} 天未更新"
     ic = compute_ic(store, m["model_version"], cfg["ml"]["label_h"])
     if ic is None:
+        # 分 regime 生产时预测按 bull/bear 模型名落库，全量模型可能样本不足。
+        # 依次尝试 bull/bear，避免自训练监控因“看错模型”而失效。
+        for _regime in ("bull", "bear"):
+            _rm = store.latest_model("lgb", regime=_regime)
+            if not _rm:
+                continue
+            _ic = compute_ic(store, _rm["model_version"], cfg["ml"]["label_h"])
+            if _ic is not None:
+                ic = _ic
+                break
+    if ic is None:
         return False, "IC 样本不足，暂不重训"
     thr = cfg["ml"].get("ic_retrain_threshold", 0.02)
     icir_thr = cfg["ml"].get("icir_retrain_threshold", 0.15)

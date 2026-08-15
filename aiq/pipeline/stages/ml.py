@@ -49,11 +49,11 @@ from aiq.paper.account import PaperAccount
 from aiq.paper.live import execute_recommendations
 from aiq.pipeline.auto import is_paused, resolve_intraday_times
 from aiq.signals.decision import build_decision_chain
-from aiq.signals.regime import regime_params
+from aiq.signals.regime import detect_regime, regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holding_risk_sell, holdings_rebalance_sell)
 
-from aiq.pipeline.stages._shared import Stage
+from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
 logger = logging.getLogger(__name__)
 
@@ -64,12 +64,49 @@ class MlStage(Stage):
     name = "ML 推理"
 
     def run(self, ctx: CycleContext) -> None:
-        latest = ctx.store.latest_model("lgb")
+        # P（2026-08-13 分 regime 推理）：先检测当前 regime，选对应子模型——
+        # 训练侧已按牛/熊/震荡各训一个模型（IC +31%）；无对应模型时回退
+        # 全市场单模型（旧版）。regime 检测与 AggregateStage 同源（detect_regime
+        # 纯函数，同样输入同样输出，幂等）。
+        _regime = "neutral"
+        try:
+            _ib = ctx.view.market_index("000300") if ctx.view is not None else None
+            _breadth = None
+            if ctx.snapshot is not None and not ctx.snapshot.empty:
+                _chg = pd.to_numeric(ctx.snapshot.get("change_pct"), errors="coerce").dropna()
+                if len(_chg) > 10:
+                    _breadth = float((_chg > 0).mean())
+            _zt_avg = None
+            try:
+                _zrows = ctx.store.query(
+                    "SELECT trade_date, COUNT(*) AS n FROM limit_up_pool "
+                    "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 20")
+                if len(_zrows) >= 10:
+                    _zt_avg = float(np.mean([r["n"] for r in _zrows]))
+            except Exception:  # noqa: BLE001
+                pass
+            _regime = detect_regime(_ib, _breadth, _zt_avg)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("ML 阶段 regime 检测失败（neutral 兜底）: %s", _e)
+        ctx.regime = _regime
+
+        # P（2026-08-13 修复）：neutral（震荡市）不用分 regime 子模型——训练侧
+        # 已不再单独训练 neutral（样本少且 f_mkt_regime 剔除后数据同质，LightGBM
+        # 早停 1 棵树退化，IC≈0 实测）。neutral 直接回退全量单模型（含 f_mkt_regime
+        # 特征，能感知市场状态，震荡市有 0.068 IC 基线）。牛/熊用专门模型增强。
+        if _regime == "neutral":
+            latest = ctx.store.latest_model("lgb")   # 全量单模型（regime IS NULL）
+        else:
+            latest = ctx.store.latest_model("lgb", regime=_regime)
+            if latest is None:
+                # 回退：无该 regime 子模型（旧库）→ 全市场单模型
+                latest = ctx.store.latest_model("lgb")
         model_path = None
         if latest:
             model_path = registry.resolve_model_path(latest["path"],
                                                      ctx.cfg["paths"]["data_dir"])
             ctx.model_version = latest["model_version"]
+        logger.info("ML 推理 regime=%s 模型=%s", _regime, ctx.model_version)
         # P（2026-08-07 HuntPipeline #6）：模型缺失/特征为空是系统性故障——
         # 旧实现静默降级（predictions 空）→ 聚合层无候选 → 风控规则只遍历
         # recs → 持仓止损整体失明且周期报 ok 无告警。显式致命，让调度器/

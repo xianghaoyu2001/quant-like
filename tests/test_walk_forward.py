@@ -12,7 +12,8 @@ import pandas as pd
 import pytest
 
 from aiq.ml.walk_forward import (buffer_days, model_for_date,
-                                 predict_walk_forward, signals_from_scores)
+                                 predict_walk_forward, signals_from_scores,
+                                  model_for_date_regime)
 
 
 def _tiny_model(path: Path, seed: int = 0) -> None:
@@ -50,6 +51,21 @@ def test_model_for_date():
     assert model_for_date(models, "2025-12-31", 10) is None
     # 空列表
     assert model_for_date([], "2026-03-10", 10) is None
+
+
+def test_model_for_date_regime_does_not_pick_bear_for_all_days():
+    """分 regime 模型注册后，bull/neutral 日期不得回退到最新注册的 bear。"""
+    models = [
+        {"model_version": "full1", "regime": None, "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2025-12-31"},
+        {"model_version": "bull1", "regime": "bull", "trained_at": "2026-01-01T00:00:01+08:00",
+         "train_end_date": "2025-12-31"},
+        {"model_version": "bear1", "regime": "bear", "trained_at": "2026-01-01T00:00:02+08:00",
+         "train_end_date": "2025-12-31"},
+    ]
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="bull")["model_version"] == "bull1"
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="bear")["model_version"] == "bear1"
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="neutral")["model_version"] == "full1"
 
 
 def test_predict_walk_forward_segments(tmp_path):

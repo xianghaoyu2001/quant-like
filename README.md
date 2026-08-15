@@ -18,7 +18,6 @@
 - **持仓生命周期**：时间止损 / 成本止损 / 移动止盈 / 跌破均线 / 事件利空五类退出规则
   （config → risk_rules，纯规则层不依赖模型）
 - **组合约束**：单行业持仓上限、持仓数上限、动态分位买入阈值（弱市不硬凑信号）
-- **信号权重自动校准**：周日自动按三分量历史 IC 校准权重（带护栏），面板可查
 - **模拟盘**：虚拟账户跟踪推荐质量与盈亏（含建仓日期/峰值价，驱动止损规则）
 - **推送**：微信官方 iLink 通道 + 可选 Webhook 双通道；新信号推送 + 15:05 收盘总结 +
   持仓盘中异动告警（跌 ≥3% 即时推送）
@@ -71,7 +70,7 @@ python -m aiq.cli pause
 python -m aiq.cli resume
 python -m aiq.cli status
 
-# 启动调度器（前台常驻：主周期/收盘总结/盘后更新/自训练/权重校准）
+# 启动调度器（前台常驻：主周期/收盘总结/盘后更新/自训练）
 python -m aiq.cli run
 
 # 面板
@@ -89,7 +88,6 @@ dist\aiq.exe run        # exe 同目录放 config/ 与 .env 即可
 | 收盘总结 | 15:05 | 推送当日总结（资产/推荐数） |
 | 盘后更新 | 15:30 | 增量日线 / 财务 / 成分股 / 事件数据 / 快照归档清理 |
 | 自训练 | 周日 20:00 + IC 漂移触发 | LightGBM（多 seed/时间衰减/校准）+ RL 顺带重训（OOS 门槛） |
-| 权重校准 | 周日 06:00 | 三分量历史 IC → 信号权重自动更新（护栏 0.15~0.55） |
 
 - **LLM 预算熔断**：`llm.daily_budget_rmb`（默认 20 元/日），超出后周期自动降级纯 ML；
   花费明细在面板"成本与状态"页。
@@ -155,7 +153,6 @@ dist\aiq.exe run        # exe 同目录放 config/ 与 .env 即可
 - 周期阶段化：`aiq/pipeline/stages.py` 把主循环拆为 11 个独立 Stage，每阶段可跳过/降级/测试
 - LLM 成本：按日落库 `llm_cost_daily`，预算熔断 + 面板展示
 - 对账归因：`scripts/reconcile.py` 回测 vs 模拟盘逐笔对账 + 信号归因（ML 独有/LLM 修正/RL 否决）
-- 权重校准：`scripts/calibrate_weights.py --apply` 手动应用；调度器周日自动
 - 热备份：`scripts/backup_db.py`（sqlite backup API 在线备份，保留 3 份）
 - 便携自检：`scripts/portable_check.py`（完整性/新鲜度/磁盘/模型 age，面板可触发）
 - 代码风格：`ruff` 配置见 `pyproject.toml`；`requirements.txt` 版本已固定
@@ -168,7 +165,7 @@ aiq/           主包
   features/    特征管线（技术面 + 基本面公告日对齐）
   ml/          LightGBM / Purged CV / 标签 / walk-forward / 调参 / 模型注册
   llm/         DeepSeek 客户端 / 新闻情绪 / 多智能体链 / 成本追踪
-  signals/     信号聚合（ML×新闻×agent）+ 风险规则 + 权重校准
+  signals/     信号聚合（ML×新闻×agent）+ 风险规则
   rl/          PPO 仓位建议（env/训练/OOS 门槛）
   backtest/    事件驱动回测 + 撮合 + 绩效
   paper/       模拟盘
@@ -176,7 +173,7 @@ aiq/           主包
   scheduler/   APScheduler 作业
   pipeline/    周期编排（阶段化）/ 训练 / 回测 / 回放
 config/        主配置（config.yaml，无密钥）
-scripts/       init / fetch / train / 回放 / 校准 / 对账 / 备份 / 自检
+scripts/       init / fetch / train / 回放 / 对账 / 备份 / 自检
 tests/         防泄漏测试套件（108 项）
 dashboard/     Streamlit 面板
 ```

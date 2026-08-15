@@ -33,8 +33,5 @@ def test_signals_config_defaults():
     from aiq.config import load_config
     cfg = load_config()
     sig = cfg["signals"]
-    assert sig["w_ml"] == 0.45
-    assert sig["w_news"] == 0.30
-    assert sig["w_agent"] == 0.25
     assert sig["buy_threshold"] == 0.65
     assert sig["position_frac"] == 0.05

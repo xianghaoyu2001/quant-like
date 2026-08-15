@@ -55,13 +55,12 @@ ACTION_COLOR = {"buy": "🟢 买入", "sell": "🔴 卖出", "hold": "⚪ 观望
 # 计算口径说明（中文标注）
 CALC_NOTES = """
 **各列计算口径：**
-- **推荐度** = 动作（买入/卖出/观望）+ 置信度。动作由**最终分**阈值决定：≥0.65 买入、≤0.35 且（智能体判定卖出 或 持仓股新闻强利空≤-0.15）则卖出、其余观望；每周期额外把最终分最高的前 5 名（≥0.35，且非智能体观望、非 RL 强减持）标为"买入候选"。置信度 = |最终分-0.5|×2（0~1）。
+- **推荐度** = 动作（买入/卖出/观望）+ 置信度。买入 = ML 池内排名前 K（否决制：新闻/智能体只进 reasons 与过滤链否决，不参与加权）；卖出 = 仅由风控硬规则触发（时间/成本/移动止盈/MA/事件利空）。置信度 = ML 池内分位。
 - **算法分（0~100）** = LightGBM 预测的"未来 5 日前向收益"评分，在全市场做百分位排名后×100（1.0 表示预测最强）。
 - **LLM分（-100~100）** = 多智能体辩论裁定（方向×确信度：买入+1、观望 0、卖出-1，乘以确信度）×100；无辩论记录时用新闻/公告情绪分（-1~1）×100；显示"—"表示该股既未进 LLM 分析池也无新闻情绪（正常每周期前 20 名+持仓都会被分析）。
-- **最终分（0~1）** = 0.45×算法分(归一化) + 0.3×新闻情绪（正负都算：利好加分、利空减分） + 0.25×max(0,智能体裁定分)。
-- **RL 与信号融合** = RL 建议减持 ≥5% 时否决该股买入；RL 建议增持时按增持比例放大买入预算（单只上限 15%），并展示在 RL建议 列。
+- **模型** = 按当日 regime（牛/熊/震荡）自动选对应子模型（分 regime 训练，实证 OOS IC +31%），信号页展示所用模型版本。
 - **LLM 时间因素**：解读严格按决策时刻 as-of（新闻按发布时间、日线盘中不含当日/收盘后含当日、基本面按公告日），绝不使用未来数据；新闻提示词含发布时间，可区分旧闻与新消息。
-- **说明**：新闻/公告源为东财直连（EmQuoteProvider，个人网络实测可用，2026-08-01 已实测）；模型为基线，样本外 IC≈0.06（弱信号），请人工复核后下单。
+- **说明**：新闻/公告源为东财直连（EmQuoteProvider，个人网络实测可用，2026-08-01 已实测）；RL（PPO）经 OOS 复验无决策价值已禁用；样本外 IC≈0.07（弱信号），请人工复核后下单。
 """
 
 
@@ -287,7 +286,7 @@ def _task_progress_ui(task: str, title: str, stale_s: int = 1200) -> None:
 
 
 st.title("AI 量化交易工具")
-st.caption("LightGBM 算法选股 × DeepSeek 多智能体辩论 × RL 仓位建议（仅供研究参考，人工下单）")
+st.caption("LightGBM 分 regime 选股 × DeepSeek 多智能体辩论（仅供研究参考，人工下单）")
 
 # 顶部 KPI 概览（一眼掌握全局，可读性）
 def _overview_kpis() -> None:
@@ -357,8 +356,10 @@ with tab_sig:
         _cand = (df["action"] == "buy") & (df.get("is_candidate", 0).fillna(0) == 1)
         # P（2026-08-12 4B-3）：已持仓的 hold 标"持有中"（与观望区分——
         # 用户曾困惑"持仓股为何显示观望"）
-        _held = {str(r[0]) for r in store.query(
-            "SELECT symbol FROM paper_position WHERE qty>0").fetchall()}
+        # P（2026-08-13 修复）：store.query 返回 list[dict]，非 sqlite 游标——
+        # 原 `.fetchall()` 报 AttributeError（打包版面板打开实时信号页即崩）
+        _held = {str(r["symbol"]) for r in store.query(
+            "SELECT symbol FROM paper_position WHERE qty>0")}
         _hold_held = (df["action"] == "hold") & df["symbol"].isin(_held)
         df["推荐度"] = _act.where(~_cand, _act + "(候选)")
         df["推荐度"] = df["推荐度"].where(~_hold_held, "持有中")
@@ -380,12 +381,11 @@ with tab_sig:
                "LLM分"] = "无异议"
         df["最终分"] = df["final_score"].round(3)
 
-        # RL（PPO）仓位建议：rl_weight 非零 = 建议增持/减持（结合组合再平衡目标）
-        def _fmt_rl(w):
-            if w is None or (isinstance(w, float) and pd.isna(w)) or w == 0:
-                return "—"
-            return ("+" if w > 0 else "") + f"{w * 100:.1f}%"
-        df["RL建议"] = df["rl_weight"].map(_fmt_rl)
+        # P（2026-08-13 分 regime）：展示本周期所用模型版本（牛/熊/震荡各训一个，
+        # 决策链按当日 regime 自动选）——替换已禁用的 RL 建议列
+        _mv = store.query_one(
+            "SELECT model_version FROM prediction ORDER BY ts DESC LIMIT 1")
+        df["模型"] = _mv["model_version"] if _mv else "—"
         # 持仓标注（可读性）：持仓股显示名加 📌 前缀 + 独立"持仓"列
         holdings = {r["symbol"] for r in store.query("SELECT symbol FROM paper_position")}
         df["持仓"] = df["symbol"].isin(holdings).map({True: "📌 持仓", False: ""})
@@ -444,12 +444,13 @@ with tab_sig:
         df["模型原始分"] = df["raw_score"].fillna(0).round(3)
         _reasons = df["reasons"].fillna("")
         df["原因"] = _reasons.where(_reasons.astype(str) != "", other="—")
-        show = df[["显示名", "持仓", "推荐度", "算法分", "模型原始分", "LLM分", "RL建议",
+        show = df[["显示名", "持仓", "推荐度", "算法分", "模型原始分", "LLM分", "模型",
                   "现价", "卖出参考", "最终分", "原因"]].rename(
             columns={"显示名": "股票"})
         st.subheader(f"最近周期 {cid}（信号 {len(df)} 条）")
         st.caption("现价 = 腾讯实时行情（30 秒缓存，候选/持仓行）+ 周期快照（其余行）；"
-                   "卖出参考 = 持仓行动态止盈线/成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）。")
+                   "卖出参考 = 持仓行动态止盈线/成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）；"
+                   "模型 = 当日 regime（牛/熊/震荡）自动选用的子模型。")
         if (df["news_score"].fillna(0) == 0).all() and not df.empty:
             st.caption("注：本周期新闻/公告情绪为空（个别公告源不可达），LLM 分来自多智能体辩论裁定。")
         st.dataframe(
@@ -462,7 +463,6 @@ with tab_sig:
                 "模型原始分": st.column_config.NumberColumn(
                     "模型原始分", format="%.3f"),
                 "LLM分": st.column_config.NumberColumn("LLM分", format="%.1f"),
-                "RL建议": st.column_config.TextColumn("RL建议"),
             })
         buys = df[df["action"] == "buy"]
         sells = df[df["action"] == "sell"]
@@ -693,31 +693,38 @@ with tab_console:
                    f"{ic_info['ic_mean']:.3f}" if ic_info else "待样本积累")
         ic2.metric("样本外ICIR", f"{ic_info['icir']:.2f}" if ic_info else "-")
 
-        # ---- 算法模型实时信息（LGB + RL + 预测分布）----
+        # ---- 算法模型实时信息（分 regime LGB + 预测分布）----
         st.subheader("算法模型实时信息")
         model_dir = Path(cfg["paths"]["data_dir"]) / "models"
-        # LGB 详细
+        # 分 regime 模型：牛/熊/震荡各一个，决策链按当日 regime 选
         lc1, lc2, lc3 = st.columns(3)
         lc1.metric("LGB 特征数", metrics.get("n_features", "-"))
         lc2.metric("LGB 目标", "LambdaRank" if metrics.get("objective") == "lambdarank" else "回归")
         lc3.metric("训练截止", str(metrics.get("train_end_date", "-")))
-        # RL (PPO) 模型：文件 glob 最新
-        import glob as _glob
-        ppo_zips = sorted(_glob.glob(str(model_dir / "ppo_*.zip"))) if model_dir.exists() else []
-        rc1, rc2, rc3 = st.columns(3)
-        if ppo_zips:
-            latest_ppo = ppo_zips[-1]
-            import os as _os
-            import time as _time
-            rc1.metric("RL 模型", _os.path.basename(latest_ppo)[-15:])
-            rc2.metric("RL 训练时间", str(pd.Timestamp.fromtimestamp(_os.path.getmtime(latest_ppo)).strftime("%m-%d %H:%M")))
-            rc3.metric("RL 候选数", "20")
-            st.caption(f"RL 模型共 {len(ppo_zips)} 个留档；推理时加载最新。RL 随 LightGBM 每周日自动重训。")
-        else:
-            rc1.metric("RL 模型", "无")
-            rc2.metric("RL 训练时间", "-")
-            rc3.metric("RL 候选数", "-")
-            st.caption("无 PPO 模型——RL 仓位建议未启用。可运行 python scripts/train_rl.py 训练。")
+        # P（2026-08-13 分 regime 展示）：三档子模型各自 IC——替换已禁用的 RL 卡片
+        try:
+            _reg_rows = store.query(
+                "SELECT regime, model_version, metrics_json FROM model_registry "
+                "WHERE kind='lgb' AND regime IS NOT NULL ORDER BY trained_at DESC")
+            _seen: set[str] = set()
+            _reg_ic: dict[str, float] = {}
+            for _r in _reg_rows:
+                if _r["regime"] in _seen:
+                    continue
+                _seen.add(_r["regime"])
+                _m = _json.loads(_r["metrics_json"] or "{}")
+                _reg_ic[_r["regime"]] = _m.get("ic_valid")
+            if _reg_ic:
+                rc1, rc2, rc3 = st.columns(3)
+                rc1.metric("牛模型 IC", f"{_reg_ic.get('bull', float('nan')):.3f}" if "bull" in _reg_ic else "-")
+                rc2.metric("熊模型 IC", f"{_reg_ic.get('bear', float('nan')):.3f}" if "bear" in _reg_ic else "-")
+                rc3.metric("震荡模型 IC", f"{_reg_ic.get('neutral', float('nan')):.3f}" if "neutral" in _reg_ic else "-")
+                st.caption("分 regime 训练：牛/熊/震荡各训一个模型，决策链按当日 regime 自动选用"
+                           "（实证：单模型 IC 0.068 → 分 regime 加权 0.085，+31%）。")
+            else:
+                st.caption("尚无分 regime 模型（旧版单模型）。")
+        except Exception:  # noqa: BLE001
+            pass
         # 当前周期预测区分度（防模型退化监控）
         # P（2026-08-05）：用 raw_score（模型原始分）——原用 ml_score（池内归一化
         # 分，90%+ 池外行恒为 0.5 常数）→ 唯一值被稀释 → 误报"区分度过低"
@@ -735,7 +742,6 @@ with tab_console:
                     st.warning("⚠ 当前模型预测区分度过低（退化风险），建议触发重训")
                 else:
                     st.caption(f"预测区分度 {sig[0]['d']}/{sig[0]['n']}（>0.5% 为健康）")
-        # RL 仓位建议已并入「实时信号」页签（RL建议 列），此处不再重复展示
 
     # ---- 立即执行（子进程运行，不占面板进程；进度经 progress 文件回传）----
     st.subheader("立即执行")
@@ -1138,29 +1144,14 @@ with tab_cost:
     else:
         st.info("暂无成本记录（DeepSeek 调用后自动统计）")
 
-    st.subheader("信号权重（自动校准，P1-2.7）")
-    wrow = store.query_one("SELECT v FROM app_state WHERE k='signal_weights'")
-    wdate = store.query_one("SELECT v FROM app_state WHERE k='signal_weights_date'")
-    if wrow and wrow["v"]:
-        try:
-            import json as _json
-            w = _json.loads(wrow["v"])
-            st.write("生效权重：ML {:.3f} / 新闻 {:.3f} / 智能体 {:.3f}".format(
-                w.get("ml_score", 0), w.get("news_score", 0), w.get("agent_sig", 0)))
-            if wdate:
-                st.caption(f"校准时间：{wdate['v']}")
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        st.caption("未启用自动校准（config signals.weight_calibrate_auto 或尚未运行校准任务）")
-
     st.subheader("模型时间线（walk-forward 回放，P0-1）")
     models = pd.DataFrame(store.query(
-        "SELECT model_version, trained_at, train_end_date, metrics_json "
+        "SELECT model_version, regime, trained_at, train_end_date, metrics_json "
         "FROM model_registry WHERE kind='lgb' ORDER BY trained_at"))
     if not models.empty:
-        show = models[["model_version", "trained_at", "train_end_date"]].copy()
+        show = models[["model_version", "regime", "trained_at", "train_end_date"]].copy()
         st.dataframe(show, use_container_width=True)
+        st.caption("regime = bull/neutral/bear（分 regime 训练的子模型）；空 = 旧版全市场单模型。")
         try:
             import json as _json
             last = _json.loads(models.iloc[-1]["metrics_json"] or "{}")

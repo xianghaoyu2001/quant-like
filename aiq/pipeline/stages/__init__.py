@@ -103,3 +103,7 @@ def run_stages(ctx: CycleContext, stages: list[Stage] | None = None) -> None:
         except Exception as e:  # noqa: BLE001
             if st.fatal:
                 ctx.status = "error"
+                ctx.error = str(e)
+                logger.exception("[%s] 致命阶段 %s 失败: %s", ctx.cycle_id, st.name, e)
+                break
+            logger.warning("[%s] 非致命阶段 %s 失败（降级继续）: %s", ctx.cycle_id, st.name, e)
