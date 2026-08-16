@@ -303,6 +303,11 @@ def cmd_replay(args) -> int:
     """全链路回放回测（P0-2）：决策路径=实盘（ML+新闻+智能体+风险规则）。"""
     from aiq.pipeline.replay import run_replay_backtest
     result = run_replay_backtest(start=args.start, end=args.end, top_k=args.top_k)
+    # P（2026-08-16）：任务锁占用时返回 skipped_busy_* 字符串——原直接取
+    # .metrics 抛 AttributeError（CLI 崩溃而非友好提示）
+    if isinstance(result, str):
+        print(result)
+        return 1
     m = result.metrics
     print(f"回放完成 {result.run_id}：总收益 {m.get('total_return', 0):.2%} "
           f"年化 {m.get('annual_return', 0):.2%} 夏普 {m.get('sharpe', 0):.2f} "
