@@ -30,4 +30,9 @@ def build_job_specs(cfg: dict) -> list[JobSpec]:
     specs.append(JobSpec("retrain_check",
                          str(cfg["schedule"].get("retrain_check", "sun 20:00")),
                          executor="train"))
+    # A（2026-08-16）：pe_ttm/ps_ttm（百度源）每周自动回补——M3 每日快照只覆盖
+    # pb/换手/市值（口径一致列），pe/ps 此前靠手动跑 fetch_valuation
+    specs.append(JobSpec("valuation_backfill",
+                         str(cfg["schedule"].get("valuation_backfill", "sun 22:30")),
+                         executor="train"))
     return specs

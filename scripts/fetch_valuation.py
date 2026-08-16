@@ -26,36 +26,7 @@ from aiq.data.sqlite_store import SqliteStore  # noqa: E402
 from aiq.ml import registry  # noqa: E402
 
 
-def fetch_valuation_akshare(symbol: str, start: str, end: str) -> pd.DataFrame:
-    """akshare 百度接口逐日估值 → DataFrame(symbol, trade_date, pe_ttm, pb_mrq)。"""
-    import akshare as ak
-
-    def _one(indicator: str) -> pd.DataFrame:
-        df = ak.stock_zh_valuation_baidu(symbol=symbol, indicator=indicator,
-                                         period="全部")
-        if df is None or df.empty or "date" not in df.columns or "value" not in df.columns:
-            return pd.DataFrame(columns=["date", "value"])
-        df = df.rename(columns={"date": "date", "value": "value"})
-        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        df["value"] = pd.to_numeric(df["value"], errors="coerce")
-        return df[(df["date"] >= start) & (df["date"] <= end)]
-
-    pe = _one("市盈率(TTM)")
-    pb = _one("市净率")
-    if pe.empty and pb.empty:
-        return pd.DataFrame()
-    out = pd.DataFrame({"symbol": [symbol] * 0})
-    if not pe.empty:
-        pe = pe.rename(columns={"value": "pe_ttm"})
-        out = pe
-    if not pb.empty:
-        pb = pb.rename(columns={"value": "pb_mrq"})
-        out = pb if out.empty else out.merge(pb, on="date", how="outer")
-    if out.empty:
-        return pd.DataFrame()
-    out["symbol"] = symbol
-    out["trade_date"] = out["date"]
-    return out[["symbol", "trade_date", "pe_ttm", "pb_mrq"]]
+from aiq.data.valuation import fetch_valuation_akshare  # noqa: F401  # 单一实现（调度回补共用）
 
 
 def fetch_turnover_sina(symbol: str, start: str, end: str) -> pd.DataFrame:

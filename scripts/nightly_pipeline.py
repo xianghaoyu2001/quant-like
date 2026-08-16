@@ -63,10 +63,11 @@ def wait_backfill(timeout_min: int = 100) -> None:
 
 
 def run_training() -> str:
-    log("开始重训（删除特征缓存以纳入回填的情绪数据）…")
-    for f in (DATA / "cache").glob("features_*.pkl"):
-        f.unlink()
-        log(f"已删特征缓存 {f.name}")
+    log("开始重训…")
+    # P（2026-08-16 修正）：不再删除特征缓存——缓存 redesign 后存"原始特征"，
+    # 情绪/横截面在读取时后处理（pipeline.compute_features_cached），情绪回填
+    # 无需删缓存；旧逻辑每周白白触发 ~25 分钟全量重算。仅在特征代码变更
+    # （缓存键含 mtime）时自然全量重建。
     r = subprocess.run([str(VENV), "-c",
                         "from aiq.pipeline.train import run_training; "
                         "print(run_training(), flush=True)"],

@@ -40,41 +40,6 @@ ENV_PATH = Path(os.environ.get("AIQ_ENV", PROJECT_ROOT / ".env"))
 _config_cache: dict | None = None
 _config_mtime: tuple[float, float] | None = None
 
-_DEFAULTS: dict[str, Any] = {
-    "paths": {"data_dir": "./data", "db_file": "aiq.db"},
-    "universe": {"boards": ["688", "689", "300", "301", "600", "601", "603", "605",
-                            "000", "001", "002", "003"],
-                 "include_main_board": False, "exclude_st": True,
-                 "min_market_cap": 20e8, "min_price": 5.0, "max_price": 500.0,
-                 "top_n_candidates": 20},
-    "ml": {"label_h": 5, "label_threshold": 0.03, "train_years": 5, "retrain_weekly": True,
-           "use_ranker": True, "ic_retrain_threshold": 0.02, "min_bars": 100,
-           "lgb_params": {"n_estimators": 1000, "learning_rate": 0.05, "num_leaves": 31,
-                          "min_child_samples": 20, "feature_fraction": 0.8,
-                          "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l1": 0.1,
-                          "lambda_l2": 0.1, "early_stopping_rounds": 100, "seed": 42}},
-    "llm": {"enabled": True, "base_url": "https://api.deepseek.com", "model": "deepseek-v4-flash",
-            "thinking_mode": True, "timeout_s": 60, "max_retries": 3, "json_mode": True,
-            "tokens_per_cjk_char": 0.6, "analysis_top_n": 20, "analyze_holdings": True,
-            "deep_dive_top_n": 5},
-    "rl": {"enabled": True, "train_window_years": 2, "max_weight": 0.3,
-           "lambda_drawdown": 1.0, "lambda_turnover": 0.05,
-           "fee_rate": 0.0013, "adjust_threshold": 0.05, "seed": 42},
-    "signals": {"buy_threshold": 0.65, "sell_threshold": 0.35,
-                "sell_ml_threshold": 0.25, "position_frac": 0.05, "max_frac": 0.15},
-    "backtest": {"initial_capital": 1000000.0, "commission_rate": 0.00025, "min_commission": 5.0,
-                 "stamp_tax_rate": 0.0005, "transfer_fee_rate": 0.00001, "slippage": 0.001,
-                 "fill_on": "next_open", "benchmark": "000300"},
-    "paper": {"initial_capital": 1000000.0, "account_name": "模拟盘"},
-    "push": {"mode": "only_on_signal", "close_summary_time": "15:05", "max_daily_pushes": 5,
-             "min_new_signals_to_push": 1, "include_reasons": True},
-    "schedule": {"timezone": "Asia/Shanghai", "intraday_interval_minutes": 30,
-                 "intraday_times": [],
-                 "daily_update": "15:30", "retrain_check": "sun 20:00"},
-    "logging": {"level": "INFO", "file": "logs/aiq.log"},
-}
-
-
 def _deep_merge(base: dict, override: dict) -> dict:
     out = dict(base)
     for k, v in override.items():
@@ -121,23 +86,22 @@ def load_config() -> dict[str, Any]:
     global _config_cache, _config_mtime
     if _config_cache is not None and mtime == _config_mtime:
         return copy.deepcopy(_config_cache)
-    cfg: dict = _deep_merge(_DEFAULTS, {})  # deep copy defaults
+    # P（2026-08-16 收敛）：默认值**单一来源 = pydantic schema**（原 _DEFAULTS
+    # 字典层已删除——三层默认互相打架，死键靠它借尸还魂）。合并顺序：
+    # schema 默认 → yaml 显式值。
+    cfg: dict = {}
     if CONFIG_PATH.exists():
         with CONFIG_PATH.open(encoding="utf-8") as f:
             # P（2026-08-12 重写）：重复键检测——yaml 同键静默覆盖曾两次
             # 造成配置段丢失（ml 段、llm/rl/signals 段）——现在直接报错
             user_cfg = yaml.load(f, Loader=_UniqueKeyLoader) or {}
-        cfg = _deep_merge(cfg, user_cfg)
-    # P（2026-08-04 审计 Deploy）：schema 默认兜底在 yaml 之上——旧实现 _DEFAULTS
-    # 的过时值（rl.lambda_turnover=0.3 vs schema 0.05、backtest.benchmark=000688
-    # 撞码个股 vs schema 000300）在 yaml 缺键时压过 schema 默认。合并顺序改为
-    # _DEFAULTS → yaml → schema 默认（yaml 显式值仍优先）。
+            cfg = dict(user_cfg)
     try:
         from aiq.config_schema import AppConfig
         schema_defaults = AppConfig().model_dump()
         cfg = _deep_merge(schema_defaults, cfg)
     except Exception as _e:  # noqa: BLE001
-        logger.warning("schema 默认兜底失败（用旧合并）: %s", _e)
+        logger.warning("schema 默认兜底失败（仅用 yaml 值）: %s", _e)
     # P0-5：pydantic schema 校验（未知 key 警告、类型/值错误启动即报错）
     try:
         from aiq.config_schema import validate_config

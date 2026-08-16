@@ -170,13 +170,15 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
               persist_regime=False)
         active = [r for r in recs if r["action"] in ("buy", "sell")]
         if active:
-            # P（2026-08-10 动态仓位）：regime 仓位系数随信号输出（与实盘
-            # PaperStage 的 position_frac 一致——回测-实盘同构；engine 按
-            # position_frac/基础仓位缩放 target 权重，现金保留）
-            from aiq.signals.regime import regime_params as _rp
-            _pf = float(_rp(cfg, _regime)["position_frac"])
+            # P（2026-08-16 parity）：仓位语义单一实现 = signals.sizing（与实盘
+            # AggregateStage 同源——regime 覆盖 + 熊市宽度减半），max_positions/
+            # max_frac 一并传给引擎（引擎此前恒用基础档 8 只/0.3 上限）
+            from aiq.signals.sizing import effective_sizing as _es
+            _sz = _es(cfg, _regime, breadth_by_date.get(dstr))
             out[dstr] = {"recs": [(r["symbol"], r["final_score"]) for r in active],
-                         "position_frac": _pf}
+                         "position_frac": _sz["position_frac"],
+                         "max_positions": _sz["max_positions"],
+                         "max_frac": _sz["max_frac"]}
     return out
 
 

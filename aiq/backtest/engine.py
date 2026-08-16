@@ -222,41 +222,48 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                       all_trades.append(_t)
               pending_sells.pop(_sym, None)
         if T is not None:
-            # P（2026-08-10 动态仓位）：signals 值为 {"recs", "position_frac"}
-            # 时按 regime 仓位系数缩放 target 权重（现金保留——回测与实盘一致）；
-            # 兼容旧格式 list[(symbol, score)]
+            # P（2026-08-16 parity 根治）：dict 信号（replay 全链路）的敞口语义
+            # 与实盘 AggregateStage 完全同构——
+            #   每只 target = position_frac（扁平，非评分加权归一），
+            #   单只上限 max_frac，总敞口 = 候选数×pf（候选稀疏日不满仓——
+            #   旧实现按 pf×N 投满，稀疏日虚增敞口）；max_positions 用当日
+            #   regime 档（牛 10/熊 6），不再恒用基础 8。
+            # list 信号（离线 ML-only 快速回测）保留评分加权旧口径。
             _sig = signals[T]
             _pos_frac = None
+            _max_frac_sig = None
+            _max_pos_sig = None
             if isinstance(_sig, dict):
-                _recs, _pos_frac = _sig["recs"], float(_sig.get("position_frac", 0.05))
+                _recs = _sig["recs"]
+                _pos_frac = float(_sig.get("position_frac", 0.05))
+                _max_frac_sig = _sig.get("max_frac")
+                _max_pos_sig = _sig.get("max_positions")
             else:
                 _recs = _sig
             if target_provider is not None:
                 target = target_provider(T, broker)
+            elif _pos_frac is not None:
+                if _pos_frac <= 0:
+                    target = {}  # 显式 0 = 空仓（与实盘 PaperStage 空仓门一致）
+                else:
+                    _picked = list(_top_k_weights(_recs, top_k, min_score).keys())
+                    _cap = float(_max_frac_sig) if _max_frac_sig else _pos_frac
+                    target = {s: min(_pos_frac, _cap) for s in _picked}
             else:
                 _wp = float(_bt.get("weight_power", 2.0))
                 target = _top_k_weights(_recs, top_k, min_score, weight_power=_wp)
-                # P（审查 P2 修复）：敞口语义对齐实盘——每只 position_frac×资本、
-                # 最多 max_positions 只 → 目标权重和 = pf×N/100（旧实现 20×pf，
-                # 中性 5%→100% 满仓——牛/中性无差别且超实盘 2.5 倍敞口）
-                if _pos_frac is not None and _pos_frac > 0:
-                    _np = _max_positions or 8  # 实盘 regime 中性档 8 只
-                    # P（2026-08-11 修复）：pf 是小数（0.05=5%），实盘敞口=
-                    # pf×N（8×5%=40%）——旧公式多除 100（0.4%——买不起一手）
-                    _scale = min(1.0, _pos_frac * _np)
-                    target = {s: w * _scale for s, w in target.items()}
-                elif _pos_frac is not None:
-                    target = {}  # 显式 0 = 空仓（与实盘 PaperStage 空仓门一致）
+            # 持仓数上限：dict 路径用当日 regime 档（与实盘同源），list 路径用基础档
+            _np_eff = int(_max_pos_sig) if _max_pos_sig else _max_positions
             # P（2026-08-09 同构）：持仓数上限（实盘 enforce_portfolio_caps 语义）——
             # 持仓已满时新候选不买；未满时按信号分保留剩余名额
-            if _max_positions > 0:
+            if _np_eff > 0:
                 _n_hold = len(broker.positions)
                 _new = [s for s in target if s not in broker.positions]
-                if _n_hold >= _max_positions and _new:
+                if _n_hold >= _np_eff and _new:
                     target = {s: w for s, w in target.items()
                               if s in broker.positions}
-                elif _new and len(_new) > (_max_positions - _n_hold):
-                    _room = _max_positions - _n_hold
+                elif _new and len(_new) > (_np_eff - _n_hold):
+                    _room = _np_eff - _n_hold
                     _sc = dict(_recs)
                     _keep = set(sorted(_new, key=lambda s: _sc.get(s, 0.0),
                                        reverse=True)[:_room])

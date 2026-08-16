@@ -224,6 +224,7 @@ class ScheduleConfig(BaseModel):
     intraday_times: list[str] = []
     daily_update: str = "15:30"
     retrain_check: str = "sun 20:00"
+    valuation_backfill: str = "sun 22:30"  # pe_ttm/ps_ttm 百度源每周自动回补
     snapshot_retention_days: int = 5      # 盘中快照保留（最近 N 天全量，更早聚合归档）
 
 

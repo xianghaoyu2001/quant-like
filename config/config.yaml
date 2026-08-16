@@ -151,6 +151,7 @@ schedule:
   intraday_times: []                # 显式周期时间（可选，优先级高于间隔）
   daily_update: "15:30"
   retrain_check: "sun 20:00"
+  valuation_backfill: "sun 22:30"   # pe_ttm/ps_ttm 百度源每周自动回补（约 30 分钟）
   snapshot_retention_days: 5        # 盘中快照保留（更早的按日聚合归档）
 
 risk_rules:

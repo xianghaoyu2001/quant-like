@@ -189,6 +189,24 @@ def retrain_check() -> None:
         logger.exception("自训练失败: %s", e)
 
 
+def valuation_backfill() -> None:
+    """pe_ttm/ps_ttm 周期回补（周日 22:30，spec 唯一来源=specs.py）。"""
+    from aiq.common.task_lock import acquire_task_lock, release_task_lock
+    _cfg = load_config()
+    if not acquire_task_lock(_cfg["paths"]["data_dir"], "valuation_backfill"):
+        logger.warning("已有 valuation_backfill 在运行，跳过本次")
+        return
+    try:
+        store = _store(_cfg)
+        from aiq.ml import registry
+        from aiq.data.valuation import backfill_recent
+        backfill_recent(store, registry.current_data_version())
+    except Exception as e:  # noqa: BLE001
+        logger.exception("估值回补失败: %s", e)
+    finally:
+        release_task_lock(_cfg["paths"]["data_dir"], "valuation_backfill")
+
+
 def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
     """APScheduler 版作业表（dev 用；spec 唯一来源 = scheduler/specs.py，
     与 exe 的 SimpleScheduler 共享同一清单，P）。"""
@@ -220,5 +238,10 @@ def build_scheduler(cfg: dict | None = None) -> BackgroundScheduler:
             day, hh, mm = _parse_retrain_time(sp.spec)
             sched.add_job(retrain_check, CronTrigger(day_of_week=day,
                                                      hour=hh, minute=mm),
+                          id=sp.job_id, executor="train")
+        elif sp.job_id == "valuation_backfill":
+            day, hh, mm = _parse_retrain_time(sp.spec, "sun 22:30")
+            sched.add_job(valuation_backfill, CronTrigger(day_of_week=day,
+                                                          hour=hh, minute=mm),
                           id=sp.job_id, executor="train")
     return sched

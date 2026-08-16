@@ -29,9 +29,13 @@ def test_load_config_cached_and_invalidated(tmp_path, monkeypatch):
 
 
 def test_signals_config_defaults():
-    """signals 配置段默认值（P3-2 魔法数字配置化）。"""
+    """signals 配置段默认值（P3-2 魔法数字配置化）。
+
+    P（2026-08-16）：buy_threshold/sell_threshold 等死键随 _DEFAULTS 层删除
+    （否决制重构后决策链不读——只断言活键）。"""
     from aiq.config import load_config
     cfg = load_config()
     sig = cfg["signals"]
-    assert sig["buy_threshold"] == 0.65
     assert sig["position_frac"] == 0.05
+    assert sig["max_frac"] == 0.15
+    assert sig["top_k_recommend"] == 5

@@ -20,6 +20,7 @@ from aiq.data.industry import load_industry_map
 from aiq.data.sqlite_store import SqliteStore
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
+from aiq.signals.sizing import effective_sizing
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holdings_rebalance_sell)
 from aiq.pipeline.stages._shared import CycleContext, Stage
@@ -111,18 +112,17 @@ class AggregateStage(Stage):
         ctx.active_recs = active_recs
         ctx.n_recs = len(active_recs)
         paper_capital = float(ctx.cfg["paper"]["initial_capital"])
-        position_frac = rp["position_frac"]
-        max_frac = rp["max_frac"]
-        # P：熊市宽度缩仓——当日上涨占比 <40% 时基础仓位再减半（6-7 月市场特征）
-        # （breadth 在决策链内计算，此处从快照重算——仅用于仓位减半，非决策）
+        # P（2026-08-16 parity）：仓位语义单一实现 = signals.sizing.effective_sizing
+        # （实盘/回放/回测引擎三处共用；熊市宽度减半在内——breadth 从快照重算，
+        # 仅用于仓位减半，非决策）
         breadth = None
         if ctx.snapshot is not None and not ctx.snapshot.empty:
             _chg = pd.to_numeric(ctx.snapshot.get("change_pct"), errors="coerce").dropna()
             if len(_chg) > 10:
                 breadth = float((_chg > 0).mean())
-        if (sig.get("bear_width_halving", True) and ctx.regime == "bear"
-                and breadth is not None and breadth < 0.40):
-            position_frac *= 0.5
+        _sizing = effective_sizing(ctx.cfg, ctx.regime, breadth)
+        position_frac = _sizing["position_frac"]
+        max_frac = _sizing["max_frac"]
         snap = ctx.snapshot
         for r in active_recs:
             price = None

@@ -8,7 +8,7 @@
     ret_fwd[T] = close[T+1+h] / open[T+1] - 1   （T 收盘信号 → T+1 开盘入场 → T+1+h 收盘出场）
 因子只使用 <=T 的历史数据（rolling/pct_change 天然 as-of，无未来函数）。
 
-运行：python research/factor_ic.py [--start 2024-01-01] [--min-days 400]
+运行：python research/factor_ic.py（新因子批次直接扩展 FACTORS 字典——原 factor_ic2/ic3 批次快照已并入 git 历史） [--start 2024-01-01] [--min-days 400]
 """
 from __future__ import annotations
 
