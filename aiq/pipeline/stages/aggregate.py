@@ -10,55 +10,22 @@
 阶段顺序：校验 → 快照 → 股票池 → 特征 → ML → LLM 池/新闻 → 智能体 → 聚合
 → 模拟盘 → 盘中告警 → 推送。
 """
-
 from __future__ import annotations
-
 import json
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Callable
-
-import numpy as np
 import pandas as pd
-
-from aiq.backtest.broker import BarInfo, round_buy_qty
-from aiq.common import calendar as _calendar
-from aiq.common.constants import price_limit_ratio
-from aiq.common.net import run_with_deadline
-from aiq.common.timezone import now as now_cn
-from aiq.config import load_config
-from aiq.data.events import load_events_asof
+from aiq.backtest.broker import round_buy_qty
 from aiq.data.industry import load_industry_map
-from aiq.data.point_in_time import PointInTimeView
-from aiq.data.provider import DataProvider
 from aiq.data.sqlite_store import SqliteStore
-from aiq.data.universe import build_universe
-from aiq.features.pipeline import load_sentiment_by_date, compute_features
-from aiq.llm.agents_bridge import AnalysisContext, get_agent_port
-from aiq.llm.agents_local import _fmt_ctx
-from aiq.llm.cost import make_tracker, over_budget
-from aiq.llm.deepseek_client import DeepSeekClient
-from aiq.llm.sentiment import aggregate_symbol_score, score_news_sentiment
-from aiq.ml import registry
-from aiq.ml.lgb_model import predict as lgb_predict
-from aiq.notify.weixin_channel import WeixinChannel
-from aiq.paper.account import PaperAccount
-from aiq.paper.live import execute_recommendations
-from aiq.pipeline.auto import is_paused, resolve_intraday_times
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
                                     holdings_rebalance_sell)
-
 from aiq.pipeline.stages._shared import CycleContext, Stage
 
 logger = logging.getLogger(__name__)
 
-# 单实例运行：跨进程锁在 run_cycle 薄壳中处理（_acquire_cycle_lock）
-_stage_thread_lock = threading.Lock()
 
 class AggregateStage(Stage):
     name = "聚合"
@@ -99,9 +66,9 @@ class AggregateStage(Stage):
             recs = apply_risk_rules(recs, meta, bars_lookup, ctx.news_scores,
                                     rules_cfg, ctx.now.date().isoformat())
             # P（2026-08-11 持仓替换）：实盘补齐回测引擎的 TopkDropout 语义——
-            # 持仓不在 top5 且分低于新买最低分 → 卖（不卖高买低）。此前
-            # holding_risk_sell 未接线，满仓后组合锁死（回测 +30% vs 实盘 0 换手
-            # 的分叉根源）。顺序：风控卖出 → 替换卖出 → 组合上限。
+            # 持仓不在 top5 且分低于新买最低分 → 卖（不卖高买低；接线前满仓后
+            # 组合锁死，是回测 +30% vs 实盘 0 换手的分叉根源）。
+            # 顺序：风控卖出 → 替换卖出 → 组合上限。
             _sig = ctx.cfg.get("signals", {})
             if bool(_sig.get("holdings_rebalance", True)):
                 # P（2026-08-11 用户指出）：实盘 30 分钟周期 vs 回测 5 日调仓

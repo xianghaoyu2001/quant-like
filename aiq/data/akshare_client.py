@@ -75,13 +75,6 @@ class AkshareClient:
         return df
 
     # ---------- 财务指标 ----------
-    def get_financial_indicators(self, symbol: str) -> pd.DataFrame:
-        df = _retry(
-            lambda: self.ak.stock_financial_analysis_indicator(symbol=symbol),
-            f"财务指标 {symbol}")
-        return df
-
-    # ---------- 指数日线 ----------
     def get_index_daily(self, symbol: str) -> pd.DataFrame:
         df = _retry(lambda: self.ak.stock_zh_index_daily(symbol=symbol), f"指数 {symbol}")
         return df

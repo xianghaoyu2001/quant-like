@@ -1,8 +1,8 @@
-"""P 系列回归测试：8-3 归一化漂移事故、持仓风控双条件、新闻分、regime、D 配置。
+"""P 系列回归测试：8-3 归一化漂移事故、分布平移稳定性、新闻分、regime、D 配置。
 
-事故复盘（2026-08-03）：605566 原始分 0.2529 稳定，但全市场归一化分 0.998→0.006，
-旧版单条件持仓风控（归一化 <0.25 即强制卖出）把高分持仓清仓。修复 = 双条件
-（归一化垫底 AND 原始分绝对低）。
+事故复盘（2026-08-03）：605566 原始分 0.2529 稳定，但全市场归一化分 0.998→0.006。
+双条件守卫实现（holding_risk_sell）已于 2026-08-16 随否决制重构删除（生产零
+调用），其核心教训由下方的分布平移稳定性测试与 rank_normalize 断言延续。
 """
 
 from __future__ import annotations
@@ -12,42 +12,15 @@ import pandas as pd
 import pytest
 
 from aiq.signals.aggregator import combine, rank_normalize
-# 持仓风控 8-3 修复后实现位于 risk_rules（公开函数，stages 私有副本已删）
-from aiq.signals.risk_rules import holding_risk_sell
 from aiq.signals.regime import detect_regime, regime_params
 
 
-# ---------------- 8-3 事故：持仓风控双条件 ----------------
+# ---------------- 分布平移稳定性（8-3 双条件守卫的延续） ----------------
 
-def test_holding_risk_605566_scenario_not_sold():
-    """605566 案例：归一化 0.006 但原始分 0.2529 稳定 → 不得强制卖出（双条件守卫）。"""
-    recs = [{"symbol": "605566", "action": "hold", "confidence": 0.5,
-             "reasons": [], "ml_score": 0.006, "raw_score": 0.2529}]
-    out = holding_risk_sell(recs, {"605566"}, threshold=0.25, raw_threshold=0.15)
-    assert out[0]["action"] == "hold", "归一化低但原始分达标时不得强制卖出"
-
-
-def test_holding_risk_low_raw_sold():
-    """归一化垫底且原始分也低（<0.15）→ 强制卖出。"""
-    recs = [{"symbol": "600000", "action": "hold", "confidence": 0.5,
-             "reasons": [], "ml_score": 0.01, "raw_score": 0.05}]
-    out = holding_risk_sell(recs, {"600000"}, threshold=0.25, raw_threshold=0.15)
-    assert out[0]["action"] == "sell"
-
-
-def test_holding_risk_high_norm_not_sold():
-    """归一化分高（0.9）→ 无论如何不触发风控卖出。"""
-    recs = [{"symbol": "600000", "action": "hold", "confidence": 0.5,
-             "reasons": [], "ml_score": 0.9, "raw_score": 0.05}]
-    out = holding_risk_sell(recs, {"600000"}, threshold=0.25, raw_threshold=0.15)
-    assert out[0]["action"] == "hold"
-
-
-# ---------------- 分布平移稳定性（8-3 双条件守卫） ----------------
-
-def test_holding_risk_stable_under_market_shift():
-    """全市场分布整体上移时，个股的全市场分位会剧变（605566：0.998→0.006），
-    双条件守卫（归一化垫底 AND 原始分绝对低）使风控决策不随分布漂移。"""
+def test_rank_normalize_unstable_under_market_shift():
+    """全市场归一化分位随分布整体平移剧变（605566：0.998→0.006）——这就是
+    8-3 事故根因、也是 combine 改用池内分位 + raw_score 语义的理由：
+    任何跨周期的分数比较都必须用原始分，不得用全市场归一化分位。"""
     rng = np.random.default_rng(42)
     others_low = {f"60{i:04d}": float(rng.uniform(0.1, 0.2)) for i in range(1000)}
     others_high = {f"60{i:04d}": float(rng.uniform(0.85, 0.95)) for i in range(1000)}
@@ -59,12 +32,6 @@ def test_holding_risk_stable_under_market_shift():
     full_high = rank_normalize(scores_high)[target]
     assert full_high < 0.05, f"旧全市场归一化在整体上移时应崩到垫底（实际 {full_high:.3f}）"
     assert full_low > 0.9, f"低分布里 target 应在前列（实际 {full_low:.3f}）"
-    # 双条件守卫：无论归一化分位在哪一端，原始分 0.2529 ≥ 0.15 → 不触发风控卖出
-    for ml in (full_high, full_low):
-        recs = [{"symbol": target, "action": "hold", "confidence": 0.5,
-                 "reasons": [], "ml_score": ml, "raw_score": raw}]
-        out = holding_risk_sell(recs, {target}, threshold=0.25, raw_threshold=0.15)
-        assert out[0]["action"] == "hold", "原始分达标时不得因分位漂移强制卖出"
 
 
 def test_combine_holdings_always_in_output():

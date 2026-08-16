@@ -308,16 +308,6 @@ class DataProvider:
         self.sina = SinaProvider()
         self.emq = EmQuoteProvider()
 
-    def set_primary(self, source: str) -> None:
-        """source: 'eastmoney' | 'tencent' | 'sina'（仅东财关闭时影响降级顺序）。
-
-        手动禁用是硬熔断（不进入自动恢复窗口）。"""
-        global _EM_BLOCKED, _EM_BLOCKED_AT
-        if source != "eastmoney":
-            _EM_BLOCKED = True
-            _EM_BLOCKED_AT = float("inf")
-
-    # ---------- 实时快照 ----------
     def spot_snapshot(self, symbols: list[str] | None = None) -> pd.DataFrame:
         # 1) 东财直连（push2delay，实测可用；含全市场完整行情）
         try:
@@ -457,77 +447,6 @@ class DataProvider:
         return pd.DataFrame(columns=["symbol", "title", "content", "publish_time", "source", "url"])
 
     # ---------- 财务 ----------
-    def financial_indicators(self, symbol: str) -> pd.DataFrame:
-        global _EM_BLOCKED
-        if not _em_blocked():
-            try:
-                return self.ak.get_financial_indicators(symbol)
-            except Exception as e:  # noqa: BLE001
-                _em_trip(e)
-        return pd.DataFrame()
-
-    # ---------- 交易日历 / 指数 ----------
     def trade_calendar(self) -> list[str]:
         return self.ak.get_trade_calendar()
 
-    def index_daily(self, symbol: str) -> pd.DataFrame:
-        try:
-            df = self.ak.get_index_daily(symbol)
-            if df is not None and not df.empty:
-                return _norm_index_bars(symbol, df)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("指数日线失败 %s: %s", symbol, e)
-        return self.tencent.daily(symbol, "2020-01-01", "2026-12-31")
-
-
-# ---------------- 东财字段归一化 ----------------
-
-def _norm_em_spot(df: pd.DataFrame) -> pd.DataFrame:
-    cols = {c: str(c).strip() for c in df.columns}
-    rename = {
-        "代码": "symbol", "名称": "name", "最新价": "price", "昨收": "prev_close",
-        "今开": "open", "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount",
-        "涨跌幅": "change_pct", "换手率": "turnover_rate", "市盈率-动态": "pe", "市净率": "pb",
-        "总市值": "market_cap", "流通市值": "float_cap",
-    }
-    out = df.rename(columns=rename).copy()
-    keep = list(rename.values())
-    for c in keep:
-        if c not in out.columns:
-            out[c] = None
-    out["symbol"] = out["symbol"].astype(str).str.zfill(6)
-    return out[keep]
-
-
-def _norm_em_bars(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
-    rename = {
-        "日期": "trade_date", "开盘": "open", "收盘": "close",
-        "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount",
-    }
-    out = df.rename(columns=rename).copy()
-    out["symbol"] = symbol
-    out["trade_date"] = pd.to_datetime(out["trade_date"]).dt.strftime("%Y-%m-%d")
-    return out[["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]]
-
-
-def _norm_em_news(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
-    rename = {
-        "新闻标题": "title", "新闻内容": "content", "发布时间": "publish_time",
-        "文章来源": "source", "新闻链接": "url",
-    }
-    out = df.rename(columns=rename).copy()
-    out["symbol"] = symbol
-    for c in rename.values():
-        if c not in out.columns:
-            out[c] = ""
-    out["publish_time"] = pd.to_datetime(out["publish_time"], errors="coerce")
-    return out[["symbol", "title", "content", "publish_time", "source", "url"]]
-
-
-def _norm_index_bars(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
-    rename = {"date": "trade_date", "open": "open", "high": "high",
-              "low": "low", "close": "close", "volume": "volume"}
-    out = df.rename(columns=rename).copy()
-    out["symbol"] = symbol
-    out["trade_date"] = pd.to_datetime(out["trade_date"]).dt.strftime("%Y-%m-%d")
-    return out[["symbol", "trade_date", "open", "high", "low", "close", "volume"]]

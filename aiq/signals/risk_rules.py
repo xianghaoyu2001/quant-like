@@ -2,7 +2,11 @@
 
 卖出不应只由信号触发：连续持有、技术破位、峰值回撤、事件利空都应有
 兜底退出机制。本模块在信号聚合后对持仓股追加卖出建议，全部规则可配置
-（config.yaml → risk_rules），并保留原"ML 垫底强制卖出"（_holding_risk_sell）。
+（config.yaml → risk_rules）。
+P（2026-08-16 清理）：删除 holding_risk_sell——否决制重构后被
+holdings_rebalance_sell（TopkDropout 替换，"不卖高买低"）取代，生产零
+调用点（11 个 stage 仅残留死 import）。8-3 双条件守卫的历史教训保留在
+test_regime_controls 的分布平移稳定性测试中。
 """
 
 from __future__ import annotations
@@ -128,31 +132,6 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
             if t not in r["reasons"]:
                 r["reasons"].append(t)
         out.append(r)
-    return out
-
-
-def holding_risk_sell(recs: list[dict], holdings: set[str],
-                      threshold: float = 0.25,
-                      raw_threshold: float = 0.15) -> list[dict]:
-    """持仓风控：ML 相对分垫底的持仓股强制给卖出建议（不依赖 LLM 裁定）。
-
-    双条件（防归一化漂移误杀，8-3 事故修复）：归一化分垫底 AND 原始分绝对低——
-    归一化分位随全市场分布漂移（早盘/午盘整体分变化导致 0.998→0.006 假信号），
-    原始分稳定（实测 605566 两时点原始分完全一致 0.2529）。
-    实盘（stages）与回放（replay）共用本实现（P：防逻辑漂移）。
-    """
-    out = list(recs)
-    for r in out:
-        if r["symbol"] in holdings and r["action"] != "sell":
-            ml = r.get("ml_score")
-            raw = r.get("raw_score")
-            if ml is not None and ml < threshold and (raw is None or raw < raw_threshold):
-                r["action"] = "sell"
-                r["confidence"] = min(r.get("confidence", 0.0), 0.3)
-                r["reasons"].append(
-                    f"持仓风控：ML 分 {ml:.2f} 垫底且原始分 "
-                    + (f"{raw:.3f} 低于 {raw_threshold}" if raw is not None
-                       else "低于绝对门槛"))
     return out
 
 

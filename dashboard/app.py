@@ -338,7 +338,30 @@ st.sidebar.button("🔄 立即刷新", help="手动刷新当前数据")
 tab_sig, tab_sent, tab_debate, tab_console, tab_bt, tab_paper, tab_manual, tab_cost, tab_log = st.tabs(
     ["实时信号", "行情情绪", "多智能体辩论报告", "控制台", "回测", "模拟盘", "手动交易", "成本与状态", "运行日志"])
 
-with tab_sig:
+
+class _TabSafe:
+    """tab 级异常隔离（2026-08-16）：单个 tab 渲染抛异常只在自身显示错误框，
+    不中断整个脚本——否则异常点之后的所有 tab 全部空白（部署版 8-15 面板
+    渲染中途进程死亡时的同款症状，任何数据形状异常都不该再有能力拖死兄弟页）。"""
+
+    def __init__(self, tab, label: str):
+        self._tab, self._label = tab, label
+
+    def __enter__(self):
+        self._tab.__enter__()
+        return self
+
+    def __exit__(self, et, ev, tb):
+        self._tab.__exit__(et, ev, tb)
+        if et is not None and issubclass(et, Exception):
+            import traceback as _tb
+            _msg = "".join(_tb.format_exception(et, ev, tb, limit=3)).strip()
+            st.error(f"「{self._label}」页渲染失败（其余页面不受影响）：\n```\n{_msg}\n```")
+            return True   # 吞掉异常，脚本继续渲染后续 tab
+        return False
+
+
+with _TabSafe(tab_sig, "实时信号"):
     cid = latest_cycle()
     if not cid:
         st.info("暂无信号（先跑一个周期：python -m aiq.cli cycle --force）")
@@ -470,7 +493,7 @@ with tab_sig:
         c1.metric("买入/候选", len(buys))
         c2.metric("卖出", len(sells))
 
-with tab_sent:
+with _TabSafe(tab_sent, "行情情绪"):
     """行情情绪：市场概况、资金流、涨停池、龙虎榜、数据新鲜度（第一手掌握大盘温度）。"""
     names = _names()
 
@@ -560,7 +583,7 @@ with tab_sent:
     if not (ff_date or zt_date or lhb_date):
         st.info("暂无情绪数据。调度器 15:30 数据更新会自动抓取；也可在控制台手动更新。")
 
-with tab_debate:
+with _TabSafe(tab_debate, "多智能体辩论报告"):
     cid = latest_cycle()
     if not cid:
         st.info("暂无辩论报告")
@@ -586,7 +609,7 @@ with tab_debate:
                         st.markdown("**智能体输入上下文（含新闻时间戳，LLM 不接触 ML 分）**")
                         st.code(r["context"][:2500], language=None)
 
-with tab_console:
+with _TabSafe(tab_console, "控制台"):
     from aiq.pipeline.auto import is_paused, set_paused, should_retrain
     from aiq.scheduler import manager as _sched
 
@@ -862,7 +885,7 @@ with tab_console:
         except Exception as e:  # noqa: BLE001
             st.error(f"确认失败: {e}")
 
-with tab_bt:
+with _TabSafe(tab_bt, "回测"):
     import json
     # 回测参数表单（P2-1）
     with st.expander("运行新回测（自定义参数）", expanded=False):
@@ -958,7 +981,7 @@ with tab_bt:
                 st.line_chart(pos_pivot, height=220)
                 st.caption("持仓市值曲线（按日）")
 
-with tab_paper:
+with _TabSafe(tab_paper, "模拟盘"):
     row = store.query_one("SELECT * FROM paper_account WHERE id=1")
     if row:
         c1, c2, c3 = st.columns(3)
@@ -1052,7 +1075,7 @@ with tab_paper:
     else:
         st.info("模拟盘未初始化")
 
-with tab_manual:
+with _TabSafe(tab_manual, "手动交易"):
     """手动交易：记录真实持仓（买入/卖出/价格/日期）——合入 paper_position，
     自动享受系统规则监控（止损/止盈/MA/信号推送），不碰模拟盘现金。"""
     st.subheader("手动交易（真实持仓记账）")
@@ -1127,7 +1150,7 @@ with tab_manual:
     else:
         st.caption("暂无手动交易记录")
 
-with tab_cost:
+with _TabSafe(tab_cost, "成本与状态"):
     st.subheader("LLM 成本（按日累计，P1 预算熔断）")
     costs = pd.DataFrame(store.query(
         "SELECT date, model, prompt_tokens, completion_tokens, cost_rmb, calls "
@@ -1184,7 +1207,7 @@ with tab_cost:
         except Exception as e:  # noqa: BLE001
             st.error(f"自检失败: {e}")
 
-with tab_log:
+with _TabSafe(tab_log, "运行日志"):
     cycles = pd.DataFrame(store.query("SELECT * FROM cycle_log ORDER BY ts DESC LIMIT 50"))
     if not cycles.empty:
         st.dataframe(cycles, use_container_width=True)
