@@ -169,6 +169,24 @@ def _daily_update_impl() -> None:
     # P2-4.8 快照保留：明细按日聚合归档后删除（控制 DB 膨胀）
     from aiq.data.incremental import prune_snapshots
     n_pruned = prune_snapshots(store, int(cfg["schedule"].get("snapshot_retention_days", 5)))
+    # P（2026-08-16 滞后告警）：代理故障会使部分股票日线连续漏更（8-13/8-14
+    # 实证 61 只滞后两天 → 特征切片丢弃 → 邮件"无模型分"）。更新结束显式统计，
+    # 当天暴露而不是数天后倒查。
+    try:
+        _mx = store.query_one("SELECT MAX(trade_date) AS m FROM daily_bar")["m"]
+        _lag = store.query_one(
+            "SELECT COUNT(*) AS n FROM (SELECT symbol FROM daily_bar WHERE data_version=? "
+            "GROUP BY symbol HAVING MAX(trade_date)<?)", (dv, _mx))["n"]
+        if int(_lag or 0) > 20:
+            logger.error("日线滞后告警：%d 只股票未更新到 %s（数据源/代理故障），"
+                         "次日自动重试；持续滞后会丢失模型分", int(_lag), _mx)
+            store.execute(
+                "INSERT OR REPLACE INTO app_state(k, v) VALUES('bars_lagging', ?)",
+                (f"{_lag} 只 <{_mx}",))
+        else:
+            store.execute("DELETE FROM app_state WHERE k='bars_lagging'")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("滞后统计失败（不阻塞）: %s", e)
     logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条，估值增量 %d 行，快照清理 %d 行",
                 n_bars, n_fund, n_sent, n_val, n_pruned)
 
