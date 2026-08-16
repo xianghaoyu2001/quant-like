@@ -34,6 +34,11 @@ ml:
   cv_folds: 4                       # walk-forward 折数
   n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
   sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
+  refit_full: true                  # M1（2026-08-16）：验证集选定树数后在 train+valid 全窗口
+                                    # 回灌重训最终模型——旧流程注册的 80% 模型从未见过最近一年数据
+                                    # （lgb_20260815 三件套 train_end=2025-08-06 实证）
+  auto_ensemble_k: 3                # M2（2026-08-16）：实盘推理取最近 3 个同 regime 模型
+                                    # rank-平均——重训间 IC 0.055↔0.117 跳动属重训噪声，时序集成平滑
   monotone_caps: false              # 关闭验证（弱信号先验效果差嫌疑——回测对比）
   calibrate_prob: false             # 关闭验证（验证集双重使用——回测对比）
   engine: lightgbm                  # 单引擎（用户决定：XGB 不要——qlib 基准 LGB>=XGB，省训练时间）

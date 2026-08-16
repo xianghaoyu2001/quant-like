@@ -59,6 +59,11 @@ def main() -> int:
 
     if n_miss:
         # 逐 symbol 回填（SQL 窗口函数计算昨收）
+        # P（2026-08-16）：与 incremental._normalize_bars 同语义——ST 5% 档 +
+        # 区间自校验（推导参考价必须 bracket 当日 [low,high]，复权失真/无涨跌幅
+        # 限制期不回填错误值，保持 NULL 由 COALESCE 保护不覆盖）
+        st_syms = {r["symbol"] for r in store.query(
+            "SELECT symbol FROM instrument WHERE is_st=1")}
         syms = [r["symbol"] for r in store.query(
             "SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
             "AND (limit_up IS NULL OR limit_down IS NULL)", (dv,))]
@@ -67,16 +72,21 @@ def main() -> int:
             ch = syms[i:i + 200]
             ph = ",".join("?" * len(ch))
             rows = store.query(
-                f"SELECT symbol, trade_date, close, "
+                f"SELECT symbol, trade_date, close, high, low, "
                 f"LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date) AS prev "
                 f"FROM daily_bar WHERE data_version=? AND symbol IN ({ph})", (dv, *ch))
             updates = []
             for r in rows:
                 if r["prev"] is None or not r["prev"]:
                     continue
-                ratio = price_limit_ratio(r["symbol"])
+                ratio = price_limit_ratio(r["symbol"], is_st=r["symbol"] in st_syms)
                 lu = round(float(r["prev"]) * (1 + ratio), 2)
                 ld = round(float(r["prev"]) * (1 - ratio), 2)
+                _hi = float(r["high"]) if r["high"] is not None else None
+                _lo = float(r["low"]) if r["low"] is not None else None
+                if (_hi is not None and _hi > lu + 0.01) or \
+                        (_lo is not None and _lo < ld - 0.01):
+                    continue   # 参考价可证伪——保持 NULL
                 updates.append((lu, ld, r["symbol"], r["trade_date"]))
             if updates:
                 store.executemany(

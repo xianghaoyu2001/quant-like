@@ -28,6 +28,21 @@ def _board(sym: str) -> str:
     return "main"
 
 
+def _asof_upper(now) -> str:
+    """决策时刻上界（T 分隔 ISO，与库内 ts/publish_time 存储格式一致）。
+
+    P（2026-08-16 回放未来函数修复）：实盘 now 带具体时刻 → 用该时刻；
+    回放 now 只有日期粒度 → 用当日 23:59:59（与回放新闻缓存"end 闭区间"
+    的当日可见语义一致）。调用方的历史查询必须带此上界——回放历史日期时
+    无上界会把"决策日之后直到今天"的记录拉进来（未来函数）。
+    """
+    t = pd.Timestamp(now)
+    s = t.isoformat()
+    if t == t.normalize():
+        s = f"{t.date().isoformat()}T23:59:59"
+    return s
+
+
 def _adaptive_trend_filter(recs: list[dict],
                            bars_map: dict[str, pd.DataFrame | None],
                            regime: str | None = None,
@@ -196,8 +211,12 @@ def build_decision_chain(cfg: dict,
         try:
             _now = pd.Timestamp(now) if not isinstance(now, pd.Timestamp) else now
             _cut = (_now - pd.Timedelta(hours=cooldown_h)).isoformat()
+            # P（2026-08-16 回放未来函数修复）：冷却查询加上界——回放历史日期时
+            # 无上界会把未来的实盘卖出记录拉进来，误杀历史买入（未来函数）
             _sold = {r["symbol"] for r in store.query(
-                "SELECT symbol FROM recommendation WHERE ts>=? AND action='sell'", (_cut,))}
+                "SELECT symbol FROM recommendation "
+                "WHERE ts>=? AND ts<=? AND action='sell'",
+                (_cut, _asof_upper(_now)))}
             for r in recs:
                 if r["action"] == "buy" and r["symbol"] in _sold:
                     r["action"] = "hold"
@@ -245,9 +264,14 @@ def build_decision_chain(cfg: dict,
                         _bad_news[_s] = f"新闻情绪 {_n:.2f} 重大利空"
             if _bad_news:
                 _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
+                # P（2026-08-16 回放未来函数修复）：利空查询加上界（决策时刻）——
+                # 回放历史日期时无上界会把决策日之后发布的立案调查等公告拉进来，
+                # 历史买入被未来利空误杀。REPLACE 兼容历史空格格式（同 load_news）。
                 _nrows = store.query(
-                    "SELECT symbol, title FROM news WHERE publish_time>=? ",
-                    (f"{_d} 00:00:00",))
+                    "SELECT symbol, title FROM news "
+                    "WHERE REPLACE(publish_time, ' ', 'T')>=? "
+                    "AND REPLACE(publish_time, ' ', 'T')<=?",
+                    (f"{_d}T00:00:00", _asof_upper(now)))
                 for _nr in _nrows:
                     _sym = str(_nr["symbol"] or "").zfill(6)
                     _t = str(_nr["title"] or "")

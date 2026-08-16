@@ -24,12 +24,18 @@ BOARD_NAMES = {
 }
 
 
-def price_limit_ratio(symbol: str) -> float:
-    """按代码前缀返回涨跌停幅度。未知前缀按主板 10%。"""
-    for prefix in (symbol[:3],):
-        if prefix in PRICE_LIMIT_BOARDS:
-            return PRICE_LIMIT_BOARDS[prefix]
-    return 0.10
+def price_limit_ratio(symbol: str, is_st: bool = False) -> float:
+    """按代码前缀返回涨跌停幅度；主板 ST 5%（创业板/科创板 ST 仍 20%）。
+
+    未知前缀按主板 10%。is_st 来自 instrument 表的静态标记（历史 ST 变动
+    不可得的近似）——总比一律按 10% 推导错误参考价好。
+    """
+    prefix = str(symbol)[:3]
+    if prefix in ("688", "689", "300", "301", "302"):
+        return 0.20
+    if is_st:
+        return 0.05
+    return PRICE_LIMIT_BOARDS.get(prefix, 0.10)
 
 
 def is_star_market(symbol: str) -> bool:

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import pandas as pd
@@ -278,7 +279,24 @@ def _fv(v) -> float | None:
         return None
 
 
-_EM_BLOCKED = False  # 进程级缓存：东财连不通就不再反复尝试
+_EM_BLOCKED = False  # 东财熔断标记：连不通就走降级链路
+_EM_BLOCKED_AT = 0.0
+_EM_RETRY_S = 300.0  # P（2026-08-16 P1 修复）：熔断 5 分钟后自动重试——原实现
+                     # 一次瞬时失败（单股限流/超时）永久禁用东财全通道直到进程
+                     # 重启，网络恢复后仍走慢路径
+
+
+def _em_blocked() -> bool:
+    """东财是否处于熔断窗口（窗口过后视为可重试）。"""
+    return _EM_BLOCKED and (time.time() - _EM_BLOCKED_AT) < _EM_RETRY_S
+
+
+def _em_trip(e: Exception) -> None:
+    """触发熔断（记录时刻，供恢复窗口判断）。"""
+    global _EM_BLOCKED, _EM_BLOCKED_AT
+    _EM_BLOCKED = True
+    _EM_BLOCKED_AT = time.time()
+    logger.warning("东财通道熔断（%.0f 分钟后重试）: %s", _EM_RETRY_S / 60, e)
 
 
 class DataProvider:
@@ -291,14 +309,16 @@ class DataProvider:
         self.emq = EmQuoteProvider()
 
     def set_primary(self, source: str) -> None:
-        """source: 'eastmoney' | 'tencent' | 'sina'（仅东财关闭时影响降级顺序）。"""
-        global _EM_BLOCKED
+        """source: 'eastmoney' | 'tencent' | 'sina'（仅东财关闭时影响降级顺序）。
+
+        手动禁用是硬熔断（不进入自动恢复窗口）。"""
+        global _EM_BLOCKED, _EM_BLOCKED_AT
         if source != "eastmoney":
             _EM_BLOCKED = True
+            _EM_BLOCKED_AT = float("inf")
 
     # ---------- 实时快照 ----------
     def spot_snapshot(self, symbols: list[str] | None = None) -> pd.DataFrame:
-        global _EM_BLOCKED
         # 1) 东财直连（push2delay，实测可用；含全市场完整行情）
         try:
             df = self.emq.spot_snapshot()
@@ -307,14 +327,13 @@ class DataProvider:
         except Exception as e:  # noqa: BLE001
             logger.warning("东财直连快照失败: %s", e)
         # 2) akshare 东财（push2 节点恢复后自动可用）
-        if not _EM_BLOCKED:
+        if not _em_blocked():
             try:
                 df = self.ak.get_spot_snapshot()
                 if df is not None and not df.empty:
                     return _norm_em_spot(df)
             except Exception as e:  # noqa: BLE001
-                _EM_BLOCKED = True
-                logger.warning("东财快照失败（本进程内不再重试）: %s", e)
+                _em_trip(e)
         # 3) 腾讯/新浪兜底
         if symbols is None:
             symbols = self.all_symbols()
@@ -330,14 +349,13 @@ class DataProvider:
     def all_symbols(self) -> list[str]:
         """尽力枚举全市场代码：东财 → 新浪代码表。"""
         global _EM_BLOCKED
-        if not _EM_BLOCKED:
+        if not _em_blocked():
             try:
                 df = self.ak.get_spot_snapshot()
                 if df is not None and not df.empty:
                     return df["代码"].astype(str).str.zfill(6).tolist()
             except Exception as e:  # noqa: BLE001
-                _EM_BLOCKED = True
-                logger.warning("东财代码表失败: %s", e)
+                _em_trip(e)
         try:
             import akshare as ak
             df = ak.stock_info_a_code_name()  # 新浪来源，返回 代码/名称
@@ -354,15 +372,14 @@ class DataProvider:
         # 数据（新浪直连）覆盖前复权行，除权切换点产生虚假价格断层。
         # 注意：sina 直连（self.sina.daily）返回不复权价，标记为独立 source
         # 使其只补缺失窗口、永不覆盖其它源已有行。
-        if not _EM_BLOCKED:
+        if not _em_blocked():
             try:
                 df = self.ak.get_daily_hist(symbol, start, end)
                 if df is not None and not df.empty:
                     df.attrs["source"] = "eastmoney"
                     return _norm_em_bars(symbol, df)
             except Exception as e:  # noqa: BLE001
-                _EM_BLOCKED = True
-                logger.warning("东财日线失败 %s（后续直接走新浪）: %s", symbol, e)
+                _em_trip(e)
         # 新浪直连（纯 requests，无 py_mini_racer 依赖，exe 内可用）优先
         try:
             df = self.sina.daily(symbol, start, end)
@@ -397,15 +414,19 @@ class DataProvider:
         return pd.DataFrame()
 
     def sina_daily(self, symbol: str, start: str, end: str) -> pd.DataFrame:
-        """新浪日线（前复权，支持日期过滤；含 amount/turnover）。"""
+        """新浪日线（前复权，支持日期过滤；含 amount/turnover）。
+
+        P（2026-08-16）：涨跌停推导移除——统一由 incremental._normalize_bars
+        单点推导（prev 从库内补 + 区间自校验），此处前复权价推导必在除权日
+        失真，且窗口首根覆盖问题在此无法修复。
+        """
         import akshare as ak
-        from aiq.common.constants import price_limit_ratio
         msym = _with_market(symbol)
         df = ak.stock_zh_a_daily(symbol=msym, start_date=start.replace("-", ""),
                                  end_date=end.replace("-", ""), adjust="qfq")
         if df is None or df.empty:
             return pd.DataFrame()
-        out = pd.DataFrame({
+        return pd.DataFrame({
             "symbol": symbol,
             "trade_date": pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"),
             "open": df["open"].astype(float), "high": df["high"].astype(float),
@@ -413,13 +434,6 @@ class DataProvider:
             "volume": df["volume"].astype(float),
             "amount": df["amount"].astype(float) if "amount" in df.columns else None,
         })
-        # 涨跌停参考价（按板块幅度，近似取两位小数）
-        ratio = price_limit_ratio(symbol)
-        prev = out["close"].shift(1)
-        out["limit_up"] = (prev * (1 + ratio)).round(2)
-        out["limit_down"] = (prev * (1 - ratio)).round(2)
-        out.loc[0, ["limit_up", "limit_down"]] = None
-        return out
 
     # ---------- 新闻 ----------
     def news(self, symbol: str) -> pd.DataFrame:
@@ -432,7 +446,7 @@ class DataProvider:
             logger.warning("东财直连新闻失败 %s: %s", symbol, e)
         # 2) akshare 东财新闻（有解析 bug 时跳过）
         global _EM_BLOCKED
-        if not _EM_BLOCKED:
+        if not _em_blocked():
             try:
                 df = self.ak.get_news(symbol)
                 if df is not None and not df.empty:
@@ -445,12 +459,11 @@ class DataProvider:
     # ---------- 财务 ----------
     def financial_indicators(self, symbol: str) -> pd.DataFrame:
         global _EM_BLOCKED
-        if not _EM_BLOCKED:
+        if not _em_blocked():
             try:
                 return self.ak.get_financial_indicators(symbol)
             except Exception as e:  # noqa: BLE001
-                _EM_BLOCKED = True
-                logger.warning("财务指标失败 %s（后续跳过）: %s", symbol, e)
+                _em_trip(e)
         return pd.DataFrame()
 
     # ---------- 交易日历 / 指数 ----------

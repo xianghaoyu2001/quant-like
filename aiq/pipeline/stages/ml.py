@@ -119,6 +119,22 @@ class MlStage(Stage):
         # 也可列出）。回放/walk-forward 保持单模型演进语义，仅实盘周期用。
         from pathlib import Path as _Path
         ens = [str(v) for v in (ctx.cfg.get("ml", {}).get("ensemble") or []) if v]
+        # P（2026-08-16 M2 自动时序集成）：显式列表为空时取最近 K 个同 regime
+        # 注册模型 rank-平均——重训间 IC 0.055↔0.117 跳动属重训噪声，时序
+        # 集成平滑之；同 regime 不足 2 个时保持单模型（含 bull/bear 缺失回退）
+        _k_auto = int(ctx.cfg.get("ml", {}).get("auto_ensemble_k", 1) or 1)
+        if not ens and _k_auto > 1:
+            _rg = _regime if _regime in ("bull", "bear") else None
+            _rows = ctx.store.query(
+                "SELECT model_version FROM model_registry "
+                "WHERE kind='lgb' AND regime IS ? "
+                "AND (status IS NULL OR status!='retired') "
+                "ORDER BY trained_at DESC LIMIT ?", (_rg, _k_auto))
+            _auto = [r["model_version"] for r in _rows]
+            if len(_auto) >= 2:
+                ens = _auto
+                logger.info("自动时序集成: regime=%s 取最近 %d 个模型 %s",
+                            _rg or "全量", len(ens), ",".join(ens))
         if ens:
             paths = []
             _dd = _Path(ctx.cfg["paths"]["data_dir"]) / "models"

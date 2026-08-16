@@ -385,8 +385,12 @@ class SqliteStore:
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(symbol, trade_date, data_version) DO UPDATE SET "
             "open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, "
-            "volume=excluded.volume, amount=excluded.amount, limit_up=excluded.limit_up, "
-            "limit_down=excluded.limit_down, suspended=excluded.suspended "
+            "volume=excluded.volume, amount=excluded.amount, "
+            # P（2026-08-16）：涨跌停参考价 NULL=未知——未知不得覆盖已知
+            # （增量窗口首根 shift NaN 曾把最新交易日的参考价整体清成 NULL）
+            "limit_up=COALESCE(excluded.limit_up, daily_bar.limit_up), "
+            "limit_down=COALESCE(excluded.limit_down, daily_bar.limit_down), "
+            "suspended=excluded.suspended "
             "WHERE daily_bar.source = excluded.source"
         )
         self.executemany(sql, [
@@ -535,8 +539,11 @@ class SqliteStore:
             sql += f" AND symbol IN ({placeholders})"
             params.extend(symbols)
         if up_to:
-            # REPLACE 兼容历史空格格式；与 up_to（T 分隔）做一致的字符串比较
-            sql += " AND REPLACE(publish_time, ' ', 'T')<=?"
+            # REPLACE 兼容历史空格格式；与 up_to（T 分隔）做一致的字符串比较。
+            # P（2026-08-16 P1-5）：无发布时间的新闻在 as-of 视图不可见——
+            # 空 publish_time 是最小字符串、恒 <= 任意上界，历史回放会泄漏
+            # "任意 as-of 窗口都可见"的未来新闻
+            sql += " AND publish_time!='' AND REPLACE(publish_time, ' ', 'T')<=?"
             params.append(str(up_to)[:19])
         sql += " ORDER BY publish_time DESC"
         return self.query(sql, params)

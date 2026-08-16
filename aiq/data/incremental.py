@@ -71,6 +71,68 @@ def _prev_trade_date(d: str) -> str:
     return str(d)
 
 
+def update_valuation_snapshot(store: SqliteStore, data_version: str,
+                              date: str | None = None,
+                              snapshot: pd.DataFrame | None = None) -> int:
+    """盘后用全市场快照增量写 daily_valuation 当日行（M3，2026-08-16）。
+
+    只写口径与历史回填一致的列：pb_mrq（f23 市净率 MRQ）、turnover_rate
+    （f8 换手率）、market_cap（f21 流通市值——与新浪回填 close×outstanding
+    同口径）。pe_ttm/ps_ttm（百度源）**不写**：快照 f9 是动态市盈率、口径
+    不同，混写会漂移特征分布；由 scripts/fetch_valuation.py 周期回补 +
+    check_valuation_freshness 新鲜度自检兜底。历史断供（手动忘跑回补）时
+    这三列仍逐日新鲜，f_pe_ttm 走 ffill。
+    """
+    from aiq.common.timezone import now as tz_now
+    today = date or tz_now().strftime("%Y-%m-%d")
+    if snapshot is None:
+        try:
+            snapshot = EmQuoteProvider().spot_snapshot()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("估值快照抓取失败（跳过当日估值增量）: %s", e)
+            return 0
+    if snapshot is None or snapshot.empty:
+        return 0
+    rows = []
+    for _, r in snapshot.iterrows():
+        sym = str(r.get("symbol", "")).zfill(6)
+        if not sym:
+            continue
+        rows.append({
+            "symbol": sym, "trade_date": today,
+            "pe_ttm": None, "pb_mrq": r.get("pb"), "ps_ttm": None,
+            "turnover_rate": r.get("turnover_rate"),
+            "market_cap": r.get("float_cap"),
+        })
+    store.upsert_valuation(rows, data_version)
+    logger.info("估值快照增量 %d 行（%s，pb/换手/流通市值）", len(rows), today)
+    return len(rows)
+
+
+def check_valuation_freshness(store: SqliteStore, data_version: str,
+                              max_stale_days: int = 21,
+                              today: str | None = None) -> tuple[bool, str]:
+    """pe_ttm（百度源）新鲜度自检：超过 max_stale_days 天未更新视为过期。
+
+    返回 (fresh, message)。过期意味着 f_pe_ttm/f_ps_ttm 特征长期 ffill
+    旧值——推理分布漂移而系统无感知（HANDOFF P2 的静默失效场景）。
+    today 可注入（测试）；缺省用当前日期。
+    """
+    from aiq.common.timezone import now as tz_now
+    today = today or tz_now().strftime("%Y-%m-%d")
+    row = store.query_one(
+        "SELECT MAX(trade_date) AS mx FROM daily_valuation "
+        "WHERE data_version=? AND pe_ttm IS NOT NULL", (data_version,))
+    mx = (row or {}).get("mx")
+    if not mx:
+        return False, "daily_valuation 无 pe_ttm 数据（从未回补）"
+    stale_days = (pd.Timestamp(today) - pd.Timestamp(str(mx))).days
+    msg = f"pe_ttm 最新 {mx}（{stale_days} 天前）"
+    if stale_days > max_stale_days:
+        return False, msg + f"，超过 {max_stale_days} 天——请运行 scripts/fetch_valuation.py 回补"
+    return True, msg
+
+
 def _fetch_realtime_valuation() -> dict[str, dict]:
     """东财实时估值（pe/pb/总市值/流通市值/换手率），一次性拉全市场。
 
@@ -96,45 +158,71 @@ def _fetch_realtime_valuation() -> dict[str, dict]:
     return out
 
 
-def _normalize_bars(df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_bars(df: pd.DataFrame,
+                    prev_close: dict[str, float | None] | None = None,
+                    st_symbols: set[str] | None = None) -> pd.DataFrame:
     """写入前的统一归一化（P0-3）：补齐涨跌停价与停牌标记。
 
     不同数据源（东财/新浪/腾讯）对 limit_up/limit_down/suspended 的覆盖
     不一致——东财/腾讯路径完全没有这些列。统一按昨收×(1±幅度) 推导
     涨跌停参考价，并按"无量+开收同价"推导停牌。
+
+    P（2026-08-16 重写，涨跌停参考价三处根因修复）：
+    1. prev_close：增量窗口首根的昨收从库内取（调用方传入）——窗口内
+       shift 的首根是 NaN，upsert 会把库中该日正确的参考价覆盖成 NULL
+       （每次盘后更新后最新交易日涨跌停价全 NULL 的根因）。
+    2. 先 _drop_polluted 再推导——污染行的 close 不作为次日 prev。
+    3. 区间自校验：推导参考价必须 bracket 当日 [low, high]；不 bracket
+       （前复权价推导在除权日失真、新股上市前 5 日无涨跌幅限制等）→
+       置 NaN（未知），绝不下发一个可证伪的错误参考价。NaN 在
+       upsert_bars 侧不覆盖库内已有值。
     """
     from aiq.common.constants import price_limit_ratio
-    out = df.copy()
+    prev_close = prev_close or {}
+    st_symbols = st_symbols or set()
+    out = _drop_polluted(df)
+    if out is None or out.empty:
+        return out
     for sym, g in out.groupby("symbol", sort=False):
-        ratio = price_limit_ratio(str(sym))
+        ratio = price_limit_ratio(str(sym), is_st=str(sym) in st_symbols)
         g = g.sort_values("trade_date")
-        prev = g["close"].shift(1)
+        prev = pd.to_numeric(g["close"], errors="coerce").shift(1)
+        _pc = prev_close.get(str(sym))
+        if _pc is not None and pd.isna(prev.iloc[0]):
+            prev.iloc[0] = float(_pc)
         if "limit_up" not in g.columns or g["limit_up"].isna().all():
             out.loc[g.index, "limit_up"] = (prev * (1 + ratio)).round(2)
         if "limit_down" not in g.columns or g["limit_down"].isna().all():
             out.loc[g.index, "limit_down"] = (prev * (1 - ratio)).round(2)
+        # 区间自校验：high 高过涨停参考 / low 低于跌停参考 → 参考价可证伪
+        # （复权失真/新股无限制期），置 NaN
+        _hi = pd.to_numeric(g.get("high"), errors="coerce")
+        _lo = pd.to_numeric(g.get("low"), errors="coerce")
+        _lu = pd.to_numeric(out.loc[g.index, "limit_up"], errors="coerce")
+        _ld = pd.to_numeric(out.loc[g.index, "limit_down"], errors="coerce")
+        _bad_ref = (_hi > _lu + 0.01) | (_lo < _ld - 0.01)
+        if bool(_bad_ref.any()):
+            out.loc[g.index[_bad_ref.fillna(False)], ["limit_up", "limit_down"]] = None
         if "suspended" not in g.columns:
             vol = pd.to_numeric(g.get("volume"), errors="coerce")
             same_price = (pd.to_numeric(g.get("open"), errors="coerce")
                           == pd.to_numeric(g.get("close"), errors="coerce"))
             susp = (vol.isna() | (vol <= 0)) & same_price
             out.loc[g.index, "suspended"] = susp.astype(int)
-    # P（2026-08-04 审计 DL#2）：删除"窗口首根清空 limit_up/down"——增量更新时
-    # 窗口首根=库中已有交易日（upsert REPLACE 覆盖），显式置 NULL 会覆盖已有
-    # 正确值（库内实测 10334 行）；真正的首根（无前收盘）推导值天然为 NaN。
-    # P（2026-08-09 数据污染修复）：前复权价格 |日收益|>100% = 绝对污染行
-    # （指数覆盖/错误价格级）——直接剔除。复牌暴涨/除权跳变（10%~100%）
-    # **保留**：特征侧 winsorize（clip ±3）与标签侧防护（gap/持有期/|ret|>100%）
-    # 已兜底（qlib robust_zscore 标准），删除会误伤真实行情（000670 复牌 +488%）。
-    out = _drop_polluted(out)
     return out
 
 
 def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
-    """剔除 |close/prev_close-1| > 100% 的绝对污染行（指数覆盖/错误价格级）。
+    """剔除绝对污染行（指数覆盖/错误价格级：|收益|>1000% 或价格≤0）。
 
     兼容无 symbol 列的单只 bars（测试/部分调用方）；无 symbol 时按全表 shift。
-    10%~100% 的跳变（复牌/除权）保留——winsorize + 标签防护处理。
+    P（2026-08-16 阈值修正）：原阈值 100% 会误删复牌真实暴涨（000670 +488%）
+    并链式断裂序列——与注释声明"保留"矛盾。10%~1000% 的跳变（复牌/除权/
+    错误但可 winsorize 的行）保留，由特征侧 clip ±3 与标签侧防护兜底；
+    只有 10 倍量级的绝对垃圾才物理删除。
+    P（链式误删修复）：收益参照 = 最近一个"未被判定为污染"的收盘
+    （迭代至收敛）——原实现 prev 取 shift(1)，垃圾行会把它后面的好行
+    一起判死（prev=0/垃圾价 → 收益 inf/爆表 → 连锁删除）。
     """
     if df is None or df.empty or "close" not in df.columns:
         return df
@@ -142,15 +230,25 @@ def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if has_sym:
         out = out.sort_values(["symbol", "trade_date"])
-        prev = out.groupby("symbol")["close"].shift(1)
     else:
         out = out.sort_values("trade_date")
-        prev = out["close"].shift(1)
-    ret = pd.to_numeric(out["close"], errors="coerce") / prev - 1.0
-    bad = ret.abs() > 1.0
-    if int(bad.sum()) > 0:
-        logger.warning("清洗绝对污染行 %d 条（|日收益|>100%%）", int(bad.sum()))
-        out = out[~bad.fillna(False)]
+    close = pd.to_numeric(out["close"], errors="coerce")
+    bad = close.isna() | (close <= 0)
+    grp = out["symbol"] if has_sym else None
+    for _ in range(4):
+        good = close.where(~bad)
+        if grp is not None:
+            prev_ref = good.groupby(grp).ffill().groupby(grp).shift(1)
+        else:
+            prev_ref = good.ffill().shift(1)
+        ret = (close / prev_ref - 1.0).abs()
+        new_bad = bad | (prev_ref.notna() & (ret > 10.0))
+        if new_bad.equals(bad):
+            break
+        bad = new_bad
+    if bool(bad.any()):
+        logger.warning("清洗绝对污染行 %d 条（|收益|>1000%% 或价格≤0）", int(bad.sum()))
+        out = out[~bad]
     return out
 
 
@@ -165,6 +263,12 @@ def update_daily_bars(store: SqliteStore, provider: DataProvider,
     # 原用 wall-clock today，周末会把周五已是最新的股票误判为需更新）
     end = today if is_trade_date(today) else _prev_trade_date(today)
     default_start = (tz_now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    # ST 标记（涨跌停 5%）：一次查询全量，传入归一化
+    try:
+        st_symbols = {str(r["symbol"]) for r in store.query(
+            "SELECT symbol FROM instrument WHERE is_st=1")}
+    except Exception:  # noqa: BLE001
+        st_symbols = set()
 
     def _one(sym: str) -> int:
         try:
@@ -185,8 +289,22 @@ def update_daily_bars(store: SqliteStore, provider: DataProvider,
             # 分支在 df.attrs 标记；upsert 的"不同源不覆盖"防护据此生效
             # （sina_raw 不复权数据只补缺失窗口，不覆盖前复权行）
             source = str(df.attrs.get("source", "eastmoney")) if hasattr(df, "attrs") else "eastmoney"
-            store.upsert_bars(_normalize_bars(df).to_dict("records"), data_version,
-                              source=source)
+            # P（2026-08-16）：窗口首根昨收从库内取（窗口内 shift 首根为 NaN，
+            # upsert 会把库内正确的涨跌停价覆盖成 NULL）。取"窗口首日之前
+            # 最后一个交易日"的 close——增量（start=mx）时即 mx 当日收盘；
+            # 新股回填（窗口早于库内最早日期）时无更早行 → None → 首根保持 NaN
+            _prev_close: dict[str, float | None] = {sym: None}
+            _first_day = pd.Timestamp(df["trade_date"].min()).date().isoformat()
+            _row = store.query_one(
+                "SELECT close FROM daily_bar "
+                "WHERE symbol=? AND data_version=? AND trade_date<? "
+                "ORDER BY trade_date DESC LIMIT 1",
+                (sym, data_version, _first_day))
+            if _row and _row["close"] is not None:
+                _prev_close[sym] = float(_row["close"])
+            store.upsert_bars(
+                _normalize_bars(df, prev_close=_prev_close, st_symbols=st_symbols)
+                .to_dict("records"), data_version, source=source)
             return len(df)
         except Exception as e:  # noqa: BLE001
             logger.warning("日线更新失败 %s: %s", sym, e)

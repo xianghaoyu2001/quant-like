@@ -323,6 +323,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                     cv_report["icir_mean"], cv_report["auc_mean"])
         prog("验证", 55, f"Walk-forward {cv_report['folds']} 折: "
                          f"IC={cv_report['ic_mean']:.3f}")
+    # P（2026-08-16 内存）：cv 后释放 labeled 全表——train/valid/regime 子集均已
+    # 物化；回灌重训的 concat 需要额外一份全窗口拷贝，先释放原表对冲（16GB 机器）
+    del labeled
+    _gc.collect()
 
     # 排序目标：按 (日期, 板块) 分组（LambdaRank，板块内排名避免科创板高波动被压制）
     # P（2026-08-12 ReviewModelTrain P3）：默认值与 cv 侧统一（False）——
@@ -360,26 +364,63 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
             "regime": regime,
         })
         trained.append(regime or "full")
-        logger.info("模型注册: %s（regime=%s，IC=%.3f ICIR=%.2f）", v, regime or "全量",
+        logger.info("模型注册: %s（regime=%s，IC=%.3f ICIR=%.2f%s）", v, regime or "全量",
                     art.metrics.get("ic_valid") or 0.0,
-                    art.metrics.get("icir_valid") or 0.0)
+                    art.metrics.get("icir_valid") or 0.0,
+                    " 回灌重训" if art.metrics.get("refit") else "")
         return True
 
+    # P（2026-08-16 M1 全量回灌重训）：旧流程最终注册的是 80% 窗口的"选择模型"——
+    # 最近 20%（一整年，且是 sample_decay 权重最高的样本）只用来早停选树数，
+    # 从未参与训练。lgb_20260815 三件套 train_end_date=2025-08-06（部署于
+    # 2026-08-15）实证。现改为标准做法：验证集确定 best_iteration 后，以固定
+    # 树数在 train+valid 全窗口重训最终模型；注册的 metrics 仍是选择模型在
+    # 验证集上的诚实 OOS 指标（标 refit=true），回灌模型的指标不可作 OOS 引用。
+    refit_full = bool(cfg["ml"].get("refit_full", True))
+    _fit_kw = {
+        "use_ranker": use_ranker, "rank_group_cols": group_cols,
+        "target_col": _target_col, "categorical_feature": cat_cols,
+        "rank_target_col": rank_tgt,
+        "n_seeds": int(cfg["ml"].get("n_seeds", 1)),
+        "sample_halflife_days": int(cfg["ml"].get("sample_decay_halflife_days", 0)),
+        "calibrate": bool(cfg["ml"].get("calibrate_prob", False)),
+        "monotone_caps": bool(cfg["ml"].get("monotone_caps", False)),
+        "engine": str(cfg["ml"].get("engine", "auto")),
+        "industry_map": industry_map,
+    }
+
+    def _train_register(tr: pd.DataFrame, va: pd.DataFrame, version: str,
+                        regime: str | None) -> None:
+        groups_tr = tr.sort_values(group_cols).groupby(group_cols).size().tolist()
+        groups_va = va.sort_values(group_cols).groupby(group_cols).size().tolist()
+        art_sel = lgb_model.train(tr, va, dict(params), f"{version}_sel", model_dir,
+                                  groups_train=groups_tr, groups_valid=groups_va,
+                                  **_fit_kw)
+        art = art_sel
+        if refit_full:
+            best_it = int(art_sel.metrics.get("best_iteration") or 0)
+            if best_it >= 1:
+                full_df = (pd.concat([tr, va], ignore_index=True)
+                           .sort_values(group_cols).reset_index(drop=True))
+                groups_full = full_df.groupby(group_cols).size().tolist()
+                final_params = dict(params)
+                final_params["n_estimators"] = best_it
+                final_params["early_stopping_rounds"] = None   # 固定树数，无早停
+                art = lgb_model.train(full_df, va, final_params, version, model_dir,
+                                      groups_train=groups_full, groups_valid=groups_va,
+                                      **_fit_kw)
+                # 指标沿用选择模型的验证集口径（诚实 OOS）；train_end 为全窗口末日
+                art.metrics = {**art_sel.metrics,
+                               "refit": True,
+                               "refit_n_estimators": best_it,
+                               "train_end_date": str(full_df["date"].max())}
+                del full_df
+            else:
+                logger.warning("模型 %s 无 best_iteration，跳过回灌（注册选择模型）", version)
+        _register(version, art, regime)
+
     # 1) 全量单模型（保底；neutral 推理用）。用完整 train_df/valid_df，含 f_mkt_regime。
-    groups_tr = train_df.sort_values(group_cols).groupby(group_cols).size().tolist()
-    groups_va = valid_df.sort_values(group_cols).groupby(group_cols).size().tolist()
-    art_full = lgb_model.train(
-        train_df, valid_df, params, model_version, model_dir,
-        use_ranker=use_ranker, groups_train=groups_tr, groups_valid=groups_va,
-        rank_group_cols=group_cols, target_col=_target_col,
-        categorical_feature=cat_cols, rank_target_col=rank_tgt,
-        n_seeds=int(cfg["ml"].get("n_seeds", 1)),
-        sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
-        calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
-        monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
-        engine=str(cfg["ml"].get("engine", "auto")),
-        industry_map=industry_map)
-    _register(model_version, art_full, None)
+    _train_register(train_df, valid_df, model_version, None)
 
     # 2) bull / bear 专门模型（桶内训练，剔除 f_mkt_regime——桶内恒定无信息）
     regime_map = {"bull": 1.0, "bear": -1.0}
@@ -392,21 +433,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         if "f_mkt_regime" in tr.columns:
             tr = tr.drop(columns=["f_mkt_regime"])
             va = va.drop(columns=["f_mkt_regime"])
-        r_version = f"{model_version}_{r_name}"
-        groups_tr = tr.sort_values(group_cols).groupby(group_cols).size().tolist()
-        groups_va = va.sort_values(group_cols).groupby(group_cols).size().tolist()
-        art = lgb_model.train(
-            tr, va, params, r_version, model_dir,
-            use_ranker=use_ranker, groups_train=groups_tr, groups_valid=groups_va,
-            rank_group_cols=group_cols, target_col=_target_col,
-            categorical_feature=cat_cols, rank_target_col=rank_tgt,
-            n_seeds=int(cfg["ml"].get("n_seeds", 1)),
-            sample_halflife_days=int(cfg["ml"].get("sample_decay_halflife_days", 0)),
-            calibrate=bool(cfg["ml"].get("calibrate_prob", False)),
-            monotone_caps=bool(cfg["ml"].get("monotone_caps", False)),
-            engine=str(cfg["ml"].get("engine", "auto")),
-            industry_map=industry_map)
-        _register(r_version, art, r_name)
+        _train_register(tr, va, f"{model_version}_{r_name}", r_name)
 
     if not trained:
         logger.error("所有模型训练失败/退化，放弃本次重训")

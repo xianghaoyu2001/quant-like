@@ -156,7 +156,7 @@ class PaperStage(Stage):
                     suspended = chg is None or (
                         chg == 0.0 and pd.notna(r.get("volume"))
                         and float(r["volume"] or 0) <= 0)
-                    ratio = 0.05 if sym in st_syms else price_limit_ratio(sym)
+                    ratio = price_limit_ratio(sym, is_st=sym in st_syms)
                     prev = price / (1 + chg / 100.0) if chg is not None and chg > -100 else None
                     bar_info[sym] = BarInfo(
                         open=price, suspended=suspended,

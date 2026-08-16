@@ -373,7 +373,7 @@ with tab_sig:
         llm_disp = llm_val.where(~no_llm, other="—")
         hold_mask = df["symbol"].map(vaction) == "hold"
         llm_disp = llm_disp.astype(object).where(~hold_mask, other="观望")
-        df["LLM分"] = llm_disp
+        df["LLM分"] = llm_disp.astype(str)
         # P（2026-08-05 显示修正）：买入候选的 LLM"观望"改"无异议"——低确信 hold
         # 不否决 ML 排名（新汇总规则），"观望"并排"买入"易误读为矛盾
         _buy_syms = set(df[df["action"] == "buy"]["symbol"])
@@ -462,7 +462,7 @@ with tab_sig:
                     "算法分", min_value=0.0, max_value=100.0, format="%.1f"),
                 "模型原始分": st.column_config.NumberColumn(
                     "模型原始分", format="%.3f"),
-                "LLM分": st.column_config.NumberColumn("LLM分", format="%.1f"),
+                "LLM分": st.column_config.TextColumn("LLM分"),
             })
         buys = df[df["action"] == "buy"]
         sells = df[df["action"] == "sell"]

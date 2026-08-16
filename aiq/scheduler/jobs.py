@@ -142,6 +142,24 @@ def _daily_update_impl() -> None:
     n_bars = update_daily_bars(store, provider, symbols, dv)
     n_fund = update_fundamentals_sina(store, symbols, dv)
     n_sent = update_sentiment_data(store)
+    # M3（2026-08-16）：估值增量（快照口径 pb/换手/流通市值）+ pe_ttm 新鲜度
+    # 自检——此前 daily_valuation 只能手动跑 fetch_valuation 回补，忘了跑则
+    # 估值特征静默失效（推理分布漂移无告警）
+    n_val = 0
+    try:
+        from aiq.data.incremental import (check_valuation_freshness,
+                                          update_valuation_snapshot)
+        n_val = update_valuation_snapshot(store, dv)
+        fresh, msg = check_valuation_freshness(store, dv)
+        if not fresh:
+            logger.error("估值数据新鲜度告警：%s", msg)
+            store.execute(
+                "INSERT OR REPLACE INTO app_state(k, v) VALUES('valuation_stale', ?)",
+                (msg,))
+        else:
+            store.execute("DELETE FROM app_state WHERE k='valuation_stale'")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("估值增量更新失败（不阻塞）: %s", e)
     # P2-4.6 事件数据（业绩预告/解禁/减持；容错，网络受限时自动跳过）
     try:
         from aiq.data.events import update_events
@@ -151,8 +169,8 @@ def _daily_update_impl() -> None:
     # P2-4.8 快照保留：明细按日聚合归档后删除（控制 DB 膨胀）
     from aiq.data.incremental import prune_snapshots
     n_pruned = prune_snapshots(store, int(cfg["schedule"].get("snapshot_retention_days", 5)))
-    logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条，快照清理 %d 行",
-                n_bars, n_fund, n_sent, n_pruned)
+    logger.info("日线更新 %d 条，财务更新 %d 条，情绪数据 %d 条，估值增量 %d 行，快照清理 %d 行",
+                n_bars, n_fund, n_sent, n_val, n_pruned)
 
 
 def retrain_check() -> None:

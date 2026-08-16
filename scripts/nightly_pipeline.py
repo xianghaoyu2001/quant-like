@@ -80,7 +80,12 @@ def run_training() -> str:
 
 
 def sync_model_to_portable(ver: str) -> None:
-    """把新模型复制到便携版并注册到便携库。"""
+    """把新模型三件套（全量 + bull/bear，含 _sel/seed 文件）复制到便携版并注册。
+
+    P（2026-08-16 修复）：此前只注册全量行且 INSERT 漏 regime/status 列——
+    bull/bear 子模型文件复制了但注册表无行（便携库 latest_model 永远选不到），
+    同步过去的行 regime 恒 NULL（若手动补行也会被当全量模型加载）。
+    """
     src = DATA / "models"
     dst = PORTABLE / "data" / "models"
     dst.mkdir(parents=True, exist_ok=True)
@@ -89,23 +94,24 @@ def sync_model_to_portable(ver: str) -> None:
         log(f"模型文件同步 {f.name}")
     import sqlite3
     d = sqlite3.connect(DATA / "aiq.db")
-    cur = d.execute("SELECT * FROM model_registry WHERE model_version=?", (ver,))
-    cols = [c[0] for c in cur.description]
-    row = cur.fetchone()
+    cols = [r[1] for r in d.execute("PRAGMA table_info(model_registry)")]
+    vers = [ver, f"{ver}_bull", f"{ver}_bear"]
+    q = ",".join("?" * len(vers))
+    rows = d.execute(
+        f"SELECT {','.join(cols)} FROM model_registry WHERE model_version IN ({q})",
+        vers).fetchall()
     d.close()
-    if not row:
+    if not rows:
         log("便携库注册失败：D 盘注册表无此模型")
         return
-    rec = dict(zip(cols, row))
     e = sqlite3.connect(PORTABLE / "data" / "aiq.db")
-    e.execute(
-        "INSERT OR REPLACE INTO model_registry(model_version, kind, path, trained_at, "
-        "params_json, metrics_json, train_end_date) VALUES(?,?,?,?,?,?,?)",
-        (rec["model_version"], rec["kind"], rec["path"], rec["trained_at"],
-         rec["params_json"], rec["metrics_json"], rec["train_end_date"]))
+    for row in rows:
+        e.execute(
+            f"INSERT OR REPLACE INTO model_registry({','.join(cols)}) "
+            f"VALUES({','.join('?' * len(cols))})", tuple(row))
     e.commit()
     e.close()
-    log("便携库 model_registry 已注册新模型")
+    log(f"便携库 model_registry 已注册 {len(rows)} 行（全量+bull/bear，含 regime）")
 
 
 def build() -> None:

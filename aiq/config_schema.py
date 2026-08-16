@@ -81,6 +81,11 @@ class MlConfig(BaseModel):
     cv_folds: int = 4
     n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
     sample_decay_halflife_days: int = 365  # 样本时间衰减半衰期（0 = 不衰减）
+    refit_full: bool = True          # M1：验证集选定树数后在 train+valid 全窗口
+                                     # 回灌重训最终模型（否则注册 80% 选择模型，
+                                     # 最新一年数据从未参与训练）
+    auto_ensemble_k: int = 3         # M2：实盘推理取最近 K 个同 regime 模型
+                                     # rank-平均（1 = 单模型；平滑重训方差）
     monotone_caps: bool = True       # 对市值/价格列启用单调约束
     calibrate_prob: bool = True      # OOS 概率校准（isotonic）
     tune: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "n_trials": 20})

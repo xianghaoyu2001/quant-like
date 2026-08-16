@@ -63,7 +63,7 @@ def _worker(args: tuple[list[str], str, str, str, set[str]]) -> list[dict]:
                     raw_close[r[0]] = float(r[1])
                 except ValueError:
                     pass
-            ratio = 0.05 if sym in st_symbols else price_limit_ratio(sym)
+            ratio = price_limit_ratio(sym, is_st=sym in st_symbols)
             prev_raw_adj = None
             prev_raw = None
             for r in rows:

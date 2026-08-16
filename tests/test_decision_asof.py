@@ -1,0 +1,65 @@
+"""P0 回归（2026-08-16）：决策链历史查询的 as-of 上界。
+
+回放 build_decision_chain(now=历史日期) 时，卖出冷却与利空硬过滤两条查询
+必须带决策时刻上界——否则未来的实盘卖出记录/公告会泄漏进历史决策
+（replay 回测未来函数：未来的卖出冷却误杀历史买入、未来的立案调查公告
+否决历史买入）。
+"""
+
+from __future__ import annotations
+
+from aiq.signals.decision import build_decision_chain
+
+CFG = {
+    "signals": {"top_k_recommend": 3, "trend_filter": False},
+    "risk_rules": {"event_sell_threshold": -0.4},
+}
+
+ML = {"688981": 0.90, "688001": 0.60, "600519": 0.30}
+
+
+def _seed_sell(store, symbol, ts):
+    store.execute(
+        "INSERT INTO recommendation(cycle_id, ts, symbol, action) VALUES(?,?,?,?)",
+        ("c1", ts, symbol, "sell"))
+
+
+def _seed_news(store, symbol, publish_time, title):
+    store.upsert_news([{"symbol": symbol, "title": title, "content": "",
+                        "publish_time": publish_time, "source": "test",
+                        "url": f"u_{symbol}_{publish_time}"}])
+
+
+def _run(store, now, news_scores=None):
+    recs, _regime = build_decision_chain(
+        CFG, ML, None, news_scores, None, holdings=set(),
+        store=store, now=now)
+    return {r["symbol"]: r["action"] for r in recs}
+
+
+def test_cooldown_ignores_future_sells(store):
+    """决策日之后的实盘卖出不得冷却历史买入（未来函数）。"""
+    _seed_sell(store, "688981", "2026-08-01T10:00:00")
+    acts = _run(store, "2026-03-05")
+    assert acts["688981"] == "buy"
+
+
+def test_cooldown_blocks_recent_sells(store):
+    _seed_sell(store, "688981", "2026-03-04T14:00:00")   # 回放日前一日卖出
+    acts = _run(store, "2026-03-05")
+    assert acts["688981"] == "hold"
+
+
+def test_hard_bad_news_ignores_future_news(store):
+    """决策日之后发布的立案调查公告不得否决历史买入（未来函数）。"""
+    _seed_news(store, "688981", "2026-06-01T09:00:00", "某公司被立案调查")
+    # 用另一只票的坏情绪激活硬过滤分支；被测票只可能经标题查询命中
+    acts = _run(store, "2026-03-05", news_scores={"688001": -0.5})
+    assert acts["688001"] == "hold"
+    assert acts["688981"] == "buy"
+
+
+def test_hard_bad_news_blocks_same_day_news(store):
+    _seed_news(store, "688981", "2026-03-05T08:00:00", "某公司被立案调查")
+    acts = _run(store, "2026-03-05", news_scores={"688001": -0.5})
+    assert acts["688981"] == "hold"
