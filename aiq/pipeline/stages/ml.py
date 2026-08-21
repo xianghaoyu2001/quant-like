@@ -100,6 +100,7 @@ class MlStage(Stage):
                             _rg or "全量", len(ens), ",".join(ens))
         if ens:
             paths = []
+            kept = []
             _dd = _Path(ctx.cfg["paths"]["data_dir"]) / "models"
             for _ver in ens:
                 _row = ctx.store.query_one(
@@ -114,13 +115,34 @@ class MlStage(Stage):
                     _p = str(_cand) if _cand.exists() else None
                 if _p:
                     paths.append(_p)
+                    kept.append(_ver)
                 else:
                     # P（2026-08-12 ReviewPredictPath P2）：成员缺失显式告警
                     # （原静默跳过——集成组成悄悄变化）
                     logger.warning("ensemble 成员 %s 文件缺失，已跳过（集成降级）", _ver)
             if len(paths) >= 1:
                 from aiq.ml.lgb_model import predict_ensemble
-                scores = predict_ensemble(paths, ctx.features)
+                # P（2026-08-21 IC 加权集成 M3）：ml.ensemble_weighting=ic 时按各成员
+                # 近期已实现 OOS 截面 rank IC 正向加权（registry.recent_ic_weights）。
+                # 任何异常/历史不足/成员文件缺失错位 → 回退等权，绝不崩周期。
+                _weights = None
+                _wmode = str(ctx.cfg.get("ml", {}).get("ensemble_weighting",
+                                                       "equal") or "equal")
+                if _wmode == "ic" and len(paths) >= 2:
+                    try:
+                        from aiq.ml.registry import recent_ic_weights
+                        _wmap = recent_ic_weights(ctx.store, kept)
+                        if len(_wmap) == len(kept):
+                            _weights = [float(_wmap[_v]) for _v in kept]
+                            logger.info("IC 加权集成: %s",
+                                        {v: round(w, 3)
+                                         for v, w in zip(kept, _weights)})
+                        else:
+                            logger.warning("IC 加权：仅 %d/%d 成员有足够预测历史，回退等权",
+                                           len(_wmap), len(kept))
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("IC 权重计算失败，回退等权: %s", _e)
+                scores = predict_ensemble(paths, ctx.features, weights=_weights)
             else:
                 raise CycleFatal(f"ensemble 配置 {ens} 无法解析任何模型文件")
         else:

@@ -685,21 +685,49 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     return out
 
 
-def predict_ensemble(model_paths: list[str], features: pd.DataFrame) -> pd.Series:
+def _weighted_rank_avg(score_list: list, weights: list[float] | None = None) -> np.ndarray:
+    """各模型横截面 rank-normalize 后（加权）平均——纯函数，便于单测。
+
+    P（2026-08-21 IC 加权集成 M3）：等权隐含"成员同等可信"，但重训间 OOS IC
+    0.055↔0.117 跳动（M2 注）意味着成员近期兑现率差异显著。weights=None 时
+    等权，与旧行为逐字节一致；权重非有限或全 ≤0 时兜底回等权。
+    """
+    from scipy.stats import rankdata as _rd
+    if not score_list:
+        return np.array([])
+    ranks = [_rd(np.asarray(s, dtype=float)) / max(len(s), 1) for s in score_list]
+    w = None
+    if weights is not None and len(weights) == len(ranks):
+        _w = np.asarray(weights, dtype=float)
+        if np.all(np.isfinite(_w)) and _w.sum() > 0:
+            _w = np.clip(_w, 0.0, None)
+            if _w.sum() > 0:
+                w = _w
+    if w is None:
+        total = ranks[0].copy()
+        for _r in ranks[1:]:
+            total = total + _r
+        return total / len(ranks)
+    out = np.zeros(len(ranks[0]), dtype=float)
+    for _r, _wi in zip(ranks, w):
+        out += _r * _wi
+    return out / w.sum()
+
+
+def predict_ensemble(model_paths: list[str], features: pd.DataFrame,
+                     weights: list[float] | None = None) -> pd.Series:
     """多模型集成预测：各模型输出横截面 rank-normalize 后平均。
 
     P（2026-08-07 混合推理）：不同模型（训练窗口/特征状态不同）裸分尺度不同，
     直接平均会被大尺度模型主导——与 blend 双引擎同款 rankdata 处理（与训练侧
     M3 审计一致的语义）。单模型时直接走 predict。
+    P（2026-08-21 IC 加权集成 M3）：weights 与 model_paths 一一对应；None=等权
+    （旧行为）。权重来源见 registry.recent_ic_weights。
     """
-    from scipy.stats import rankdata as _rd
     if not model_paths:
         return pd.Series(dtype=float)
     if len(model_paths) == 1:
         return predict(model_paths[0], features)
-    total = None
-    for _p in model_paths:
-        _s = predict(_p, features)
-        _r = _rd(_s) / len(_s)
-        total = _r if total is None else total + _r
-    return pd.Series(total / len(model_paths), index=features.index)
+    score_list = [predict(_p, features) for _p in model_paths]
+    avg = _weighted_rank_avg(score_list, weights)
+    return pd.Series(avg, index=features.index)

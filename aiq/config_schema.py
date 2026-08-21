@@ -86,6 +86,11 @@ class MlConfig(BaseModel):
                                      # 最新一年数据从未参与训练）
     auto_ensemble_k: int = 3         # M2：实盘推理取最近 K 个同 regime 模型
                                      # rank-平均（1 = 单模型；平滑重训方差）
+    ensemble_weighting: Literal["equal", "ic"] = "equal"
+    # M3（2026-08-21）：集成成员加权方式。equal=等权 rank 平均（旧行为）；
+    # ic=按各成员近期已实现 OOS 截面 rank IC 正向加权（registry.recent_ic_weights，
+    # 负 IC 成员压到 eps 地板保留多样性），历史不足/异常自动回退 equal。
+    # 仅 auto_ensemble_k>1 或显式 ml.ensemble 列表时生效。
     monotone_caps: bool = True       # 对市值/价格列启用单调约束
     calibrate_prob: bool = True      # OOS 概率校准（isotonic）
     tune: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "n_trials": 20})
