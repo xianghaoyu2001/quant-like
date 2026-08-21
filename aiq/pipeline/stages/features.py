@@ -23,6 +23,32 @@ from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 logger = logging.getLogger(__name__)
 
 
+def _build_ind_mom(ctx: CycleContext, asof) -> dict | None:
+    """全市场口径行业动量（M4，2026-08-21）——与训练同 population。
+
+    训练侧 build_industry_momentum(bars_by_symbol=全市场)；实盘若用
+    ctx.universe（候选子集）构建会造成行业均值 population 漂移 → 分布
+    不一致。此处直接查 store 全市场近 130 自然日收盘（≈88 交易日，
+    覆盖 60 日窗口 + shift 余量），as-of 安全（≤ 今日库内数据）。
+    任何异常返回 None → 列全 NaN，不崩周期。
+    """
+    try:
+        from aiq.features.pipeline import build_industry_momentum
+        _lo = (pd.Timestamp(asof) - pd.Timedelta(days=130)).strftime("%Y-%m-%d")
+        _rows = ctx.store.query(
+            "SELECT symbol, trade_date, close FROM daily_bar "
+            "WHERE trade_date >= ? AND symbol != '000300'", (_lo,))
+        if not _rows:
+            return None
+        _bdf = pd.DataFrame(_rows)
+        _bars = {s: g[["trade_date", "close"]]
+                 for s, g in _bdf.groupby("symbol")}
+        return build_industry_momentum(_bars, load_industry_map(ctx.store))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("行业动量构建失败（列将全 NaN，因子本周期失效）: %s", e)
+        return None
+
+
 class FeatureStage(Stage):
     name = "特征"
     fatal = True
@@ -64,7 +90,8 @@ class FeatureStage(Stage):
                                     sentiment_by_date=sentiment,
                                     industry_map=load_industry_map(ctx.store),
                                     market_state_by_date=market_state,
-                                    valuation_by_symbol=valuation_by_symbol)
+                                    valuation_by_symbol=valuation_by_symbol,
+                                    industry_momentum_by_date=_build_ind_mom(ctx, _asof))
         if features is None or features.empty:
             raise CycleFatal("特征计算为空")
         ctx.features = features

@@ -60,12 +60,17 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     sentiment_by_date = load_sentiment_by_date(store)
     market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
                                       sentiment_by_date=sentiment_by_date)
+    # P（2026-08-21 M4 行业动量）：回放/回测与训练同口径（全市场 bars 构建）
+    from aiq.features.pipeline import build_industry_momentum
+    _ind_map = load_industry_map(store)
+    ind_mom = build_industry_momentum(bars_by_symbol, _ind_map)
     features = compute_features_bulk(bars_by_symbol, fund_by_symbol, tag,
                                      index_bars=index_bars,
-                                     industry_map=load_industry_map(store),
+                                     industry_map=_ind_map,
                                      sentiment_by_date=sentiment_by_date,
                                      market_state_by_date=market_state,
                                        valuation_by_symbol=valuation_by_symbol,
+                                     industry_momentum_by_date=ind_mom,
                                        include_legacy_cs=True)
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")

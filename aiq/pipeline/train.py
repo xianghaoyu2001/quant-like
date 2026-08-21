@@ -174,11 +174,17 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 len(bars_by_symbol))
     # P：特征并行（ml.feature_workers>1 时进程池；本机 0=串行，远程大内存启用）
     _fw = int(cfg["ml"].get("feature_workers", 0) or 0)
+    # P（2026-08-21 M4 行业动量）：bars_by_symbol 即全市场 → 同口径构建，
+    # 与实盘 FeatureStage 的 store 全市场查询 population 一致
+    from aiq.features.pipeline import build_industry_momentum
+    ind_mom = build_industry_momentum(bars_by_symbol, industry_map)
+    logger.info("行业动量字典: %d 个交易日", len(ind_mom))
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
                                        sentiment_by_date=load_sentiment_by_date(store),
                                        market_state_by_date=market_state,
                                        valuation_by_symbol=valuation_by_symbol,
+                                       industry_momentum_by_date=ind_mom,
                                        feature_version="train", workers=_fw or None)
     logger.info("特征表 %d 行 x %d 列（缓存 %s）", len(features),
                 len(lgb_model.feature_columns(features)),

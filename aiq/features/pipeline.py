@@ -182,6 +182,87 @@ def _add_industry_cs(df: pd.DataFrame,
     df["f_industry_code"] = (
         ind.map(lambda x: _ind_codes.get(x, _unk)).astype("float32"))
     return df
+
+
+def build_industry_momentum(bars_by_symbol: dict[str, pd.DataFrame],
+                            industry_map: dict[str, str] | None,
+                            windows: tuple[int, ...] = (10, 20, 60),
+                            ) -> dict[str, dict[str, dict[str, float]]]:
+    """行业动量字典（M4，2026-08-21）：{date: {industry: {f_ind_mom_k: value}}}。
+
+    P（诊断 2026-08-21）：模型行业维度只有静态 f_industry_code（增益 15.7%），
+    看不见"行业正在走强"——ρ(score, mom20)=-0.203 反转倾斜导致轮动行情
+    （2026-08 医药/有色实证）系统性缺席推荐。本特征给模型装行业温度计。
+    as-of 安全：shift(k) 只用 ≤T 收盘；行业均值随样本集变化——训练与实盘
+    必须同口径（全市场）构建，调用方负责（参照 build_market_state 惯例：
+    训练用全市场日线、实盘用 store 近 130 自然日查询）。
+    """
+    if not industry_map or not bars_by_symbol:
+        return {}
+    parts = []
+    for sym, bars in bars_by_symbol.items():
+        if (bars is None or bars.empty or "close" not in bars.columns
+                or sym == "000300" or sym not in industry_map):
+            continue
+        b = bars[["trade_date", "close"]].copy()
+        b["symbol"] = sym
+        parts.append(b)
+    if not parts:
+        return {}
+    close = (pd.concat(parts, ignore_index=True)
+             .pivot(index="trade_date", columns="symbol", values="close")
+             .sort_index())
+    ind_of = pd.Series({s: industry_map.get(s, "未知") for s in close.columns},
+                       name="industry").rename_axis("symbol")
+    out: dict[str, dict[str, dict[str, float]]] = {}
+    for k in windows:
+        ret = close / close.shift(k) - 1.0
+        # 行业均值：转置 join 行业表 → groupby 均值 → 转置回 date×industry
+        means = ret.T.join(ind_of).groupby("industry").mean().T
+        for d, row in means.iterrows():
+            rec = out.setdefault(str(d), {})
+            for ind_name, v in row.items():
+                if pd.notna(v):
+                    rec.setdefault(str(ind_name), {})[f"f_ind_mom_{k}"] = float(v)
+    return out
+
+
+def _add_industry_momentum(df: pd.DataFrame,
+                           industry_map: dict[str, str] | None = None,
+                           industry_momentum_by_date: dict | None = None) -> pd.DataFrame:
+    """行业动量列（M4）：三列**总是生成**（无数据 NaN）——列集恒一致惯例。
+
+    industry_momentum_by_date 由调用方经 build_industry_momentum 构造
+    （训练=全市场日线；实盘=store 近 130 自然日全市场收盘，均 as-of）。
+    """
+    _cols = ("f_ind_mom_10", "f_ind_mom_20", "f_ind_mom_60")
+    if (not industry_momentum_by_date or not industry_map
+            or df.empty or "symbol" not in df.columns or "date" not in df.columns):
+        for _c in _cols:
+            df[_c] = np.nan
+        return df
+    flat = []
+    for d, inds in industry_momentum_by_date.items():
+        for ind_name, vals in inds.items():
+            rec = {"_d": str(d), "_ind": ind_name}
+            rec.update(vals)
+            flat.append(rec)
+    if not flat:
+        for _c in _cols:
+            df[_c] = np.nan
+        return df
+    lut = pd.DataFrame(flat)
+    df = df.drop(columns=[c for c in _cols if c in df.columns])
+    df["_d"] = df["date"].astype(str)
+    df["_ind"] = df["symbol"].astype(str).map(industry_map).fillna("未知")
+    df = df.merge(lut, left_on=["_d", "_ind"], right_on=["_d", "_ind"], how="left")
+    df = df.drop(columns=["_d", "_ind"])
+    for _c in _cols:                       # 未匹配行补 NaN（列恒存在）
+        if _c not in df.columns:
+            df[_c] = np.nan
+    return df
+
+
 def _add_market_state(df: pd.DataFrame,
                       market_state_by_date: dict[str, dict] | None) -> pd.DataFrame:
     """附加市场状态特征（日期级，广播到当日全部行）。
@@ -395,7 +476,8 @@ def compute_features(asof: datetime, view: PointInTimeView,
                      sentiment_by_date: dict | None = None,
                      industry_map: dict[str, str] | None = None,
                      market_state_by_date: dict[str, dict] | None = None,
-                     valuation_by_symbol: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
+                     valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
+                     industry_momentum_by_date: dict | None = None) -> pd.DataFrame:
     """单决策点特征（P 重写）：bulk 的当日切片——训练/实盘同一实现，列集恒一致。
 
     根因：旧版逐点实现与批量实现是两套代码，快照/市场状态列生成条件不同，
@@ -403,6 +485,9 @@ def compute_features(asof: datetime, view: PointInTimeView,
     重写后唯一入口是 compute_features_bulk（含统一列集），此处只做切片。
     P（2026-08-13 估值透传）：实盘也必须传 valuation_by_symbol——否则估值特征
     走 init-NaN 分支（列集虽一致但全 NaN，估值因子实盘失效）。
+    P（2026-08-21 M4 行业动量透传）：同估值逻辑——实盘必须传
+    industry_momentum_by_date（FeatureStage 用 store 全市场近 130 自然日构建），
+    否则列全 NaN、行业动量因子实盘失效。
     """
     snapshot = view.snapshot()
     bars_map = view.bars_bulk_map(universe)
@@ -413,6 +498,7 @@ def compute_features(asof: datetime, view: PointInTimeView,
         industry_map=industry_map, sentiment_by_date=sentiment_by_date,
         market_state_by_date=market_state_by_date, snapshot=snapshot,
         valuation_by_symbol=valuation_by_symbol,
+        industry_momentum_by_date=industry_momentum_by_date,
         # 只需决策日前后窗口（截面分位在当日切片上计算，与全史一致）
         min_date=(pd.Timestamp(asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
     d_today = asof.date().isoformat()
@@ -588,6 +674,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             sentiment_by_date: dict | None = None,
                             market_state_by_date: dict[str, dict] | None = None,
                             valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
+                            industry_momentum_by_date: dict | None = None,
                             feature_version: str = "train",
                             min_new_bars: int = 260,
                             workers: int | None = None) -> pd.DataFrame:
@@ -680,6 +767,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
+    df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
     df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
@@ -700,7 +788,8 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           snapshot: pd.DataFrame | None = None,
                           min_date: str | None = None,
                             include_legacy_cs: bool = False,
-                          valuation_by_symbol: dict[str, pd.DataFrame] | None = None) -> pd.DataFrame:
+                          valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
+                          industry_momentum_by_date: dict | None = None) -> pd.DataFrame:
     """批量特征表（唯一实现，P 重写：训练/实盘/回测共用，列集恒一致）。
 
     快照列（f_change_pct_today/f_turnover_today）与市场状态列**总是生成**
@@ -779,6 +868,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
+    df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
     df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
