@@ -61,6 +61,30 @@ def test_build_momentum_no_lookahead():
         assert mom_trunc[d] == mom_full[d], f"{d} 截断前后不一致（未来函数！）"
 
 
+def test_timestamp_dates_keys_normalized_and_values_land():
+    """回归（2026-08-22 首次沙箱训练实证）：调用方把 trade_date 转成 datetime64
+    后（train.py load 阶段统一 to_datetime），字典键曾带 " 00:00:00" 尾巴 →
+    与缓存纯日期键全量失配 → 特征全 NaN 被剔除（增益 0.0%）。本测试锁死：
+    双侧 Timestamp 场景下键归一 + 值正确落位。"""
+    dates_ts = pd.bdate_range("2026-06-01", periods=25)   # 真 Timestamp，非字符串
+    bars = {
+        "A1": _bars("A1", [100.0] * 25, dates_ts),
+        "A2": _bars("A2", [100.0] * 10 + [200.0] * 15, dates_ts),
+        "B1": _bars("B1", [50.0] * 25, dates_ts),
+    }
+    mom = build_industry_momentum(bars, IND)
+    filled = {d: v for d, v in mom.items() if v}
+    assert filled
+    kd = next(iter(filled))
+    assert " " not in kd and len(kd) == 10, f"字典键含时间尾: {kd!r}"
+
+    # 端到端：df["date"] 同样是 Timestamp → 值必须落位（修复前全 NaN）
+    d10 = pd.Timestamp(dates_ts[10])
+    df = pd.DataFrame({"symbol": ["A1"], "date": [d10]})
+    out = _add_industry_momentum(df, IND, mom)
+    assert abs(out.loc[0, "f_ind_mom_10"] - 0.5) < 1e-9
+
+
 def test_add_industry_momentum_contract_no_data():
     """列恒生成契约：无字典/无映射 → 三列存在且全 NaN。"""
     df = pd.DataFrame({"symbol": ["A1", "B1"], "date": ["2026-06-01"] * 2})

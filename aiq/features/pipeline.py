@@ -212,6 +212,11 @@ def build_industry_momentum(bars_by_symbol: dict[str, pd.DataFrame],
     close = (pd.concat(parts, ignore_index=True)
              .pivot(index="trade_date", columns="symbol", values="close")
              .sort_index())
+    # P（2026-08-22 键格式修复）：调用方可能已把 trade_date 转成 datetime64
+    # （train.py load 阶段统一 to_datetime）→ str() 会带 " 00:00:00" 尾巴，
+    # 与特征表缓存侧的纯日期字符串全量失配 → 特征全 NaN（首次沙箱训练实证：
+    # f_ind_mom_* 增益 0.0% 且被剔除）。此处强制归一为纯 YYYY-MM-DD。
+    close.index = pd.Index([str(d)[:10] for d in close.index])
     ind_of = pd.Series({s: industry_map.get(s, "未知") for s in close.columns},
                        name="industry").rename_axis("symbol")
     out: dict[str, dict[str, dict[str, float]]] = {}
@@ -253,7 +258,8 @@ def _add_industry_momentum(df: pd.DataFrame,
         return df
     lut = pd.DataFrame(flat)
     df = df.drop(columns=[c for c in _cols if c in df.columns])
-    df["_d"] = df["date"].astype(str)
+    # 双侧归一（同上）：df["date"] 也可能是带时间的表示，[:10] 兜底
+    df["_d"] = df["date"].astype(str).str[:10]
     df["_ind"] = df["symbol"].astype(str).map(industry_map).fillna("未知")
     df = df.merge(lut, left_on=["_d", "_ind"], right_on=["_d", "_ind"], how="left")
     df = df.drop(columns=["_d", "_ind"])
