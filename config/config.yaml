@@ -48,7 +48,7 @@ ml:
     n_trials: 40
   lgb_params:
     n_estimators: 3000
-    learning_rate: 0.05          # 回退实战共识（官方：small lr + large iterations；0.078 偏高）
+    learning_rate: 0.02          # M5（2026-08-22 单变量实验）：0.05 下早停仅 12 树（用户质疑'树太少'属实）；0.02→136 树 ic_valid +9%、ICIR 0.64 最优；0.01 过头(221树 IC 略降)
     max_depth: 6
     num_leaves: 63               # 回退合规（<= 2^6=64——92 违反官方约束过拟合风险）
     min_child_samples: 100       # 回退适中（64 偏小）
@@ -174,3 +174,4 @@ risk_rules:
 logging:
   level: INFO
   file: logs/aiq.log
+
