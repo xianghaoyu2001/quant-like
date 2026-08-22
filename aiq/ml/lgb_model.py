@@ -337,14 +337,20 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         # 排对"，纯噪声度量（193622 best_iteration=4 实证）；IC 与优化
         # 目标同向且可解释。sklearn 包装器 eval_metric callable 签名
         # (y_true, y_pred)。
+        # P（2026-08-22 树数根因修复 M5b）：旧实现用**混池** spearman（全部验
+        # 证日拍平一起算秩）做早停——探针实证（子样本 600 轮全轨迹）：混池 IC
+        # 第 ~75 轮即见顶后阴跌，而逐日 IC 均值持续上行至 ~500 轮（+0.1216 vs
+        # +0.1025）。两者错位导致早停把树数系统性掐死在早期（生产实证 best_
+        # iteration 5~22，用户质疑"树太少不正常"成立）。改为**逐日 spearman 均
+        # 值**——与注册指标 ic_valid 同定义，早停真正优化选股目标。
+        _va_dates = valid_df["date"].astype(str).to_numpy()
+
+        def _ic_feval(y_true, y_pred):
+            return "rank_ic", _daily_ic_score(
+                y_true, y_pred, _va_dates, min_group=30), True
         # P（2026-08-11 用户指出）：回归分支同样必须用 rank_IC 早停——MAE
         # 在第 1 棵最小（预测逼近均值），best_iteration=1 的"单树模型"是
         # 指标错位事故（lgb_20260811_005737 实证）；排序目标才是选股用途。
-        def _ic_feval(y_true, y_pred):
-            if len(y_pred) < 20 or np.std(y_pred) < 1e-12:
-                return "rank_ic", 0.0, True
-            _ic, _ = spearmanr(y_pred, y_true)
-            return "rank_ic", float(_ic), True
         if use_ranker:
             model.fit(tl, y_train, group=groups_train,
                       eval_X=vl, eval_y=y_valid, eval_group=[groups_valid],
@@ -581,6 +587,36 @@ def _load_runtime(model_path: str) -> dict:
         _PRED_CACHE.clear()
     _PRED_CACHE[model_path] = (mtime, rt)
     return rt
+
+
+def _daily_ic_score(y_true, y_pred, dates, min_group: int = 30) -> float:
+    """逐日截面 spearman 均值——与注册指标 ic_valid 同定义（M5b，2026-08-22）。
+
+    早停指标必须与本指标同定义：混池 spearman 与逐日均值从 ~75 轮起系统性
+    分化（探针实证：混池第 75 轮见顶 +0.1025 后阴跌，逐日均值上行至 ~500 轮
+    +0.1216），导致早停把树数掐死在早期（生产实证 best_iteration 5~22）。
+    无任何日期满足 min_group（迷你数据/单测）时回退混池 spearman，保证信号
+    不退化为常数。
+    """
+    y = np.asarray(y_true, dtype=float)
+    p = np.asarray(y_pred, dtype=float)
+    d = np.asarray(dates).astype(str)
+    if len(p) < min_group or np.std(p) < 1e-12:
+        return 0.0
+    dfv = pd.DataFrame({"y": y, "p": p, "d": d})
+    ics = []
+    for _, g in dfv.groupby("d"):
+        if len(g) < min_group:
+            continue
+        pv = g["p"].to_numpy()
+        if np.std(pv) < 1e-12:
+            continue
+        r = spearmanr(pv, g["y"].to_numpy())[0]
+        if np.isfinite(r):
+            ics.append(float(r))
+    if not ics:
+        return float(spearmanr(p, y)[0])
+    return float(np.mean(ics))
 
 
 def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
