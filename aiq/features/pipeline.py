@@ -39,8 +39,13 @@ def load_sentiment_by_date(store) -> dict[str, dict[str, dict]]:
     未抓取到的日期返回空 dict（对应特征列保持 NaN，模型不依赖）。
     """
     try:
-        ff = store.query("SELECT trade_date, symbol, main_net, super_large_net, large_net, "
-                         "turnover_rate, amount FROM fund_flow_daily")
+        ff = store.query(
+            """SELECT ff.trade_date AS td, ff.symbol AS sym, ff.main_net AS mn,
+                      ff.super_large_net AS sln, ff.large_net AS ln,
+                      b.amount AS amt
+               FROM fund_flow_daily ff
+               LEFT JOIN daily_bar b
+                 ON b.trade_date = ff.trade_date AND b.symbol = ff.symbol""")
         zt = store.query("SELECT trade_date, symbol, change_pct, first_limit_time, "
                          "last_limit_time, open_times, limit_stat FROM limit_up_pool")
         lhb = store.query("SELECT trade_date, symbol, net_buy, buy_amt, sell_amt FROM lhb_record")
@@ -50,10 +55,20 @@ def load_sentiment_by_date(store) -> dict[str, dict[str, dict]]:
 
     out: dict[str, dict[str, dict]] = {}
     for row in ff:
-        d = row["trade_date"]
-        out.setdefault(d, {}).setdefault(row["symbol"], {})["f_main_net"] = row["main_net"]
-        out[d][row["symbol"]]["f_super_large_net"] = row["super_large_net"]
-        out[d][row["symbol"]]["f_large_net"] = row["large_net"]
+        d, s = row["td"], row["sym"]
+        rec = out.setdefault(d, {}).setdefault(s, {})
+        rec["f_main_net"] = row["mn"]
+        rec["f_super_large_net"] = row["sln"]
+        rec["f_large_net"] = row["ln"]
+        # P（2026-08-22 M6）：原始绝对金额截面不可比（大盘股 ±3亿 vs 小盘 ±2千万，
+        # 树模型无法用统一阈值分裂——首次训练实证增益 0.0%）。改为净流入占成交额
+        # 比率（量纲自由、跨股可比）；amount 缺失或为 0 时留空。
+        amt = row["amt"]
+        try:
+            if amt and float(amt) > 0:
+                rec["f_main_net_ratio"] = float(row["mn"]) / float(amt)
+        except (TypeError, ValueError):
+            pass
     for row in zt:
         d = row["trade_date"]
         sym_row = out.setdefault(d, {}).setdefault(row["symbol"], {})
