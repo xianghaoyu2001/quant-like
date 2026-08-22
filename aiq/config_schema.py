@@ -68,6 +68,11 @@ class MlConfig(BaseModel):
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_threshold: float = 0.03
+    fit_labels: Literal["continuous", "binary_median"] = "continuous"
+    # M6b（2026-08-22）：拟合标签形态。continuous=回归（现行）；
+    # binary_median=按当日截面中位数二分类拟合、概率打分——极端收益不再
+    # 主导损失，ICIR 更稳。早停/注册指标仍以连续收益逐日 IC 同定义计算。
+    # 仅支持 engine=lightgbm；与 use_ranker 互斥。
     train_years: int = 5
     train_min_bars: int = 1200        # 训练限定完整行情股（全历史>=1200 根；
                                       # 1500 超数据上限 1233 恒空=静默全量回退）

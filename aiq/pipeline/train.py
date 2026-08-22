@@ -44,6 +44,7 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           rank_target_col: str | None = None,
                           target_col: str = "ret_fwd_excess",
                           use_ranker: bool = False,
+                          fit_labels: str = "continuous",
                           engine: str = "lightgbm",
                           industry_map: dict[str, str] | None = None) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
@@ -65,6 +66,7 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                               groups_valid=groups_te, rank_group_cols=keys,
                               save_artifact=False, categorical_feature=categorical_feature,
                               rank_target_col=rank_target_col, target_col=target_col,
+                              fit_labels=fit_labels,
                               n_seeds=1, engine=engine, industry_map=industry_map)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
@@ -312,6 +314,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # Purged 时序 walk-forward 评估（不落盘；结果附加到注册 metrics，P1-6）
     cat_cols = ["f_industry_code"] if "f_industry_code" in labeled.columns else None
     use_ranker = bool(cfg["ml"].get("use_ranker", False))
+    fit_labels = str(cfg["ml"].get("fit_labels", "continuous"))
     rank_tgt = "ret_fwd_risk_adj" if "ret_fwd_risk_adj" in labeled.columns else None
     # P（审查 P1 修复）：中性标签启用时 rank 目标与回归目标一致（原恒用
     # risk_adj——中性残差从未进入 LambdaRank 优化目标）
@@ -321,6 +324,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         labeled, params, h, model_dir, int(cfg["ml"].get("cv_folds", 4)),
         categorical_feature=cat_cols, rank_target_col=rank_tgt,
         target_col=_target_col, use_ranker=use_ranker,
+        fit_labels=fit_labels,
         engine=str(cfg["ml"].get("engine", "auto")),
         industry_map=industry_map)
     if cv_report:
@@ -338,6 +342,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # P（2026-08-12 ReviewModelTrain P3）：默认值与 cv 侧统一（False）——
     # 键缺失时两处不再分叉
     use_ranker = cfg["ml"].get("use_ranker", False)
+    fit_labels_final = str(cfg["ml"].get("fit_labels", "continuous"))
     group_cols = ["date", "board"] if "board" in train_df.columns else ["date"]
     # P（2026-08-13 修复）：sort 键与 groupby 键统一用 group_cols——旧实现
     # sort_values(["date","board"]) 硬编码 board，当 board 列缺失时会 KeyError
@@ -387,6 +392,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         "use_ranker": use_ranker, "rank_group_cols": group_cols,
         "target_col": _target_col, "categorical_feature": cat_cols,
         "rank_target_col": rank_tgt,
+        "fit_labels": fit_labels_final,
         "n_seeds": int(cfg["ml"].get("n_seeds", 1)),
         "sample_halflife_days": int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         "calibrate": bool(cfg["ml"].get("calibrate_prob", False)),

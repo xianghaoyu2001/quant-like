@@ -18,9 +18,10 @@ universe:
   top_n_candidates: 20              # ML 初筛候选池大小（进入 LLM 深度分析）
 
 ml:
-  label_h: 5
+  label_h: 20                          # M7：h=20 实证 ICIR 0.748 vs h=5 的 0.469
   residual_neutral_size: false         # 市值中性不可行：fundamental.market_cap 全 NULL——数据源无历史市值；硬断言防假中性化
-  label_threshold: 0.03             # 二分类阈值：ret_fwd > 3%
+  label_threshold: 0.03             # 阈值注释随行保留
+  fit_labels: binary_median         # M6b：二分类拟合+概率打分，全量实验逐日IC 0.0881 vs 回归 0.0693
   train_min_bars: 1200
   train_years: 5
   retrain_weekly: true
@@ -156,7 +157,7 @@ schedule:
 
 risk_rules:
   enabled: true
-  time_stop_days: 15                # 持有 N 交易日强制复核
+  time_stop_days: 30                # M7 对齐：与 label_h=20 匹配的持有期风控
   stop_loss_pct: 0.08               # 收盘跌破成本 -8% → 卖出建议
   trailing_stop_pct: 0.10           # 峰值回撤 ≥10% → 卖出建议
   ma_stop_period: 20                # 收盘跌破 MA20 → 卖出建议
@@ -174,4 +175,7 @@ risk_rules:
 logging:
   level: INFO
   file: logs/aiq.log
+
+
+
 

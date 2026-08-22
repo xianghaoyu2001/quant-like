@@ -130,6 +130,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           params: dict, model_version: str, model_dir: Path,
           target_col: str = "ret_fwd_excess", label_col: str = "y_buy",
           use_ranker: bool = False,
+          fit_labels: str = "continuous",
           groups_train: list[int] | None = None,
           groups_valid: list[int] | None = None,
           rank_group_cols: list[str] | None = None,
@@ -211,6 +212,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     n_estimators = params.pop("n_estimators", 1000)
     early_stop = params.pop("early_stopping_rounds", 100)
     base_seed = int(params.pop("seed", 42))
+    # P（2026-08-22 M6b）：组合约束——二分类拟合暂不支持 ranker 与 XGB 引擎
+    if fit_labels != "continuous" and use_ranker:
+        raise ValueError("fit_labels=binary_median 暂不支持与 use_ranker 组合")
+    if fit_labels == "binary_median":
+        if engine in ("xgboost_gpu",):
+            raise ValueError("binary_median 暂不支持 xgboost_gpu")
+        engine = "lightgbm"   # 二分类走 LGBMClassifier 路径（auto 亦强制收敛）
 
     import lightgbm as lgb
     if use_ranker:
@@ -234,6 +242,15 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         _sd = float(np.nanstd(y_train)) or 1.0
         y_train = np.clip(y_train, _mu - 3 * _sd, _mu + 3 * _sd)
         y_valid = np.clip(y_valid, _mu - 3 * _sd, _mu + 3 * _sd)
+    # P（2026-08-22 M6b）：二分类拟合标签——按当日截面中位数生成 0/1。
+    # 极端收益不再主导训练损失（全量实验实证 binary 逐日IC +27%）；早停 feval
+    # 与注册指标 ic_valid 仍以连续收益逐日 IC 计算（eval_y 传连续值，同定义）。
+    if fit_labels == "binary_median":
+        med_tr = train_df.groupby("date")[target_col].transform("median")
+        med_va = valid_df.groupby("date")[target_col].transform("median")
+        y_train = (train_df[target_col] > med_tr).astype(int).to_numpy()
+        y_valid_cont_for_feval = y_valid.copy()   # 连续版仅供早停/评估
+        y_valid = (valid_df[target_col] > med_va).astype(int).to_numpy()
 
     # 情绪事件类列缺失=无事件：fill 0（与 dropna_cols 的 1% 阈值配套）
     fillers = {}
@@ -328,6 +345,11 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             model = lgb.LGBMRanker(
                 n_estimators=n_estimators, objective="lambdarank", verbose=-1,
                 early_stopping_rounds=early_stop, label_gain=list(range(5)), **p)
+        elif fit_labels == "binary_median":
+            # P（2026-08-22 M6b）：二分类目标——LGBMClassifier 概率打分
+            model = lgb.LGBMClassifier(
+                n_estimators=n_estimators, objective="binary", verbose=-1,
+                early_stopping_rounds=early_stop, **p)
         else:
             model = lgb.LGBMRegressor(
                 n_estimators=n_estimators, objective="regression", verbose=-1,
@@ -357,12 +379,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                       eval_metric=_ic_feval,
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
         else:
-            model.fit(tl, y_train, eval_X=vl, eval_y=y_valid,
+            # P（2026-08-22 M6b）：binary 模式下 eval_y 传连续收益——早停逐日 IC
+            # 与注册指标 ic_valid 保持同一定义（拟合标签才是二分类）
+            model.fit(tl, y_train, eval_X=vl,
+                      eval_y=(y_valid_cont_for_feval
+                              if fit_labels == "binary_median" else y_valid),
                       eval_metric=_ic_feval,
                       callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
         # P（2026-08-09）：min_best fallback 已移除——实证（161913/153108 整年
         # 回测 -19.5%~-23.7%）强制多树过拟合训练集（ic_valid 0.010 vs 早停 0.018），
         # 早停的 best_iteration=验证 IC 最优树数=信号容量，纯早停（min_best=1）。
+        if fit_labels == "binary_median":
+            return model, model.predict_proba(vl)[:, 1]
         return model, model.predict(vl)
 
     models: list = []
@@ -428,7 +456,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                        ic_valid if ic_valid is not None else float("nan"))
     metrics: dict = {"mae": mae, "n_features": len(cols),
                      "train_end_date": str(train_df["date"].max()),
-                     "objective": "lambdarank" if use_ranker else "regression",
+                     "objective": ("lambdarank" if use_ranker
+                                   else "binary" if fit_labels == "binary_median"
+                                   else "regression"),
                      "degenerate": degenerate, "n_distinct_pred": n_distinct,
                      "std_pred": std_pred, "ic_valid": ic_valid,
                      "icir_valid": icir_valid, "ic_days": ic_days,
@@ -519,6 +549,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                          # instrument.industry 更新（新增行业/改名），推理侧编码整体
                          # 错位（类别 NaN 或数值指错行业）。推理时用固化 map 重算。
                          "industry_map": dict(industry_map) if industry_map else None,
+                         "fit_labels": fit_labels,
                          "xgb_model": None,   # 不再内嵌（分离文件 lgb_<ver>_xgb.joblib）
                          "xgb_path": str(_xgb_path) if (si == 0 and _xgb_path) else None,
                          } , path)
@@ -680,10 +711,16 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
             _cats = rt["cat_categories"].get(_c)
             if _c in x_cat.columns and _cats:
                 x_cat[_c] = x_cat[_c].astype(pd.CategoricalDtype(categories=_cats))
-    pred = model.predict(x_cat)
+    # P（2026-08-22 M6b）：binary 模式打分 = P(跑赢当日中位数)，概率单调可排序
+    _fl_bin = rt.get("fit_labels") == "binary_median"
+
+    def _model_score(m):
+        return m.predict_proba(x_cat)[:, 1] if _fl_bin else m.predict(x_cat)
+
+    pred = _model_score(model)
     if rt["seed_models"]:
         for sm in rt["seed_models"]:
-            pred = pred + sm.predict(x_cat)
+            pred = pred + _score(sm)
         # P（2026-08-12 ReviewModelTrain P2）：按实际参与平均的模型数除——
         # 原按 n_seeds 除，seed 文件缺失时全部分数静默缩放（calibrator/阈值失真）
         pred = pred / (1 + len(rt["seed_models"]))
