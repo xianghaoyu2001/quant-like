@@ -601,6 +601,9 @@ def _load_runtime(model_path: str) -> dict:
         # P（2026-08-12 ReviewModelTrain P1）：industry_map 透传——此前 rt
         # 丢弃该键，predict 的"固化 map 重算"成死代码，行业码静默错位
         "industry_map": art.get("industry_map"),
+        # P（2026-08-23 M6b）：fit_labels 透传——predict 据此切换 proba 打分；
+        # 旧 artifact 无此键 → 回退 continuous（向后兼容）
+        "fit_labels": str(art.get("fit_labels", "continuous")),
         # P（2026-08-07）：类别列元数据（旧 artifact 无 → 空，保持数值行为兼容）
         "cat_cols": list(art.get("cat_cols") or []),
         "cat_categories": art.get("cat_categories") or {},
@@ -720,7 +723,7 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     pred = _model_score(model)
     if rt["seed_models"]:
         for sm in rt["seed_models"]:
-            pred = pred + _score(sm)
+            pred = pred + _model_score(sm)
         # P（2026-08-12 ReviewModelTrain P2）：按实际参与平均的模型数除——
         # 原按 n_seeds 除，seed 文件缺失时全部分数静默缩放（calibrator/阈值失真）
         pred = pred / (1 + len(rt["seed_models"]))
