@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import glob
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -303,7 +304,28 @@ def _task_progress_ui(task: str, title: str, stale_s: int = 1200) -> None:
 
 
 st.title("AI 量化交易工具")
-st.caption("LightGBM 分 regime 选股 × DeepSeek 多智能体辩论（仅供研究参考，人工下单）")
+st.caption("LightGBM 二分类选股（跑赢市场中位数概率排序）× DeepSeek 多智能体辩论（仅供研究参考，人工下单）")
+
+
+# ---- P（2026-08-23 可读性 P0）：盈亏正负色（A 股习惯：红涨绿跌）----
+def _color_signed(v: object) -> str:
+    """带符号数值文本 → CSS 颜色样式；正=红 负=绿 零/非数值=无样式"""
+    try:
+        _x = float(str(v).replace(",", "").replace("%", "").replace("+", "").replace("⚠", ""))
+    except (ValueError, TypeError):
+        return ""
+    if pd.isna(_x) or _x == 0:
+        return ""
+    return "color:#c0392b;font-weight:600" if _x > 0 else "color:#1e8449;font-weight:600"
+
+
+def _style_pnl(df: pd.DataFrame, subset: list[str]) -> pd.io.formats.style.Styler:
+    """对 df 的指定列施加正负色；兼容 pandas 2.1+ 的 .map 与旧版 .applymap"""
+    _st = df.style
+    try:
+        return _st.map(_color_signed, subset=subset)
+    except AttributeError:  # pandas < 2.1
+        return _st.applymap(_color_signed, subset=subset)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -322,6 +344,35 @@ def _kpi_data() -> dict:
         except Exception:  # noqa: BLE001
             pass
         _mv = m["model_version"]
+    else:
+        # P（2026-08-23 兜底）：latest_model(regime=None) 只匹配 regime IS NULL——
+        # 带 regime 注册的新模型会查不到（模型龄显示 "-"）。此处不限 regime 取
+        # 最新未退役模型；再不行才回退 prediction 表的版本号。
+        _m2 = store.query_one(
+            "SELECT * FROM model_registry WHERE kind='lgb' "
+            "AND (status IS NULL OR status!='retired') "
+            "ORDER BY trained_at DESC LIMIT 1")
+        if _m2:
+            try:
+                _age = (pd.Timestamp.now() - pd.Timestamp(_m2["trained_at"])).days
+                _mj = json.loads(_m2["metrics_json"] or "{}")
+                _ic = _mj.get("cv", {}).get("ic_mean")
+            except Exception:  # noqa: BLE001
+                pass
+            _mv = _m2["model_version"]
+        else:
+            _mv2 = store.query_one(
+                "SELECT DISTINCT model_version FROM prediction ORDER BY rowid DESC LIMIT 1")
+            if _mv2 and _mv2.get("model_version"):
+                _mv = str(_mv2["model_version"])
+                # 从版本号解析训练日期计算年龄（lgb_20260823_xxx → 2026-08-23）
+                _dm = re.search(r"(20\d{6})", _mv)
+                if _dm:
+                    try:
+                        _age = (pd.Timestamp.now().normalize()
+                                - pd.Timestamp(_dm.group(1))).days
+                    except Exception:  # noqa: BLE001
+                        pass
     _prev = store.query_one(
         "SELECT total_asset FROM paper_equity WHERE ts<? ORDER BY ts DESC LIMIT 1",
         (pd.Timestamp.now().strftime("%Y-%m-%d"),))
@@ -568,21 +619,31 @@ with _TabSafe(tab_sig, "实时信号"):
         df["原因"] = _reasons.where(_reasons.astype(str) != "", other="—")
         show = df[["显示名", "持仓", "推荐度", "算法分", "LLM分", "现价±%", "卖出参考"]].rename(
             columns={"显示名": "股票"})
-        st.subheader(f"最近周期 {cid}（信号 {len(df)} 条）")
+        # P（2026-08-23 可读性 P2）：周期标题截短——cyc_20260821_143011_a9d3d9f2 → 08-21 14:30
+        _cid_m = re.match(r"cyc_(\d{8})_(\d{6})", str(cid or ""))
+        _cid_disp = (f"{_cid_m.group(1)[4:6]}-{_cid_m.group(1)[6:8]} "
+                     f"{_cid_m.group(2)[:2]}:{_cid_m.group(2)[2:4]}") if _cid_m else str(cid or "")
+        st.subheader(f"最近周期 {_cid_disp}（信号 {len(df)} 条）")
         st.dataframe(
             show, width="stretch", height=520,
             column_config={
+                # P（2026-08-23 binary 适配）：进度条刻度改为 [50,100]——
+                # 二分类模型下概率集中在 95+，0~100 满格刻度完全失去区分度；
+                # 50%（与中位数持平）是天然基线，从基线起条形才有信息量
                 "算法分": st.column_config.ProgressColumn(
-                    "算法分", min_value=0.0, max_value=100.0, format="%.1f",
-                    help="LightGBM 预测的未来 5 日前向收益评分，全市场百分位 ×100（越高越强）"),
+                    "算法分", min_value=50.0, max_value=100.0, format="%.1f",
+                    help="模型预测'跑赢市场中位数'的概率 ×100；50% = 与中位数持平，"
+                         ">60% 显著看好，>90% 强势候选（条形长度按 50~100 区间绘制）"),
                 "LLM分": st.column_config.TextColumn(
-                    "LLM分", help="多智能体辩论裁定（方向×确信度 ×100）；观望/无异议为文案标注；— 表示未进分析池"),
+                    "LLM分", help="多智能体辩论裁定（方向×确信度 ×100）；观望/无异议为文案标注；"
+                                  "— 表示未进分析池或 LLM 降级/欠费（此时 BUY 不受影响，纯 ML 排名决策）"),
                 "现价±%": st.column_config.TextColumn(
                     "现价", help="候选/持仓行 = 腾讯实时（30 秒缓存），其余行 = 周期快照；括号内为当日涨跌幅"),
                 "卖出参考": st.column_config.TextColumn(
                     "卖出参考", help="仅持仓行：动态止盈线/成本止损线（浮盈越厚止盈越紧；跌破止损线必卖）"),
                 "推荐度": st.column_config.TextColumn(
-                    "推荐度", help="买入=ML 池内排名前 K；卖出=仅由风控硬规则触发；持有中=已持仓不加仓"),
+                    "推荐度", help="动作 + 跑赢概率：买入=ML 排名前 K 且概率高；卖出=风控硬规则触发；"
+                                   "持有中=已持仓不加仓（百分比为跑赢市场中位数概率）"),
             })
         # 详情折叠区：完整分数与被拒原因（关注买卖决策时再展开）
         _detail = df[df["action"].isin(["buy", "sell"])].copy()
@@ -1112,28 +1173,59 @@ with _TabSafe(tab_paper, "模拟盘"):
             pos["盈亏%"] = (_px / pos["avg_cost"] - 1) * 100
             pos["峰值回撤"] = (_px / pos["peak_price"] - 1) * 100
             # P（2026-08-05 用户要求）：卖出参考价（动态止盈线 + 成本止损线）
+            # P（2026-08-23 修复）：_sell_ref 原用 _px.iloc[0]（全表第一行的现价）算
+            # 每一行的浮盈——错位。改为每行自己的实时价；同时拆成止盈线/止损线两列
             def _sell_ref(row):
-                cost = float(row["avg_cost"])
-                peak = float(row["peak_price"] or _px.iloc[0])
-                pnl = _px.iloc[0] / cost - 1 if cost else 0
+                cost = float(row["avg_cost"] or 0)
+                px = float(row["实时价"]) if row.get("实时价") is not None and pd.notna(row.get("实时价")) else cost
+                peak = float(row["peak_price"] or px or cost)
+                pnl = px / cost - 1 if cost and px else 0
                 trail = max(0.05, 0.10 * (1 - min(max(pnl, 0), 0.4)))
-                tp = peak * (1 - trail)
-                sl = cost * 0.92
-                return f"止盈 {tp:.2f} / 止损 {sl:.2f}"
-            pos["卖出参考"] = pos.apply(_sell_ref, axis=1)
+                return pd.Series({"止盈线": f"{peak * (1 - trail):,.2f}",
+                                  "止损线": f"⚠ {cost * 0.92:,.2f}"})
+            pos[["止盈线", "止损线"]] = pos.apply(_sell_ref, axis=1)
             # P0-4 持仓天数（自然日近似）
             try:
                 from datetime import datetime as _dt
                 now_d = _dt.now().date()
-                pos["持仓天数"] = pos["buy_date"].apply(
+                pos["持有天数"] = pos["buy_date"].apply(
                     lambda b: (now_d - _dt.strptime(str(b)[:10], "%Y-%m-%d").date()).days
                     if b else None)
             except Exception:  # noqa: BLE001
-                pos["持仓天数"] = None
-            st.dataframe(pos[["symbol", "qty", "avg_cost", "实时价", "市值",
-                              "浮动盈亏", "盈亏%", "峰值回撤", "卖出参考", "持仓天数", "buy_date"]],
-                         width="stretch")
-            st.caption("实时价 = 腾讯行情（30 秒缓存）；卖出参考 = 动态止盈线 / 成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）。")
+                pos["持有天数"] = None
+            # ---- P（2026-08-23 可读性 P1）：列名中文化 + 千分位格式化 + 正负色 ----
+            pos = pos.dropna(subset=["symbol"])  # 清理 qty>0 但其余字段缺失的脏行（截图发现底部空行）
+            pos["代码"] = "📌 " + pos["symbol"]
+            pos["数量"] = pd.to_numeric(pos["qty"], errors="coerce").astype("Int64")
+            pos["成本价"] = pd.to_numeric(pos["avg_cost"], errors="coerce").map(lambda v: f"{v:,.2f}")
+            pos["实时价"] = pd.to_numeric(pos["实时价"], errors="coerce").map(lambda v: f"{v:,.2f}")  # P：修复 52.1600000 未格式化
+            pos["市值元"] = pd.to_numeric(pos["市值"], errors="coerce").map(lambda v: f"{v:,.0f}")
+            pos["浮动盈亏±"] = pd.to_numeric(pos["浮动盈亏"], errors="coerce").map(
+                lambda v: f"{v:+,.2f}" if pd.notna(v) else "—")
+            pos["盈亏%±"] = pd.to_numeric(pos["盈亏%"], errors="coerce").map(
+                lambda v: f"{v:+.2f}%" if pd.notna(v) else "—")
+            # P0-3 峰值回撤醒目化：< -10% 加 ⚠ 前缀（配合下方红色样式）
+            pos["回撤%⚠"] = pd.to_numeric(pos["峰值回撤"], errors="coerce").map(
+                lambda v: (f"{'⚠ ' if v < -10 else ''}{v:+.2f}%") if pd.notna(v) else "—")
+            pos["买入日期"] = pd.to_datetime(pos["buy_date"], errors="coerce").dt.strftime("%m-%d").fillna("—")
+            _pos_cols = ["代码", "数量", "成本价", "实时价", "市值元",
+                         "浮动盈亏±", "盈亏%±", "回撤%⚠", "止盈线", "止损线"]
+            if pos["持有天数"].notna().any():
+                _pos_cols.append("持有天数")
+            _pos_cols.append("买入日期")
+            st.dataframe(
+                _style_pnl(pos[_pos_cols], ["浮动盈亏±", "盈亏%±", "回撤%⚠"]),
+                width="stretch", height=380, hide_index=True,
+                column_config={
+                    "回撤%⚠": st.column_config.TextColumn(
+                        "峰值回撤", help="现价相对持仓期峰值的回撤幅度；< -10% 标 ⚠ 并红色加粗"),
+                    "止损线": st.column_config.TextColumn(
+                        "止损线", help="成本 ×0.92，跌破必卖"),
+                    "止盈线": st.column_config.TextColumn(
+                        "止盈线", help="动态止盈：峰值 × (1 − max(5%, 10%×(1−min(浮盈,40%))))，跌破锁利卖出"),
+                })
+            st.caption("实时价 = 腾讯行情（30 秒缓存）；🔴红=盈利 🟢绿=亏损（A 股习惯）；"
+                       "止盈/止损为动态线（浮盈越厚止盈越紧；跌破止损线必卖）。")
 
         # ---- P（2026-08-23 用户要求）：模拟盘管理（一键重置 + 改初始资金）----
         with st.expander("⚙️ 模拟盘管理", expanded=False):
