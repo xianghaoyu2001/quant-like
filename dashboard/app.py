@@ -328,6 +328,17 @@ def _style_pnl(df: pd.DataFrame, subset: list[str]) -> pd.io.formats.style.Style
         return _st.applymap(_color_signed, subset=subset)
 
 
+def _parse_naive_ts(v: object) -> pd.Timestamp | None:
+    """解析时间戳并去时区——P（2026-08-23 根因修复）：model_registry.trained_at 带
+    '+08:00' 时区，与 naive 的 Timestamp.now() 相减抛 TypeError（被上层 except 吞掉），
+    导致顶部 KPI「模型龄」一直显示 '-'。"""
+    try:
+        _t = pd.Timestamp(v)
+        return _t.tz_localize(None) if _t.tzinfo is not None else _t
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _kpi_data() -> dict:
     """KPI 数据（5 分钟缓存）——估值新鲜度查询扫 600 万行 daily_valuation，
@@ -338,7 +349,9 @@ def _kpi_data() -> dict:
     _age, _mv, _ic = None, None, None
     if m:
         try:
-            _age = (pd.Timestamp.now() - pd.Timestamp(m["trained_at"])).days
+            _t0 = _parse_naive_ts(m["trained_at"])
+            if _t0 is not None:
+                _age = (pd.Timestamp.now() - _t0).days
             _mj = json.loads(m["metrics_json"] or "{}")
             _ic = _mj.get("cv", {}).get("ic_mean")
         except Exception:  # noqa: BLE001
@@ -354,7 +367,9 @@ def _kpi_data() -> dict:
             "ORDER BY trained_at DESC LIMIT 1")
         if _m2:
             try:
-                _age = (pd.Timestamp.now() - pd.Timestamp(_m2["trained_at"])).days
+                _t0 = _parse_naive_ts(_m2["trained_at"])
+                if _t0 is not None:
+                    _age = (pd.Timestamp.now() - _t0).days
                 _mj = json.loads(_m2["metrics_json"] or "{}")
                 _ic = _mj.get("cv", {}).get("ic_mean")
             except Exception:  # noqa: BLE001
