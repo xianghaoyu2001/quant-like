@@ -1134,6 +1134,29 @@ with _TabSafe(tab_paper, "模拟盘"):
                               "浮动盈亏", "盈亏%", "峰值回撤", "卖出参考", "持仓天数", "buy_date"]],
                          width="stretch")
             st.caption("实时价 = 腾讯行情（30 秒缓存）；卖出参考 = 动态止盈线 / 成本止损线（跌破止盈线锁利卖出，跌破止损线必卖）。")
+
+        # ---- P（2026-08-23 用户要求）：模拟盘管理（一键重置 + 改初始资金）----
+        with st.expander("⚙️ 模拟盘管理", expanded=False):
+            _new_cap = st.number_input("新总资产（元）", min_value=100_000,
+                                       max_value=100_000_000, step=100_000,
+                                       value=int(row["total_asset"]))
+            _rc1, _rc2 = st.columns(2)
+            with _rc1:
+                if st.button("🔄 重置为纯现金", help="清空持仓 + 现金设为新金额；历史净值/成交记录保留"):
+                    store.execute("DELETE FROM paper_position")
+                    store.execute("UPDATE paper_account SET cash=?, market_value=0,"
+                                  " total_asset=? WHERE id=1", (_new_cap, _new_cap))
+                    st.success(f"已重置：现金 {_new_cap:,.0f} 元，持仓清空")
+                    st.rerun()
+            with _rc2:
+                if st.button("💰 仅调整现金", help="保留持仓不动，仅修改现金金额"):
+                    _delta = _new_cap - float(row["cash"])
+                    store.execute("UPDATE paper_account SET cash=? WHERE id=1",
+                                  (_new_cap,))
+                    st.success(f"已调整：现金 → {_new_cap:,.0f} 元（Δ{_delta:+,.0f}）")
+                    st.rerun()
+            st.caption("⚠️ 重置会清空所有持仓记录；调整现金不影响已有持仓的成本价。"
+                       "操作立即生效且不可撤销。")
         trades = pd.DataFrame(store.query("SELECT * FROM paper_trade ORDER BY ts DESC LIMIT 50"))
         if not trades.empty:
             st.subheader("最近成交（含手续费）")
