@@ -181,12 +181,31 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     from aiq.features.pipeline import build_industry_momentum
     ind_mom = build_industry_momentum(bars_by_symbol, industry_map)
     logger.info("行业动量字典: %d 个交易日", len(ind_mom))
+    # P（2026-08-24 行业状态特征）：资金流（E 盘深历史 2021-07 起）+ 估值长表
+    # → 行业聚合状态（flow 强度/NEWHIGH 占比/RSI 中位/PB 分位）。全市场同口径。
+    from aiq.features.pipeline import build_industry_state
+    try:
+        _ff = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily"))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("资金流长表加载失败（flow 特征全 NaN）: %s", _e)
+        _ff = None
+    try:
+        _pv = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
+            "WHERE pb_mrq IS NOT NULL"))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("估值长表加载失败（pb 分位特征全 NaN）: %s", _e)
+        _pv = None
+    ind_state = build_industry_state(bars_by_symbol, industry_map, _ff, _pv)
+    logger.info("行业状态字典: %d 个交易日", len(ind_state))
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
                                        sentiment_by_date=load_sentiment_by_date(store),
                                        market_state_by_date=market_state,
                                        valuation_by_symbol=valuation_by_symbol,
                                        industry_momentum_by_date=ind_mom,
+                                       industry_state_by_date=ind_state,
                                        feature_version="train", workers=_fw or None)
     logger.info("特征表 %d 行 x %d 列（缓存 %s）", len(features),
                 len(lgb_model.feature_columns(features)),

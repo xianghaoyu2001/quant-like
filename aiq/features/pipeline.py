@@ -284,6 +284,143 @@ def _add_industry_momentum(df: pd.DataFrame,
     return df
 
 
+def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
+                         industry_map: dict[str, str] | None,
+                         fund_flow_df: pd.DataFrame | None = None,
+                         valuation_df: pd.DataFrame | None = None,
+                         ) -> dict[str, dict[str, dict[str, float]]]:
+    """行业状态字典（P 2026-08-24）：{date: {industry: {特征名: 值}}}。
+
+    背景：f_industry_code 17% gain = 行业贝塔的过去式（不可外推）。本组特征
+    用"行业当下状态"替代静态身份——全部由已有数据表派生，零新数据源：
+      f_ind_flow_5/20   行业主力净流入强度（每股均值 5/20 日和 ÷ 行业日均
+                        成交额同窗和，无量纲）——资金流持续性
+      f_ind_newhigh_60  行业内创 60 日新高个股占比——强度结构
+      f_ind_rsi14       行业等权 RSI(14) 中位数——超买超卖温度
+      f_ind_pb_pct      行业 PB 中位数的 250 日历史分位——相对估值位置
+    as-of 安全：资金流为 T 日全天数据，盘中周期不可见 → **shift(1)** 只用
+    ≤T-1；NEWHIGH/RSI/PB 与 f_ret_* 同口径（T 收盘进 T+20 标签，无泄漏）。
+    训练/实盘必须同口径构建（训练=全市场长表；实盘=store 近段查询）。
+    """
+    if not industry_map or not bars_by_symbol:
+        return {}
+    parts = []
+    for sym, bars in bars_by_symbol.items():
+        if (bars is None or bars.empty or "close" not in bars.columns
+                or sym == "000300" or sym not in industry_map):
+            continue
+        parts.append(bars[["trade_date", "close"]].assign(symbol=sym))
+    if not parts:
+        return {}
+    close = (pd.concat(parts, ignore_index=True)
+             .pivot(index="trade_date", columns="symbol", values="close")
+             .sort_index())
+    close.index = pd.Index([str(d)[:10] for d in close.index])
+    ind_of = pd.Series({s: industry_map.get(s, "未知") for s in close.columns},
+                       name="industry").rename_axis("symbol")
+
+    def _ind_mean(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.T.join(ind_of).groupby("industry").mean().T
+
+    def _ind_med(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.T.join(ind_of).groupby("industry").median().T
+
+    out: dict[str, dict[str, dict[str, float]]] = {}
+
+    def _put(d: str, ind_name: str, key: str, v) -> None:
+        if pd.notna(v):
+            out.setdefault(str(d), {}).setdefault(str(ind_name), {})[key] = float(v)
+
+    # ---- NEWHIGH 占比 + RSI 中位（均由 close 派生）----
+    newhigh = close >= close.rolling(60, min_periods=40).max()
+    nh_by_ind = _ind_mean(newhigh.astype(float))          # 行业均值 = 占比
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.where(loss > 0)
+    rsi = (100 - 100 / (1 + rs)).clip(0, 100)
+    rsi_med = _ind_med(rsi)
+    for d in close.index:
+        for ind_name, v in nh_by_ind.loc[d].items():
+            _put(d, ind_name, "f_ind_newhigh_60", v)
+        for ind_name, v in rsi_med.loc[d].items():
+            _put(d, ind_name, "f_ind_rsi14", v)
+
+    # ---- 资金流强度（shift(1)：盘中周期不可见 T 日全天资金流）----
+    if fund_flow_df is not None and not fund_flow_df.empty \
+            and {"trade_date", "symbol", "main_net", "amount"} \
+            .issubset(fund_flow_df.columns):
+        ff = fund_flow_df[["trade_date", "symbol", "main_net", "amount"]].copy()
+        ff["trade_date"] = ff["trade_date"].astype(str).str[:10]
+        ff = ff[ff["symbol"].isin(ind_of.index)]
+        net = (ff.pivot(index="trade_date", columns="symbol",
+                        values="main_net").sort_index())
+        amt = (ff.pivot(index="trade_date", columns="symbol",
+                        values="amount").abs().sort_index())
+        net.index = pd.Index([str(d)[:10] for d in net.index])
+        amt.index = pd.Index([str(d)[:10] for d in amt.index])
+        net_per_sym = _ind_mean(net)                      # 行业每股净流入均值
+        amt_per_sym = _ind_mean(amt)
+        for k in (5, 20):
+            flow_sum = net_per_sym.rolling(k, min_periods=max(2, k // 2)).sum()
+            amt_sum = amt_per_sym.rolling(k, min_periods=max(2, k // 2)).sum()
+            strength = (flow_sum / amt_sum.where(amt_sum > 0)).shift(1)
+            for d, row in strength.iterrows():
+                for ind_name, v in row.items():
+                    _put(d, ind_name, f"f_ind_flow_{k}", v)
+
+    # ---- 行业 PB 250 日分位 ----
+    if valuation_df is not None and not valuation_df.empty \
+            and {"trade_date", "symbol", "pb_mrq"}.issubset(valuation_df.columns):
+        pv = valuation_df[["trade_date", "symbol", "pb_mrq"]].copy()
+        pv["trade_date"] = pv["trade_date"].astype(str).str[:10]
+        pv = pv.dropna(subset=["pb_mrq"])
+        pv = pv[pv["symbol"].isin(ind_of.index)]
+        pb = pv.pivot(index="trade_date", columns="symbol",
+                      values="pb_mrq").sort_index()
+        pb.index = pd.Index([str(d)[:10] for d in pb.index])
+        pb_med = _ind_med(pb)
+        pb_pct = pb_med.rolling(250, min_periods=120).apply(
+            lambda s: (s.iloc[-1] >= s).mean(), raw=False)
+        for d, row in pb_pct.iterrows():
+            for ind_name, v in row.items():
+                _put(d, ind_name, "f_ind_pb_pct", v)
+    return out
+
+
+def _add_industry_state(df: pd.DataFrame,
+                        industry_map: dict[str, str] | None = None,
+                        industry_state_by_date: dict | None = None) -> pd.DataFrame:
+    """行业状态列（P 2026-08-24）：五列**总是生成**（无数据 NaN）——列集恒一致。"""
+    _cols = ("f_ind_flow_5", "f_ind_flow_20", "f_ind_newhigh_60",
+             "f_ind_rsi14", "f_ind_pb_pct")
+    if (not industry_state_by_date or not industry_map
+            or df.empty or "symbol" not in df.columns or "date" not in df.columns):
+        for _c in _cols:
+            df[_c] = np.nan
+        return df
+    flat = []
+    for d, inds in industry_state_by_date.items():
+        for ind_name, vals in inds.items():
+            rec = {"_d": str(d), "_ind": ind_name}
+            rec.update(vals)
+            flat.append(rec)
+    if not flat:
+        for _c in _cols:
+            df[_c] = np.nan
+        return df
+    lut = pd.DataFrame(flat)
+    df = df.drop(columns=[c for c in _cols if c in df.columns])
+    df["_d"] = df["date"].astype(str).str[:10]
+    df["_ind"] = df["symbol"].astype(str).map(industry_map).fillna("未知")
+    df = df.merge(lut, left_on=["_d", "_ind"], right_on=["_d", "_ind"], how="left")
+    df = df.drop(columns=["_d", "_ind"])
+    for _c in _cols:
+        if _c not in df.columns:
+            df[_c] = np.nan
+    return df
+
+
 def _add_market_state(df: pd.DataFrame,
                       market_state_by_date: dict[str, dict] | None) -> pd.DataFrame:
     """附加市场状态特征（日期级，广播到当日全部行）。
@@ -498,7 +635,8 @@ def compute_features(asof: datetime, view: PointInTimeView,
                      industry_map: dict[str, str] | None = None,
                      market_state_by_date: dict[str, dict] | None = None,
                      valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
-                     industry_momentum_by_date: dict | None = None) -> pd.DataFrame:
+                     industry_momentum_by_date: dict | None = None,
+                     industry_state_by_date: dict | None = None) -> pd.DataFrame:
     """单决策点特征（P 重写）：bulk 的当日切片——训练/实盘同一实现，列集恒一致。
 
     根因：旧版逐点实现与批量实现是两套代码，快照/市场状态列生成条件不同，
@@ -509,6 +647,7 @@ def compute_features(asof: datetime, view: PointInTimeView,
     P（2026-08-21 M4 行业动量透传）：同估值逻辑——实盘必须传
     industry_momentum_by_date（FeatureStage 用 store 全市场近 130 自然日构建），
     否则列全 NaN、行业动量因子实盘失效。
+    P（2026-08-24 行业状态透传）：同上——实盘必须传 industry_state_by_date。
     """
     snapshot = view.snapshot()
     bars_map = view.bars_bulk_map(universe)
@@ -520,6 +659,7 @@ def compute_features(asof: datetime, view: PointInTimeView,
         market_state_by_date=market_state_by_date, snapshot=snapshot,
         valuation_by_symbol=valuation_by_symbol,
         industry_momentum_by_date=industry_momentum_by_date,
+        industry_state_by_date=industry_state_by_date,
         # 只需决策日前后窗口（截面分位在当日切片上计算，与全史一致）
         min_date=(pd.Timestamp(asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d"))
     d_today = asof.date().isoformat()
@@ -696,6 +836,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             market_state_by_date: dict[str, dict] | None = None,
                             valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
                             industry_momentum_by_date: dict | None = None,
+                            industry_state_by_date: dict | None = None,
                             feature_version: str = "train",
                             min_new_bars: int = 260,
                             workers: int | None = None) -> pd.DataFrame:
@@ -789,6 +930,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
+    df = _add_industry_state(df, industry_map, industry_state_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
     df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
@@ -810,7 +952,8 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           min_date: str | None = None,
                             include_legacy_cs: bool = False,
                           valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
-                          industry_momentum_by_date: dict | None = None) -> pd.DataFrame:
+                          industry_momentum_by_date: dict | None = None,
+                          industry_state_by_date: dict | None = None) -> pd.DataFrame:
     """批量特征表（唯一实现，P 重写：训练/实盘/回测共用，列集恒一致）。
 
     快照列（f_change_pct_today/f_turnover_today）与市场状态列**总是生成**
@@ -890,6 +1033,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
+    df = _add_industry_state(df, industry_map, industry_state_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
     df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）

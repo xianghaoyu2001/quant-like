@@ -49,6 +49,41 @@ def _build_ind_mom(ctx: CycleContext, asof) -> dict | None:
         return None
 
 
+def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
+    """全市场口径行业状态（P 2026-08-24）——与训练同 population。
+
+    资金流（fund_flow_daily 深历史 2021-07 起）+ PB 估值 → 行业聚合状态
+    （flow 强度/NEWHIGH 占比/RSI 中位/PB 分位）。查询窗口与 _build_ind_mom
+    同（近 130 自然日，覆盖 60 日窗口 + PB 250 分位用库内全历史——分位
+    窗口越长越稳，训练侧为全历史，实盘近似可接受）。异常返回 None。
+    """
+    try:
+        from aiq.features.pipeline import build_industry_state
+        _lo = (pd.Timestamp(asof) - pd.Timedelta(days=130)).strftime("%Y-%m-%d")
+        _rows = ctx.store.query(
+            "SELECT symbol, trade_date, close FROM daily_bar "
+            "WHERE trade_date >= ? AND symbol != '000300'", (_lo,))
+        if not _rows:
+            return None
+        _bdf = pd.DataFrame(_rows)
+        _bars = {s: g[["trade_date", "close"]]
+                 for s, g in _bdf.groupby("symbol")}
+        _ff = pd.DataFrame(ctx.store.query(
+            "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily "
+            "WHERE trade_date >= ?", (_lo,)))
+        try:
+            _pv = pd.DataFrame(ctx.store.query(
+                "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
+                "WHERE pb_mrq IS NOT NULL"))
+        except Exception:  # noqa: BLE001
+            _pv = None
+        return build_industry_state(_bars, load_industry_map(ctx.store),
+                                    _ff or None, _pv)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("行业状态构建失败（列将全 NaN，因子本周期失效）: %s", e)
+        return None
+
+
 class FeatureStage(Stage):
     name = "特征"
     fatal = True
@@ -91,7 +126,8 @@ class FeatureStage(Stage):
                                     industry_map=load_industry_map(ctx.store),
                                     market_state_by_date=market_state,
                                     valuation_by_symbol=valuation_by_symbol,
-                                    industry_momentum_by_date=_build_ind_mom(ctx, _asof))
+                                    industry_momentum_by_date=_build_ind_mom(ctx, _asof),
+                                    industry_state_by_date=_build_ind_state(ctx, _asof))
         if features is None or features.empty:
             raise CycleFatal("特征计算为空")
         ctx.features = features
