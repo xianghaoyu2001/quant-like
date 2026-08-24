@@ -206,6 +206,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     import gc as _gc
     _gc.collect()
     labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
+    # P（2026-08-24 行业编码实验）：ml.drop_features——训练前剔除指定特征列。
+    # 背景：f_industry_code 以 17% gain 排第一，学到的是"训练窗口行业贝塔的
+    # 过去式"（不可外推，主线切换期系统性看反）。cat_cols/scaler_cols 均按
+    # "列存在才生效"自适应，推理 predict 按模型 cols 容错——无需配套改动。
+    _drop = [c for c in (cfg.get("ml", {}).get("drop_features") or [])
+             if c in labeled.columns]
+    if _drop:
+        labeled = labeled.drop(columns=_drop)
+        logger.info("drop_features 生效，剔除 %d 列: %s", len(_drop), ",".join(_drop))
     # P（2026-08-10 Alpha v2 路线 Experiment 1）：市值中性标签——每日截面
     # OLS（ret_fwd_excess ~ market_cap）残差作为训练目标。实证：原模型
     # 市值中性 IC=0.0000（全部预测力来自小市值暴露）——残差化后模型只能

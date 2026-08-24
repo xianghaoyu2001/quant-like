@@ -67,6 +67,10 @@ class MlConfig(BaseModel):
     min_auc: float = 0.50     # 注册质量门：auc_y_buy 下限（弱信号模型结构门槛）
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
+    drop_features: list[str] = []    # P（2026-08-24 行业编码实验）：训练前剔除的
+                                     # 特征列（如 f_industry_code——静态行业身份
+                                     # 17% gain 不可外推，对照实验验证）。推理侧
+                                     # predict 按模型 cols 容错，无需配套改动。
     label_threshold: float = 0.03
     fit_labels: Literal["continuous", "binary_median"] = "continuous"
     # M6b（2026-08-22）：拟合标签形态。continuous=回归（现行）；
