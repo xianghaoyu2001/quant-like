@@ -298,6 +298,76 @@ def enforce_topk_industry_cap(recs: list[dict], industry_map: dict | None,
     return recs
 
 
+def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
+                         now, top_k: int = 5,
+                         underperform_gap: float = -0.05) -> None:
+    """P（2026-08-24 行业偏离监控）：模型 TOP-K 主导行业 vs 市场实际强势行业。
+
+    主线切换早期烟雾报警：模型 TOP-K 中占比 ≥40% 的"主导行业"，若其近 20 日
+    实际等权涨幅落后市场中位 5pt+ → 告警落库（alert_log kind=industry_drift）。
+    场景：行业编码 17% gain 的模型在主线切换后会持续给旧主线高分——此告警
+    提示"模型行业偏好与市场脱节"，建议加速重训。异常静默（监控不阻断周期）。
+    """
+    try:
+        buys = [r for r in recs if r.get("action") == "buy"]
+        if not buys or not industry_map:
+            return
+        from collections import Counter
+        inds = [industry_map.get(str(r["symbol"]), "未知") for r in buys]
+        dom_ind, dom_n = Counter(inds).most_common(1)[0]
+        if dom_n < max(2, int(len(buys) * 0.4)):
+            return
+        row = store.query_one("""
+            WITH px AS (
+                SELECT symbol, trade_date, close,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+                FROM daily_bar
+                WHERE trade_date >= date('now', '-45 days') AND close > 0
+            ),
+            ret AS (
+                SELECT symbol,
+                       (MAX(CASE WHEN rn=1 THEN close END) * 1.0
+                        / MAX(CASE WHEN rn=21 THEN close END) - 1) AS r20
+                FROM px WHERE rn <= 21 GROUP BY symbol HAVING COUNT(*) = 21
+            )
+            SELECT
+              AVG(CASE WHEN i.industry = :ind THEN r.r20 END) AS dom_ret,
+              (SELECT r20 FROM ret r2 JOIN instrument i2 ON r2.symbol = i2.symbol
+               WHERE i2.industry IS NOT NULL ORDER BY r2.r20
+               LIMIT 1 OFFSET (SELECT COUNT(*)/2 FROM ret r3
+                               JOIN instrument i3 ON r3.symbol = i3.symbol
+                               WHERE i3.industry IS NOT NULL)) AS med_ret
+            FROM ret r JOIN instrument i ON r.symbol = i.symbol
+            WHERE i.industry = :ind""", {"ind": dom_ind})
+        if not row or row["dom_ret"] is None or row["med_ret"] is None:
+            return
+        gap = row["dom_ret"] - row["med_ret"]
+        if gap <= underperform_gap:
+            _today = (now.date().isoformat() if hasattr(now, "date") else str(now)[:10])
+            # 当天去重：同一告警每日最多一条（30 分钟周期不重复轰炸）
+            _dup = store.query_one(
+                "SELECT id FROM alert_log WHERE kind='industry_drift' AND ts>=?",
+                (f"{_today}T00:00:00",))
+            if _dup:
+                return
+            _msg = (f"模型主导行业「{dom_ind}」近20日 {row['dom_ret']:+.1%}，落后市场"
+                    f"中位 {row['med_ret']:+.1%}（差距 {gap:+.1%}）——主线可能切换，"
+                    f"建议加速重训")
+            store.execute(
+                "INSERT INTO alert_log(ts, kind, symbol, title, text, status) "
+                "VALUES(?,?,?,?,?,?)",
+                (_today, "industry_drift", "-", "行业偏离告警", _msg, "open"))
+            try:
+                from aiq.notify.notifier import push_with_fallback
+                push_with_fallback(store, "⚠ 行业偏离告警", _msg)
+            except Exception as _pe:  # noqa: BLE001
+                logger.warning("行业偏离告警推送失败（已落库）: %s", _pe)
+            logger.warning("行业偏离告警：%s 近20日 %+.1f%% vs 市场中位 %+.1f%%",
+                           dom_ind, row["dom_ret"] * 100, row["med_ret"] * 100)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("行业偏离监控失败（跳过）: %s", e)
+
+
 def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float) -> bool:
     """组合熔断判定：历史峰值回撤超阈值 → 当日减半仓（日级去风险动作）。
 

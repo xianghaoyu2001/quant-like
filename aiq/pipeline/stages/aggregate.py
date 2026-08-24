@@ -21,7 +21,8 @@ from aiq.data.sqlite_store import SqliteStore
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.sizing import effective_sizing
-from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
+from aiq.signals.risk_rules import (apply_risk_rules, check_industry_drift,
+                                    enforce_portfolio_caps,
                                     enforce_topk_industry_cap,
                                     holdings_rebalance_sell)
 from aiq.pipeline.stages._shared import CycleContext, Stage
@@ -96,6 +97,11 @@ class AggregateStage(Stage):
             recs, ind_map,
             max_per=int(_sig_k.get("max_per_industry_topk", 2)),
             top_k=int(_sig_k.get("top_k_recommend", 5)))
+        # P（2026-08-24 行业偏离监控）：主导行业近 20 日实际跑输市场 5pt+ →
+        # 告警落库（主线切换早期烟雾报警；异常静默不阻断周期）
+        if ind_map and not ctx.dry_run:
+            check_industry_drift(ctx.store, recs, ind_map, ctx.now,
+                                 top_k=int(_sig_k.get("top_k_recommend", 5)))
         # P（2026-08-04 第一性原理重写）：删除 RL veto 层——审计 R8：RL 训练在
         sig = ctx.cfg.get("signals", {})
         ctx.recs = recs
