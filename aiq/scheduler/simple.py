@@ -140,9 +140,30 @@ class SimpleScheduler:
             time.sleep(_TICK)
 
 
+def _spawn_cycle_subprocess() -> None:
+    """P（2026-08-24 OOM 根治）：intraday 周期改为子进程执行。
+
+    事故：进程内 run_cycle 每周期加载全市场数据且不释放（实测半天 178MB→4.6GB），
+    打爆 16GB 物理内存 → 周期连环 OOM + Guard2 内存自愈杀进程 → 重启再跑再爆的
+    死循环（当日 13:00/13:30/14:00 周期全部中断）。子进程跑完退出、内存归还系统；
+    cycle CLI 内建 task_lock 互斥（多触发源/双实例安全）；fire-and-forget 不阻塞
+    调度线程，日志走同一 aiq.log（面板"周期进度"可见）。"""
+    import subprocess as _sp
+    from pathlib import Path as _P
+    if getattr(sys, "frozen", False):
+        _exe = _P(sys.executable).resolve().parent / "aiq.exe"
+        _cmd, _cwd = [str(_exe), "cycle", "--force"], str(_exe.parent)
+    else:
+        _cmd = [sys.executable, "-m", "aiq.cli", "cycle", "--force"]
+        _cwd = str(_P(__file__).resolve().parents[2])
+    _env = dict(os.environ)
+    _env["PYTHONIOENCODING"] = "utf-8"
+    _sp.Popen(_cmd, cwd=_cwd, env=_env,
+              stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+
+
 def build_simple_jobs(cfg: dict) -> list[Job]:
     """按共享作业清单构建作业表（P：spec 唯一来源 = scheduler/specs.py）。"""
-    from aiq.pipeline.cycle import run_cycle
     from aiq.scheduler.jobs import (close_summary, daily_update, retrain_check,
                                 valuation_backfill)
     from aiq.scheduler.specs import build_job_specs
@@ -153,7 +174,8 @@ def build_simple_jobs(cfg: dict) -> list[Job]:
     jobs: list[Job] = []
     for sp in build_job_specs(cfg):
         if sp.job_id.startswith("intraday_"):
-            jobs.append(Job(sp.job_id, sp.spec, lambda: run_cycle(), sp.executor))
+            jobs.append(Job(sp.job_id, sp.spec, _spawn_cycle_subprocess,
+                            sp.executor))
         else:
             jobs.append(Job(sp.job_id, sp.spec, fn_map[sp.job_id], sp.executor))
     return jobs
