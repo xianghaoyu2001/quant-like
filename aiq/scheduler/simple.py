@@ -140,21 +140,21 @@ class SimpleScheduler:
             time.sleep(_TICK)
 
 
-def _spawn_cycle_subprocess() -> None:
-    """P（2026-08-24 OOM 根治）：intraday 周期改为子进程执行。
+def _spawn_cli_subprocess(*args: str) -> None:
+    """P（2026-08-24 OOM 根治）：重作业统一子进程隔离执行（fire-and-forget）。
 
-    事故：进程内 run_cycle 每周期加载全市场数据且不释放（实测半天 178MB→4.6GB），
-    打爆 16GB 物理内存 → 周期连环 OOM + Guard2 内存自愈杀进程 → 重启再跑再爆的
-    死循环（当日 13:00/13:30/14:00 周期全部中断）。子进程跑完退出、内存归还系统；
-    cycle CLI 内建 task_lock 互斥（多触发源/双实例安全）；fire-and-forget 不阻塞
-    调度线程，日志走同一 aiq.log（面板"周期进度"可见）。"""
+    事故：进程内执行的重作业（intraday 周期 / 15:30 daily_update 全市场增量）
+    每次加载全市场数据且不释放——实测调度器半天 178MB→4.6GB 打爆 16GB 物理内存，
+    周期连环 OOM + Guard2 内存自愈杀进程 → 重启再跑再爆死循环（当日 13:00/
+    13:30/14:00 周期与 15:30 日线更新全部中断）。子进程跑完退出、内存归还系统；
+    CLI 侧 task_lock 互斥（多触发源/双实例安全）；日志走同一 aiq.log。"""
     import subprocess as _sp
     from pathlib import Path as _P
     if getattr(sys, "frozen", False):
         _exe = _P(sys.executable).resolve().parent / "aiq.exe"
-        _cmd, _cwd = [str(_exe), "cycle", "--force"], str(_exe.parent)
+        _cmd, _cwd = [str(_exe), *args], str(_exe.parent)
     else:
-        _cmd = [sys.executable, "-m", "aiq.cli", "cycle", "--force"]
+        _cmd = [sys.executable, "-m", "aiq.cli", *args]
         _cwd = str(_P(__file__).resolve().parents[2])
     _env = dict(os.environ)
     _env["PYTHONIOENCODING"] = "utf-8"
@@ -164,17 +164,24 @@ def _spawn_cycle_subprocess() -> None:
 
 def build_simple_jobs(cfg: dict) -> list[Job]:
     """按共享作业清单构建作业表（P：spec 唯一来源 = scheduler/specs.py）。"""
-    from aiq.scheduler.jobs import (close_summary, daily_update, retrain_check,
+    from functools import partial
+    from aiq.scheduler.jobs import (close_summary, retrain_check,
                                 valuation_backfill)
     from aiq.scheduler.specs import build_job_specs
 
-    fn_map = {"close_summary": close_summary, "daily_update": daily_update,
+    # P（2026-08-24）：close_summary（轻量聚合+推送）/ retrain_check（查询+条件
+    # 触发）/ valuation_backfill（周日低频）保留进程内；重内存作业（周期/盘后
+    # 全市场更新）全部子进程隔离。daily_update ≡ cli fetch（cmd_fetch 调同一
+    # jobs.daily_update，逻辑零分叉）。
+    fn_map = {"close_summary": close_summary,
+              "daily_update": partial(_spawn_cli_subprocess, "fetch"),
               "retrain_check": retrain_check,
               "valuation_backfill": valuation_backfill}
     jobs: list[Job] = []
     for sp in build_job_specs(cfg):
         if sp.job_id.startswith("intraday_"):
-            jobs.append(Job(sp.job_id, sp.spec, _spawn_cycle_subprocess,
+            jobs.append(Job(sp.job_id, sp.spec,
+                            partial(_spawn_cli_subprocess, "cycle", "--force"),
                             sp.executor))
         else:
             jobs.append(Job(sp.job_id, sp.spec, fn_map[sp.job_id], sp.executor))
