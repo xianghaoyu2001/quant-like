@@ -357,24 +357,25 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
             _put(d, ind_name, "f_ind_rsi14", v)
 
     # ---- 资金流强度（shift(1)：盘中周期不可见 T 日全天资金流）----
+    # P（2026-08-25 修复）：原分母用 fund_flow.amount——实测该列 99.7% 为空
+    # （M6 回填未含成交额）→ 特征全 NaN 被剔除。改用行业收盘价和作分母：
+    # 每股 k 日净流入和 ÷ 每股 k 日收盘价和 = 净流入强度（占价比，无量纲）。
     if fund_flow_df is not None and not fund_flow_df.empty \
-            and {"trade_date", "symbol", "main_net", "amount"} \
+            and {"trade_date", "symbol", "main_net"} \
             .issubset(fund_flow_df.columns):
-        ff = fund_flow_df[["trade_date", "symbol", "main_net", "amount"]].copy()
+        ff = fund_flow_df[["trade_date", "symbol", "main_net"]].copy()
         ff["trade_date"] = ff["trade_date"].astype(str).str[:10]
         ff = ff[ff["symbol"].isin(ind_of.index)]
         net = (ff.pivot(index="trade_date", columns="symbol",
                         values="main_net").sort_index())
-        amt = (ff.pivot(index="trade_date", columns="symbol",
-                        values="amount").abs().sort_index())
         net.index = pd.Index([str(d)[:10] for d in net.index])
-        amt.index = pd.Index([str(d)[:10] for d in amt.index])
         net_per_sym = _ind_mean(net)                      # 行业每股净流入均值
-        amt_per_sym = _ind_mean(amt)
+        close_mean = _ind_mean(close)                     # 行业每股收盘价均值
         for k in (5, 20):
             flow_sum = net_per_sym.rolling(k, min_periods=max(2, k // 2)).sum()
-            amt_sum = amt_per_sym.rolling(k, min_periods=max(2, k // 2)).sum()
-            strength = (flow_sum / amt_sum.where(amt_sum > 0)).shift(1)
+            price_sum = close_mean.reindex(flow_sum.index).rolling(
+                k, min_periods=max(2, k // 2)).sum()
+            strength = (flow_sum / price_sum.where(price_sum > 0)).shift(1)
             for d, row in strength.iterrows():
                 for ind_name, v in row.items():
                     _put(d, ind_name, f"f_ind_flow_{k}", v)

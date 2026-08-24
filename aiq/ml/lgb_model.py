@@ -39,6 +39,11 @@ def dropna_cols(df: pd.DataFrame) -> list[str]:
         if c.startswith(("f_zt_", "f_lhb_")):
             if cov >= 0.0005:
                 keep.append(c)
+        elif c.startswith("f_cu_mom_"):
+            # P（2026-08-25）：铜动量仅广播有色系（覆盖率 ~10% 是设计使然
+            # 而非数据缺失）——低门槛保留，同事件列惯例
+            if cov >= 0.05:
+                keep.append(c)
         elif cov >= 0.5:
             keep.append(c)
     return keep
