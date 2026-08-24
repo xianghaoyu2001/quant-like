@@ -87,7 +87,11 @@ def cmd_run(_args) -> int:
             pid = int(pf.read_text().strip())
         except ValueError:
             pid = -1
-        if _mgr.pid_alive(pid):
+        # P（2026-08-24 死循环修复）：必须排除"pid 文件里就是自己"——Guard2 拉起时
+        # 会抢先写 pid（PyInstaller 解压需数秒，写发生在本进程读之前），无此保护
+        # 则新进程读到自己的 pid → 误判"已在运行"→ 启动即自杀 → 守护每分钟重拉
+        # → 无限循环（当日 13:02-13:07 实证：连杀 6 个新实例无一存活）。
+        if pid != os.getpid() and _mgr.pid_alive(pid):
             print(f"调度器已在运行（PID {pid}），本实例退出。")
             return 0
         pf.unlink(missing_ok=True)
