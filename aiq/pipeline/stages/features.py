@@ -77,8 +77,18 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
                 "WHERE pb_mrq IS NOT NULL"))
         except Exception:  # noqa: BLE001
             _pv = None
+        try:
+            _cu = pd.DataFrame(ctx.store.query(
+                "SELECT trade_date, symbol, close FROM commodity_daily"))
+        except Exception:  # noqa: BLE001
+            _cu = None
+        # P（2026-08-25 紧急修复）：`_ff or None` 对 DataFrame 求布尔抛
+        # "truth value is ambiguous" → _build_ind_state 无条件失败 → 行业状态
+        # 特征全 NaN → filler 填充 → 打分退化（生产 dry-run 07:15 实证 recs=1）。
+        # 显式空值判断替代 or 短路。
+        _ff_safe = None if _ff is None or _ff.empty else _ff
         return build_industry_state(_bars, load_industry_map(ctx.store),
-                                    _ff or None, _pv)
+                                    _ff_safe, _pv, _cu)
     except Exception as e:  # noqa: BLE001
         logger.warning("行业状态构建失败（列将全 NaN，因子本周期失效）: %s", e)
         return None
