@@ -22,6 +22,7 @@ from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.sizing import effective_sizing
 from aiq.signals.risk_rules import (apply_risk_rules, enforce_portfolio_caps,
+                                    enforce_topk_industry_cap,
                                     holdings_rebalance_sell)
 from aiq.pipeline.stages._shared import CycleContext, Stage
 
@@ -56,6 +57,10 @@ class AggregateStage(Stage):
         # P：regime 参数覆盖（牛市放宽移动止盈让利润奔跑 / 熊市收紧 + 限持仓数）
         rules_cfg["trailing_stop_pct"] = rp["trailing_stop_pct"]
         rules_cfg["max_positions"] = rp["max_positions"]
+        try:
+            ind_map = load_industry_map(ctx.store)
+        except Exception:  # noqa: BLE001
+            ind_map = None
         if rules_cfg.get("enabled", True):
             meta = _holdings_meta(ctx.store, ctx.snapshot)
             bars_lookup = {}
@@ -82,11 +87,15 @@ class AggregateStage(Stage):
                     recs = holdings_rebalance_sell(recs, ctx.predictions,
                                                    holdings_set,
                                                    top_k=int(_sig.get("top_k_recommend", 5)))
-            try:
-                ind_map = load_industry_map(ctx.store)
-            except Exception:  # noqa: BLE001
-                ind_map = None
             recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg)
+        # P（2026-08-24 行业分散）：TOP-K 行业硬配额——模型行业编码 17% gain
+        # 致 TOP5 全挤同一行业（当日实证通信设备 33/33 全 89%+），组合波动被
+        # 单一行业贝塔主导。每行业最多 max_per_industry_topk（默认 2）只。
+        _sig_k = ctx.cfg.get("signals", {})
+        recs = enforce_topk_industry_cap(
+            recs, ind_map,
+            max_per=int(_sig_k.get("max_per_industry_topk", 2)),
+            top_k=int(_sig_k.get("top_k_recommend", 5)))
         # P（2026-08-04 第一性原理重写）：删除 RL veto 层——审计 R8：RL 训练在
         sig = ctx.cfg.get("signals", {})
         ctx.recs = recs

@@ -185,6 +185,9 @@ class SignalsConfig(BaseModel):
     board_pool_normalize: bool = True   # 板块分池归一化（main/300/688；false=全市场单池）
     weak_extreme_drawdown: float = -0.25  # 弱市极端超跌候选过滤（f_ret_20 < 此值 → 剔除）
     max_buys_low_breadth: int = 3       # 低宽度（<50%）每周期最多买入数——平滑建仓
+    max_per_industry_topk: int = 2      # P（2026-08-24 行业分散）：TOP-K buy 每行业
+                                        # 硬配额——模型行业编码 17% gain 致 TOP5 全挤
+                                        # 同一行业，组合波动被单一行业贝塔主导
 
 
 class RiskRulesConfig(BaseModel):

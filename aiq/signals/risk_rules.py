@@ -250,6 +250,54 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
     return out
 
 
+def enforce_topk_industry_cap(recs: list[dict], industry_map: dict | None,
+                              max_per: int = 2, top_k: int = 5) -> list[dict]:
+    """P（2026-08-24 行业分散）：TOP-K buy 的行业硬配额。
+
+    背景：f_industry_code 17% gain 使模型 TOP5 全挤同一行业（当日实证：通信
+    设备 33/33 全 89%+），组合波动被单一行业贝塔主导。binary 概率密集（0.95+）
+    下"显著更高才豁免"的边际无意义 → 硬配额：每行业最多 max_per 只 buy；
+    超配额降级 hold 并注明原因；名额不满时从高分 hold 候补按同配额升格补位
+    （保证 top_k 名额不被配额误伤——全市场行业分散后凑不齐时回退）。
+    """
+    if industry_map is None or max_per <= 0:
+        return recs
+    buys = [r for r in recs if r.get("action") == "buy"]
+    if len(buys) <= 1:
+        return recs
+    buys.sort(key=lambda r: -float(r.get("final_score") or 0))
+    kept: list[dict] = []
+    cnt: dict[str, int] = {}
+    overflow: list[dict] = []
+    for r in buys:
+        ind = industry_map.get(str(r["symbol"]), "未知")
+        if cnt.get(ind, 0) < max_per:
+            kept.append(r)
+            cnt[ind] = cnt.get(ind, 0) + 1
+        else:
+            overflow.append(r)
+    if len(kept) < top_k:
+        cands = sorted((r for r in recs if r.get("action") != "buy"),
+                       key=lambda r: -float(r.get("final_score") or 0))
+        for r in cands:
+            if len(kept) >= top_k:
+                break
+            ind = industry_map.get(str(r["symbol"]), "未知")
+            if cnt.get(ind, 0) < max_per:
+                r["action"] = "buy"
+                r["is_candidate"] = True
+                r["reasons"] = list(r.get("reasons") or []) + ["行业分散补位"]
+                kept.append(r)
+                cnt[ind] = cnt.get(ind, 0) + 1
+    for r in overflow:
+        _ind = industry_map.get(str(r["symbol"]), "未知")
+        r["action"] = "hold"
+        r["is_candidate"] = False
+        r["reasons"] = list(r.get("reasons") or []) + \
+            [f"行业分散：{_ind} TOP-K 配额 {max_per} 已满"]
+    return recs
+
+
 def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float) -> bool:
     """组合熔断判定：历史峰值回撤超阈值 → 当日减半仓（日级去风险动作）。
 
