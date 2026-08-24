@@ -40,3 +40,4 @@ plotly==5.22.0
 
 # 测试
 pytest==8.2.2
+psutil==7.2.2

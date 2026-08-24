@@ -19,6 +19,11 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+try:
+    import psutil  # P（2026-08-24）任务防重入检测；模块级导入确保 PyInstaller 打包收集
+except ImportError:  # pragma: no cover
+    psutil = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from aiq.config import load_config  # noqa: E402
@@ -949,22 +954,58 @@ with _TabSafe(tab_console, "控制台"):
                         st.caption(f"预测区分度 {sig[0]['d']}/{sig[0]['n']}（>0.5% 为健康）")
 
         # ---- 立即执行（子进程运行，不占面板进程；进度经 progress 文件回传）----
+    @st.cache_data(ttl=10, show_spinner=False)
+    def _task_running(kind: str) -> bool:
+        """P（2026-08-24 OOM 事故修复）：检测同类任务子进程是否在跑——psutil 按
+        命令行参数精确匹配（跨 session/面板重启有效，也能看到调度器拉起的任务）。
+        事故背景：用户连点"跑周期"→ 2 个 cycle 子进程并发（各 ~2GB）+ 调度器
+        泄漏累积 → 16GB 物理内存打爆，盘中周期 OOM 失败。
+        匹配语义：cmdline 参数列表中任一参数（除 argv[0] 程序路径）== kind——
+        'aiq.exe cycle --force' → ['...aiq.exe', 'cycle', '--force'] 命中 'cycle'；
+        调度器 'aiq.exe run' 命中 'run'，不会误伤。"""
+        if psutil is None:
+            return False  # psutil 缺失 → 不锁按钮（宁可放行也不假阳性锁死）
+        try:
+            for _p in psutil.process_iter(["name", "cmdline"]):
+                try:
+                    if _p.info["name"] == "aiq.exe" and _p.info["cmdline"]:
+                        if any(str(_a).lower() == kind
+                               for _a in _p.info["cmdline"][1:]):
+                            return True
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            return False
+        except Exception:  # noqa: BLE001  枚举失败 → 不锁按钮
+            return False
+
     st.subheader("立即执行")
     if "task_msg" not in st.session_state:
         st.session_state.task_msg = ""
     tb1, tb2, tb3 = st.columns(3)
-    if tb1.button("立即跑一个周期"):
+    _cycle_busy = _task_running("cycle")
+    if tb1.button("立即跑一个周期", disabled=_cycle_busy,
+                  help="已有周期任务在运行，防止内存并发打爆" if _cycle_busy else None):
         pid = _launch(["cycle", "--force"])
         st.session_state.task_msg = f"周期已启动（PID {pid}，约 10-20 分钟，含智能体分析；有新信号会推送微信）"
         st.info(st.session_state.task_msg)
-    if tb2.button("立即训练模型"):
+    if _cycle_busy:
+        tb1.caption("⏳ 周期运行中…")
+    _train_busy = _task_running("train")
+    if tb2.button("立即训练模型", disabled=_train_busy,
+                  help="已有训练任务在运行" if _train_busy else None):
         pid = _launch(["train"])
         st.session_state.task_msg = f"训练已启动（PID {pid}，约 30-60 分钟；LGB GPU + PPO GPU）"
         st.info(st.session_state.task_msg)
-    if tb3.button("运行回测"):
+    if _train_busy:
+        tb2.caption("⏳ 训练运行中…")
+    _bt_busy = _task_running("backtest")
+    if tb3.button("运行回测", disabled=_bt_busy,
+                  help="已有回测任务在运行" if _bt_busy else None):
         pid = _launch(["backtest"])
         st.session_state.task_msg = f"回测已启动（PID {pid}，约 10-30 分钟）"
         st.info(st.session_state.task_msg)
+    if _bt_busy:
+        tb3.caption("⏳ 回测运行中…")
     if st.session_state.task_msg:
         st.code(st.session_state.task_msg, language=None)
     # 后台任务进度监控（按钮/调度器触发均显示；running 时每 3 秒自动刷新）
