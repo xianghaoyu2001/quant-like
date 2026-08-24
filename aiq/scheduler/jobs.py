@@ -160,6 +160,28 @@ def _daily_update_impl() -> None:
             store.execute("DELETE FROM app_state WHERE k='valuation_stale'")
     except Exception as e:  # noqa: BLE001
         logger.warning("估值增量更新失败（不阻塞）: %s", e)
+    # P（2026-08-24 商品期货增量）：沪铜主力日线（f_cu_mom_20/60 特征源；
+    # IC 验证月度 Spearman +0.242）。容错不阻塞；期货接口与股票数据源独立。
+    try:
+        import pandas as _pd
+        import akshare as _ak
+        _cu = _ak.futures_main_sina(
+            symbol="CU0",
+            start_date=(_pd.Timestamp(_today) - _pd.Timedelta(days=40))
+            .strftime("%Y%m%d"),
+            end_date=_today.replace("-", ""))
+        _dcol = next(x for x in _cu.columns if "日期" in x)
+        _ccol = next(x for x in _cu.columns if "收盘" in x)
+        _acol = next((x for x in _cu.columns if "成交量" in x), None)
+        _rows = [(str(d)[:10], "CU", float(cl),
+                  float(v) if _acol and v == v else None)
+                 for d, cl, v in zip(_cu[_dcol], _cu[_ccol],
+                                     _cu[_acol] if _acol else [None] * len(_cu))]
+        store.executemany("INSERT OR REPLACE INTO commodity_daily "
+                          "VALUES(?,?,?,?)", _rows)
+        logger.info("沪铜增量 %d 行", len(_rows))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("沪铜增量更新失败（不阻塞）: %s", e)
     # P2-4.6 事件数据（业绩预告/解禁/减持；容错，网络受限时自动跳过）
     try:
         from aiq.data.events import update_events

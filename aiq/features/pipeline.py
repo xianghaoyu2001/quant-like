@@ -288,6 +288,7 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
                          industry_map: dict[str, str] | None,
                          fund_flow_df: pd.DataFrame | None = None,
                          valuation_df: pd.DataFrame | None = None,
+                         commodity_df: pd.DataFrame | None = None,
                          ) -> dict[str, dict[str, dict[str, float]]]:
     """行业状态字典（P 2026-08-24）：{date: {industry: {特征名: 值}}}。
 
@@ -298,10 +299,19 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
       f_ind_newhigh_60  行业内创 60 日新高个股占比——强度结构
       f_ind_rsi14       行业等权 RSI(14) 中位数——超买超卖温度
       f_ind_pb_pct      行业 PB 中位数的 250 日历史分位——相对估值位置
+      f_cu_mom_20/60    沪铜主力 20/60 日动量 → 仅广播有色系行业（铜是有色
+                        的商品驱动变量；医药/煤炭的覆盖靠行业状态特征 +
+                        行业配额机制，见 docs/DESIGN_two_layer.md）。
+                        IC 快速验证 2026-08-24：月度 Spearman +0.242，
+                        62 个月样本；仅信息特征——A 股账户不交易期货。
     as-of 安全：资金流为 T 日全天数据，盘中周期不可见 → **shift(1)** 只用
-    ≤T-1；NEWHIGH/RSI/PB 与 f_ret_* 同口径（T 收盘进 T+20 标签，无泄漏）。
+    ≤T-1；铜期货收盘与 A 股同步（15:00），盘中同理 **shift(1)**；
+    NEWHIGH/RSI/PB 与 f_ret_* 同口径（T 收盘进 T+20 标签，无泄漏）。
     训练/实盘必须同口径构建（训练=全市场长表；实盘=store 近段查询）。
     """
+    # 铜特征映射的行业（贵金属除外——金银驱动）
+    _CU_INDUSTRIES = ("有色金属", "工业金属", "能源金属", "小金属",
+                      "有色冶炼", "金属新材料")
     if not industry_map or not bars_by_symbol:
         return {}
     parts = []
@@ -385,15 +395,35 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
         for d, row in pb_pct.iterrows():
             for ind_name, v in row.items():
                 _put(d, ind_name, "f_ind_pb_pct", v)
+
+    # ---- 沪铜动量 → 全行业广播（shift(1)：盘中不可见当日铜收盘）----
+    # P（2026-08-24 修正）：铜动量仅广播有色系——铜是有色的商品驱动变量；
+    # 医药/煤炭的覆盖靠行业状态特征（全行业 7 列）+ 行业配额机制，
+    # 不靠铜（用户澄清：避免模型被推向"只重有色"）。
+    if commodity_df is not None and not commodity_df.empty \
+            and {"trade_date", "symbol", "close"}.issubset(commodity_df.columns):
+        cu = (commodity_df[commodity_df["symbol"] == "CU"]
+              [["trade_date", "close"]].dropna().copy())
+        if not cu.empty:
+            cu["trade_date"] = cu["trade_date"].astype(str).str[:10]
+            cu = cu.drop_duplicates("trade_date").set_index("trade_date").sort_index()
+            cl = cu["close"].astype(float)
+            for k in (20, 60):
+                mom = (cl / cl.shift(k) - 1.0).shift(1)   # shift(1) as-of 安全
+                for d, v in mom.items():
+                    if pd.isna(v):
+                        continue
+                    for ind_name in _CU_INDUSTRIES:
+                        _put(d, ind_name, f"f_cu_mom_{k}", v)
     return out
 
 
 def _add_industry_state(df: pd.DataFrame,
                         industry_map: dict[str, str] | None = None,
                         industry_state_by_date: dict | None = None) -> pd.DataFrame:
-    """行业状态列（P 2026-08-24）：五列**总是生成**（无数据 NaN）——列集恒一致。"""
+    """行业状态列（P 2026-08-24）：七列**总是生成**（无数据 NaN）——列集恒一致。"""
     _cols = ("f_ind_flow_5", "f_ind_flow_20", "f_ind_newhigh_60",
-             "f_ind_rsi14", "f_ind_pb_pct")
+             "f_ind_rsi14", "f_ind_pb_pct", "f_cu_mom_20", "f_cu_mom_60")
     if (not industry_state_by_date or not industry_map
             or df.empty or "symbol" not in df.columns or "date" not in df.columns):
         for _c in _cols:
