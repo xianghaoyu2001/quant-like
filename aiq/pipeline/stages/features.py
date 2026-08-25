@@ -99,11 +99,27 @@ class FeatureStage(Stage):
     fatal = True
 
     def run(self, ctx: CycleContext) -> None:
-        # P（2026-08-05）：asof 用数据末日截断——跨日 force 周期（如 00:30 凌晨）
+        # P：asof 用数据末日截断——跨日 force 周期（如 00:30 凌晨）
         # asof=新一天但数据末日是昨天 → 当日切片为空 → "特征计算为空"崩溃。
         # 数据末日之前取 ctx.now，之后回退到末日 15:00（收盘后语义）。
+        # P（2026-08-25 根因修复）：数据末日判定必须看行数——当日/故障日只有
+        # 零星行（fetch 故障实证：8-25 仅 1 行 → 切片 1 行 → recs=1；手动周期
+        # 增量无新行 → 切片空 → "特征计算为空"）。行数 <1000 回退上一交易日
+        # （盘中用昨日收盘打分 = 防未来函数的正确语义）。
         _mx = ctx.store.query_one("SELECT MAX(trade_date) AS mx FROM daily_bar")
         _max_date = _mx["mx"] if _mx and _mx["mx"] else ctx.now.date().isoformat()
+        if _max_date:
+            _cnt = ctx.store.query_one(
+                "SELECT COUNT(*) AS n FROM daily_bar WHERE trade_date=?",
+                (_max_date,))["n"]
+            if int(_cnt or 0) < 1000:
+                _prev = ctx.store.query_one(
+                    "SELECT MAX(trade_date) AS m FROM daily_bar WHERE trade_date<?",
+                    (_max_date,))
+                if _prev and _prev["m"]:
+                    logger.warning("数据末日 %s 仅 %s 行（故障/盘中），asof 回退上一"
+                                   "交易日 %s", _max_date, _cnt, _prev["m"])
+                    _max_date = _prev["m"]
         _asof = ctx.now
         if _asof.date().isoformat() > str(_max_date)[:10]:
             _asof = pd.Timestamp(f"{str(_max_date)[:10]} 15:00")
