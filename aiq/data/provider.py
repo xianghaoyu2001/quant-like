@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any
 
@@ -299,6 +300,31 @@ def _em_trip(e: Exception) -> None:
     logger.warning("东财通道熔断（%.0f 分钟后重试）: %s", _EM_RETRY_S / 60, e)
 
 
+# P（2026-08-26 限流治理）：全局 HTTP 节流闸。update_daily_bars 默认 8 线程
+# 并发时，新浪/腾讯触发反爬（HTTP 456/501），四级降级链又把单股失败放大成
+# 3 次额外请求——形成“越限流越猛打”的恶性循环（8-26 下午实证：同 IP 三轮
+# 全市场扫描后全链路被限流，fetch 拖慢至数小时）。所有 HTTP 日线源过此闸：
+# 相邻请求全局间隔 ≥0.25s（≈4 QPS 上限）；baostock 走独立 TCP 不受限。
+_HTTP_GATE = threading.Lock()
+_LAST_HTTP_TS = [0.0]
+
+
+def _http_throttle(min_interval: float = 0.25) -> None:
+    """进程级请求间隔控制（多线程共享一个时间戳）。"""
+    with _HTTP_GATE:
+        wait = _LAST_HTTP_TS[0] + min_interval - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_HTTP_TS[0] = time.monotonic()
+
+
+def _backoff_if_rate_limited(e: Exception, base_s: float = 1.5) -> None:
+    """收到反爬限流响应（456/501）后退避再降级，避免降级链放大请求风暴。"""
+    s = str(e)
+    if "456" in s or "501" in s:
+        time.sleep(base_s)
+
+
 class DataProvider:
     """统一数据入口。东财(akshare)失败自动降级腾讯/新浪。"""
 
@@ -364,6 +390,7 @@ class DataProvider:
         # 使其只补缺失窗口、永不覆盖其它源已有行。
         if not _em_blocked():
             try:
+                _http_throttle()
                 df = self.ak.get_daily_hist(symbol, start, end)
                 if df is not None and not df.empty:
                     df.attrs["source"] = "eastmoney"
@@ -372,25 +399,31 @@ class DataProvider:
                 _em_trip(e)
         # 新浪直连（纯 requests，无 py_mini_racer 依赖，exe 内可用）优先
         try:
+            _http_throttle()
             df = self.sina.daily(symbol, start, end)
             if df is not None and not df.empty:
                 df.attrs["source"] = "sina_raw"   # 不复权
                 return df
         except Exception as e:  # noqa: BLE001
+            _backoff_if_rate_limited(e)
             logger.warning("新浪直连日线失败 %s，降级 akshare 新浪: %s", symbol, str(e)[:80])
         try:
+            _http_throttle()
             df = self.sina_daily(symbol, start, end)
             if df is not None and not df.empty:
                 df.attrs["source"] = "sina"
                 return df
         except Exception as e:  # noqa: BLE001
+            _backoff_if_rate_limited(e)
             logger.warning("akshare 新浪日线失败 %s，降级腾讯: %s", symbol, e)
         try:
+            _http_throttle()
             df = self.tencent.daily(symbol, start, end)
             if df is not None and not df.empty:
                 df.attrs["source"] = "tencent"
                 return df
         except Exception as e:  # noqa: BLE001
+            _backoff_if_rate_limited(e)
             logger.warning("腾讯日线失败 %s，降级 baostock: %s", symbol, str(e)[:100])
         # baostock：独立 TCP 通道，不受 HTTP fake-IP/限流影响（8-3 事故修复）
         try:

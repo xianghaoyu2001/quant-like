@@ -87,3 +87,35 @@ pid_alive() 用裸 OpenProcess，Windows PID 复用会误判存活——盘后�
 
 - 不设 AIQ_CONFIG 就用 venv 直跑任何读写数据的命令（cycle/fetch/train）
 - 在 AIQ_Guard2 启用状态下重启调试调度器（会拉起走错配置的第二实例）
+
+---
+
+## 9. 傍晚追加：守护任务三连环陷阱与限流治理（2026-08-26 17:00-17:30）
+
+### 9.1 SYSTEM 化改造中的三个坑（重启无人值守的前提）
+
+1. **wscript 相对路径 + Session 0 = 静默挂死**：SYSTEM 触发的 `wscript.exe guard_wrap.vbs`
+   （相对路径 TR）在 System32 工作目录下找不到文件 → 无桌面弹窗等待 → 实例永久挂死；
+   任务默认 IgnoreNew 策略下，一个僵尸阻塞全部后续触发（错误码 0x800710E0）。
+2. **Register-ScheduledTask 静默失败**：与运行中实例冲突时 -Force 写入可能被丢弃且无报错，
+   Get-ScheduledTask 读到的是旧定义——读写视角分裂。改用 `schtasks /Create /F` 直写可靠。
+3. **Schedule 服务内存缓存不刷新**：磁盘 XML 已更新，服务仍按旧定义触发。
+   必须 `Restart-Service Schedule -Force` 强制重载。
+
+**最终形态**：Guard2/CheckSystem 直跑 `powershell.exe -File <绝对路径>`（无 vbs 层），
+StopExisting 多实例策略 + ExecutionTimeLimit 10min；开机自愈已实测打通
+（guard.log `17:21:06 scheduler restarted` → 调度器+面板自动归位）。
+
+### 9.2 fetch 全市场限流根因与治理
+
+- 根因：`update_daily_bars` 默认 **8 线程并发** × 四级降级链放大，触发新浪反爬（456）/腾讯（501）；
+  当日部署切换导致同 IP 三轮全市场扫描，进入站点长冷却（数小时）。
+- 治理：provider 新增全局节流闸 `_http_throttle()`（HTTP 源相邻请求 ≥0.25s）+
+  `_backoff_if_rate_limited()`（456/501 后退避 1.5s 再降级）；workers 默认 8→3。
+- 注意：惩罚期内节流也救不了（IP 被拒），需等冷却；baostock 独立 TCP 不受影响但晚间不稳。
+
+### 9.3 pagefile 迁移（02:00 自动执行）
+
+`AIQ_PagefileMigrate`（ONCE/SYSTEM/02:00）：全停组件→重建 SYSTEM 守护→C 盘固定 4GB+
+E 盘系统托管→强制重启。开机自检挂 `AIQ_BootVerify`（ONSTART/SYSTEM），结果写
+`data/logs/boot_verify.log`。明晨看该日志即可确认自愈成功。

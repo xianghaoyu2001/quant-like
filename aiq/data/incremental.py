@@ -254,8 +254,13 @@ def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
 
 def update_daily_bars(store: SqliteStore, provider: DataProvider,
                       symbols: list[str], data_version: str,
-                      lookback_days: int = 1830, workers: int = 8) -> int:
-    """增量补齐日线（线程池并发）。返回更新条数。"""
+                      lookback_days: int = 1830, workers: int = 3) -> int:
+    """增量补齐日线（线程池并发）。返回更新条数。
+
+    P（2026-08-26 限流治理）：默认并发 8→3——实测 8 线程 + 四级降级放大
+    触发新浪/腾讯全链路反爬（HTTP 456/501），配合 provider._http_throttle
+    全局节流闸将有效请求速率压到站点风控阈值之下。
+    """
     from aiq.common.timezone import now as tz_now
     from aiq.common.calendar import is_trade_date
     today = tz_now().strftime("%Y-%m-%d")
@@ -325,7 +330,7 @@ def update_daily_bars(store: SqliteStore, provider: DataProvider,
 
 
 def update_fundamentals_sina(store: SqliteStore, symbols: list[str],
-                             data_version: str, workers: int = 8) -> int:
+                             data_version: str, workers: int = 3) -> int:
     """新浪财务摘要（ak.stock_financial_abstract）→ fundamental 表。
 
     公告日 = 报告期末 + 保守滞后（年报 +4 个月，季报 +2 个月），确保不泄露未来
