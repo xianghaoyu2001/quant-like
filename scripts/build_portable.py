@@ -107,7 +107,48 @@ def main() -> int:
             _aiq_extra += ["--add-data", f"{_pkg_src}{sep}{_dst}"]
         else:
             print(f"[build] WARN data dir missing (skip): {_pkg_src}")
+    # PATCH-V2 (2026-08-26 evening): rehearsal cycle exposed more gaps --
+    # certifi pem missing broke news/weixin/deepseek TLS all at once;
+    # curl_cffi(+_cffi_backend pyd) broke akshare hk valuation import.
+    for _pkg_src2, _dst2 in (
+        (_sp / "certifi", "certifi"),
+        (_sp / "curl_cffi", "curl_cffi"),
+        (_sp / "cffi", "cffi"),
+    ):
+        if _pkg_src2.exists():
+            _aiq_extra += ["--add-data", f"{_pkg_src2}{sep}{_dst2}"]
+    import glob as _glob
+    for _pyd in _glob.glob(str(_sp / "_cffi_backend.*.pyd")):
+        _aiq_extra += ["--add-binary", f"{_pyd}{sep}."]
+    # importlib.metadata consumers (akshare/curl_cffi/...) need dist-info;
+    # copy ALL of them into the built tree right after PyInstaller finishes.
+    _post_copy = True
     _build("aiq", "aiq/cli.py", _aiq_extra, onedir=args.onedir)
+    if _post_copy:
+        import shutil as _shutil
+        _dst_root = DIST / "aiq" / "_internal"
+        _n = 0
+        for _di in _sp.glob("*.dist-info"):
+            _shutil.copytree(_di, _dst_root / _di.name, dirs_exist_ok=True)
+            _n += 1
+        print(f"[build] copied {_n} dist-info dirs")
+    # PRODUCT SELF-CHECK (P 2026-08-26 evening): build artifacts used to ship
+    # without import-time data files (jaraco lorem.txt / tzdata / sklearn css /
+    # _cffi_backend pyd / akshare calendar.json) -- each crashed exe at startup
+    # with a different error. Fail the build instead of the deploy.
+    _must = [
+        "akshare/file_fold/calendar.json",
+        "tzdata/zoneinfo/Asia",
+        "setuptools/_vendor/jaraco/text/Lorem ipsum.txt",
+        "sklearn/utils/_repr_html/estimator.css",
+        "_cffi_backend.cp312-win_amd64.pyd",
+        "certifi/cacert.pem",
+        "curl_cffi/__init__.py",
+    ]
+    _missing = [m for m in _must if not (DIST / "aiq" / "_internal" / m).exists()]
+    if _missing:
+        raise SystemExit("[build] self-check FAILED, missing: " + ", ".join(_missing))
+    print("[build] artifact self-check OK")
 
     if not args.skip_dashboard:
         # aiq-dashboard.exe：入口 launcher.py；app.py + aiq 包以数据文件打入
@@ -134,3 +175,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
+
