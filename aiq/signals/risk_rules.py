@@ -220,8 +220,13 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
             out.append(r)
             continue
         if max_pos > 0 and slots >= max_pos:
+            # P（2026-08-26 修复）：此处原为裸 continue——转 hold 后未 append 回
+            # out 列表,候选连同"持仓数已达上限"理由一起从 signal 表蒸发,
+            # 盘中 recs=0 无法归因(18:02 轮实证:combine 2293 -> 落库 2291)。
             r["action"] = "hold"
+            r["is_candidate"] = False
             r["reasons"].append(f"持仓数已达上限 {max_pos}")
+            out.append(r)
             continue
         if max_pos > 0:
             slots += 1

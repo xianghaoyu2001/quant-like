@@ -93,6 +93,20 @@ def main() -> int:
         for d in ("file_fold", "datasets"):
             if (_ak / d).exists():
                 _aiq_extra += ["--add-data", f"{_ak / d}{sep}akshare/{d}"]
+    # P（2026-08-26 晚）：三方库 import 期即读的数据文件——PyInstaller 不自动收集,
+    # 缺失则启动即崩且逐个报错(18:5x 连锁实证: jaraco lorem.txt → tzdata
+    # Asia/Shanghai → sklearn estimator.css, 调度器被 watchdog 拉起又崩循环)。
+    # 显式全量打入, 新增依赖时在此追加。
+    _sp = VENV.parent / "Lib" / "site-packages"
+    for _pkg_src, _dst in (
+        (_sp / "setuptools" / "_vendor" / "jaraco" / "text", "setuptools/_vendor/jaraco/text"),
+        (_sp / "tzdata", "tzdata"),
+        (_sp / "sklearn" / "utils" / "_repr_html", "sklearn/utils/_repr_html"),
+    ):
+        if _pkg_src.exists():
+            _aiq_extra += ["--add-data", f"{_pkg_src}{sep}{_dst}"]
+        else:
+            print(f"[build] WARN data dir missing (skip): {_pkg_src}")
     _build("aiq", "aiq/cli.py", _aiq_extra, onedir=args.onedir)
 
     if not args.skip_dashboard:
