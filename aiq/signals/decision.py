@@ -46,13 +46,18 @@ def _asof_upper(now) -> str:
 def _adaptive_trend_filter(recs: list[dict],
                            bars_map: dict[str, pd.DataFrame | None],
                            regime: str | None = None,
-                           pass_rate_threshold: float = 0.15) -> list[dict]:
-    """买入趋势过滤：close>MA20 且 MA20>MA60（多头排列）才保留买入。
+                           pass_rate_threshold: float = 0.15,
+                           trend_loose: bool = False) -> list[dict]:
+    """买入趋势过滤：strict=close>MA20 且 MA20>MA60；loose=仅 close>MA20。
 
     原实现牛熊通用：极端熊市全市场通过率仅 8.3%，唯二候选全被转 hold →
     系统只卖不买死锁。改为：bear 或全市场通过率 < pass_rate_threshold 时视为
     极端行情，跳过趋势过滤（模型信号优先，防死锁）；否则保持原条件。
     行为与内联实现逐行一致（提取仅搬移）；原地修改 recs 并返回。
+    P（2026-08-26 用户拍板 loose 模式）：行业中性标签下高分股="行业内相对最强"，
+    天然富含超卖反弹候选（跌破 MA20 的行业龙头）——双条件与中性模型结构性
+    冲突导致系统性空仓（093522 实证 TOP5 全拦）。loose 只保留"不接深度下跌"
+    底线（close>MA20），放开 MA20>MA60 强制。
     """
     buys = [r for r in recs if r["action"] == "buy"]
     if not buys:
@@ -66,7 +71,8 @@ def _adaptive_trend_filter(recs: list[dict],
         _ma20 = _c.rolling(20).mean().iloc[-1]
         _ma60 = _c.rolling(60).mean().iloc[-1]
         trend_n += 1
-        if _c.iloc[-1] > _ma20 and _ma20 > _ma60:
+        if (_c.iloc[-1] > _ma20 and _ma20 > _ma60) if not trend_loose \
+                else (_c.iloc[-1] > _ma20):
             trend_ok += 1
     pass_rate = trend_ok / trend_n if trend_n else 0.0
     if (regime or "") == "bear" or pass_rate < pass_rate_threshold:
@@ -80,12 +86,15 @@ def _adaptive_trend_filter(recs: list[dict],
         c = b["close"].astype(float)
         ma20 = c.rolling(20).mean().iloc[-1]
         ma60 = c.rolling(60).mean().iloc[-1]
-        if c.iloc[-1] > ma20 and ma20 > ma60:
+        passed = (c.iloc[-1] > ma20 and ma20 > ma60) if not trend_loose \
+            else (c.iloc[-1] > ma20)
+        if passed:
             continue
         r["action"] = "hold"
         r["is_candidate"] = False
-        r["reasons"].append(
-            f"趋势过滤：未站上 MA20/MA60（{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}）")
+        cond = f"{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}" if not trend_loose \
+            else f"{c.iloc[-1]:.2f} vs MA20 {ma20:.2f}"
+        r["reasons"].append(f"趋势过滤：未站上 MA20{'/MA60' if not trend_loose else ''}（{cond}）")
     return recs
 
 
@@ -247,7 +256,10 @@ def build_decision_chain(cfg: dict,
             _buys = [r for r in recs if r["action"] == "buy"]
             if _buys:
                 _bars = bars_provider(sorted({r["symbol"] for r in _buys}))
-                _adaptive_trend_filter(recs, _bars, regime)
+                _trend_loose = bool(cfg.get("risk_rules", {})
+                                    .get("trend_filter_loose", False))
+                _adaptive_trend_filter(recs, _bars, regime,
+                                       trend_loose=_trend_loose)
         except Exception as e:  # noqa: BLE001
             logger.warning("趋势过滤失败: %s", e)
 

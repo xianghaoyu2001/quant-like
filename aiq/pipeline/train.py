@@ -79,12 +79,20 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
     if not out:
         return None
     aucs = [m["auc_y_buy"] for m in out if m.get("auc_y_buy") is not None]
-    return {
+    report = {
         "folds": len(out),
         "ic_mean": float(np.mean([m["ic_valid"] for m in out])),
         "icir_mean": float(np.mean([m.get("icir_valid") or 0.0 for m in out])),
         "auc_mean": float(np.mean(aucs)) if aucs else None,
     }
+    # 用 walk-forward 各折的稳健树数中位数做最终回灌的默认树数。
+    # 终端 20% 窗口只用于诚实 OOS 评分，不再单独决定最终复杂度。
+    fold_best = [int(m["best_iteration"]) for m in out
+                 if int(m.get("best_iteration") or 0) > 0]
+    if fold_best:
+        report["best_iteration_by_fold"] = fold_best
+        report["best_iteration"] = int(np.ceil(np.median(fold_best)))
+    return report
 
 
 def run_training(cfg: dict | None = None, start: str | None = None,
@@ -197,7 +205,13 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     except Exception as _e:  # noqa: BLE001
         logger.warning("估值长表加载失败（pb 分位特征全 NaN）: %s", _e)
         _pv = None
-    ind_state = build_industry_state(bars_by_symbol, industry_map, _ff, _pv)
+    try:
+        _cu = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, close FROM commodity_daily"))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("商品期货表加载失败（铜动量特征全 NaN）: %s", _e)
+        _cu = None
+    ind_state = build_industry_state(bars_by_symbol, industry_map, _ff, _pv, _cu)
     logger.info("行业状态字典: %d 个交易日", len(ind_state))
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
@@ -265,6 +279,23 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                     labeled = labeled.drop(columns=[_c])
         except Exception as _e:  # noqa: BLE001
             logger.warning("市值中性标签失败（回退 ret_fwd_excess）: %s", _e)
+    # P（2026-08-25 行业中性标签·两层架构 P1）：按 (日期, 行业) 对超额收益去均值，
+    # 训练目标变为"个股相对行业的 alpha"。根因链（Codex 第一性原理诊断实证）：
+    # 行业间方差占目标方差 ~22%，静态 f_industry_code 因此成为标签代理
+    # （电子滞涨霸榜/有色+19%被压制实锤）——行业轮动期系统性看反。中性化后：
+    #   - f_industry_code 保留（不再能拟合行业涨跌，只学行业内因子交互）
+    #   - 行业轮动的暴露交给配额层（每行业≤2）+ 偏离监控，不写进标签
+    # 单股行业 alpha≡0（无行业内信息，自然退化）；下游 top_k+配额零改动。
+    if bool(cfg.get("ml", {}).get("label_industry_neutral", False)) \
+            and "f_industry_code" in labeled.columns:
+        _ind_grp = ["date", "f_industry_code"]
+        labeled["ret_fwd_ind_neutral"] = (
+            labeled["ret_fwd_excess"]
+            - labeled.groupby(_ind_grp)["ret_fwd_excess"].transform("mean"))
+        _n_valid = int(labeled["ret_fwd_ind_neutral"].notna().sum())
+        logger.info("行业中性标签生成: %d 行（占比 %.1f%%，目标列 ret_fwd_ind_neutral）",
+                    _n_valid, _n_valid / max(len(labeled), 1) * 100)
+        _target_col = "ret_fwd_ind_neutral"
     # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
     # exclude_st=true，训练含 ST 造成训练-推理分布不匹配（ST 涨跌停 5%、
     # 不可交易）；instrument.is_st 为历史静态标记（近似）。
@@ -361,6 +392,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                     cv_report["icir_mean"], cv_report["auc_mean"])
         prog("验证", 55, f"Walk-forward {cv_report['folds']} 折: "
                          f"IC={cv_report['ic_mean']:.3f}")
+    tree_count_selection = str(
+        cfg["ml"].get("tree_count_selection", "walk_forward_median"))
     # P（2026-08-16 内存）：cv 后释放 labeled 全表——train/valid/regime 子集均已
     # 物化；回灌重训的 concat 需要额外一份全窗口拷贝，先释放原表对冲（16GB 机器）
     del labeled
@@ -438,7 +471,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                                   **_fit_kw)
         art = art_sel
         if refit_full:
-            best_it = int(art_sel.metrics.get("best_iteration") or 0)
+            terminal_it = int(art_sel.metrics.get("best_iteration") or 0)
+            cv_it = int((cv_report or {}).get("best_iteration") or 0)
+            if tree_count_selection == "walk_forward_median" and cv_it >= 1:
+                best_it = cv_it
+                tree_count_source = "walk_forward_median"
+            else:
+                best_it = terminal_it
+                tree_count_source = "seed_median_terminal" \
+                    if terminal_it >= 1 else "unavailable"
             if best_it >= 1:
                 full_df = (pd.concat([tr, va], ignore_index=True)
                            .sort_values(group_cols).reset_index(drop=True))
@@ -453,7 +494,13 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 art.metrics = {**art_sel.metrics,
                                "refit": True,
                                "refit_n_estimators": best_it,
+                               "selection_best_iteration": terminal_it,
+                               "cv_best_iteration": cv_it or None,
+                               "refit_tree_count_source": tree_count_source,
                                "train_end_date": str(full_df["date"].max())}
+                logger.info("模型 %s 回灌树数=%d（来源=%s，终端选择树数=%s）",
+                            version, best_it, tree_count_source,
+                            terminal_it or "NA")
                 del full_df
             else:
                 logger.warning("模型 %s 无 best_iteration，跳过回灌（注册选择模型）", version)

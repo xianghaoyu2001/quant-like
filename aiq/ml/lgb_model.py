@@ -76,6 +76,27 @@ def _time_decay_weights(df: pd.DataFrame, halflife_days: int) -> np.ndarray | No
     return np.exp(-np.log(2) * days / halflife_days).astype(np.float32)
 
 
+def _best_iteration(model) -> int | None:
+    """读取不同 GBDT 后端的最佳树数，并统一为 1-based。"""
+    # LightGBM sklearn API: best_iteration_ 已经是 1-based。
+    value = getattr(model, "best_iteration_", None)
+    if value is not None:
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+    # XGBoost sklearn API: best_iteration 是 0-based。
+    value = getattr(model, "best_iteration", None)
+    if value is not None:
+        try:
+            value = int(value) + 1
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+    return None
+
+
 def _monotone_constraints(cols: list[str], caps: bool, monotone_cols: list[str] | None) -> dict | None:
     """单调约束：monotone_cols 中每列方向（1 递增 / -1 递减）；caps=True 时
     对市值列施加 -1（A 股实证小市值效应，可配置关闭）。"""
@@ -346,19 +367,25 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                 if _cats:
                     tl[_c] = tl[_c].astype(pd.CategoricalDtype(categories=_cats))
                     vl[_c] = vl[_c].astype(pd.CategoricalDtype(categories=_cats))
+        # 早停必须只看选股目标 rank_ic。若不显式关闭 LightGBM 默认 metric，
+        # LGBMClassifier 会同时评估 binary_logloss；4.x 默认
+        # first_metric_only=False，任一指标停滞都会触发早停，best_iteration
+        # 也可能来自 logloss 而不是 rank_ic。
+        lgb_params = dict(p)
+        lgb_params["metric"] = "None"
         if use_ranker:
             model = lgb.LGBMRanker(
                 n_estimators=n_estimators, objective="lambdarank", verbose=-1,
-                early_stopping_rounds=early_stop, label_gain=list(range(5)), **p)
+                label_gain=list(range(5)), **lgb_params)
         elif fit_labels == "binary_median":
             # P（2026-08-22 M6b）：二分类目标——LGBMClassifier 概率打分
             model = lgb.LGBMClassifier(
                 n_estimators=n_estimators, objective="binary", verbose=-1,
-                early_stopping_rounds=early_stop, **p)
+                **lgb_params)
         else:
             model = lgb.LGBMRegressor(
                 n_estimators=n_estimators, objective="regression", verbose=-1,
-                early_stopping_rounds=early_stop, **p)
+                **lgb_params)
         # P（审计 M1）：早停/选模指标改截面 rank IC——NDCG@1 在按
         # (date,board) 分组、组内 ~1700 只的弱区分下只关心"当日第一名是否
         # 排对"，纯噪声度量（193622 best_iteration=4 实证）；IC 与优化
@@ -375,6 +402,12 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         def _ic_feval(y_true, y_pred):
             return "rank_ic", _daily_ic_score(
                 y_true, y_pred, _va_dates, min_group=30), True
+        callbacks = [lgb.log_evaluation(period=200)]
+        if early_stop is not None and int(early_stop) > 0:
+            # 显式 first_metric_only=True 与 metric=None 双保险：只有自定义
+            # rank_ic 能触发早停，且行为不依赖 LightGBM 默认 metric 顺序。
+            callbacks.append(lgb.early_stopping(
+                int(early_stop), first_metric_only=True, verbose=False))
         # P（2026-08-11 用户指出）：回归分支同样必须用 rank_IC 早停——MAE
         # 在第 1 棵最小（预测逼近均值），best_iteration=1 的"单树模型"是
         # 指标错位事故（lgb_20260811_005737 实证）；排序目标才是选股用途。
@@ -382,7 +415,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             model.fit(tl, y_train, group=groups_train,
                       eval_X=vl, eval_y=y_valid, eval_group=[groups_valid],
                       eval_metric=_ic_feval,
-                      callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+                      callbacks=callbacks, **fit_extra)
         else:
             # P（2026-08-22 M6b）：binary 模式下 eval_y 传连续收益——早停逐日 IC
             # 与注册指标 ic_valid 保持同一定义（拟合标签才是二分类）
@@ -390,7 +423,7 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                       eval_y=(y_valid_cont_for_feval
                               if fit_labels == "binary_median" else y_valid),
                       eval_metric=_ic_feval,
-                      callbacks=[lgb.log_evaluation(period=200)], **fit_extra)
+                      callbacks=callbacks, **fit_extra)
         # P（2026-08-09）：min_best fallback 已移除——实证（161913/153108 整年
         # 回测 -19.5%~-23.7%）强制多树过拟合训练集（ic_valid 0.010 vs 早停 0.018），
         # 早停的 best_iteration=验证 IC 最优树数=信号容量，纯早停（min_best=1）。
@@ -470,13 +503,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "n_seeds": n_seeds,
                      "engine": "blend" if xgb_model is not None else (
                          "xgboost" if use_xgb else "lightgbm")}
-    # P（2026-08-07 HuntMlFeat）：XGBoost sklearn 属性名是 best_iteration（无
-    # 尾下划线，3.x），LightGBM 是 best_iteration_
-    _bi = getattr(models[0], "best_iteration_", None)
-    if _bi is None:
-        _bi = getattr(models[0], "best_iteration", None)
-    if _bi is not None:
-        metrics["best_iteration"] = int(_bi)
+    # 多 seed 的最佳树数可能因随机子采样而显著分叉；不能只拿 seed0，
+    # 否则一次随机轨迹就会决定最终回灌树数。用中位数作为稳健聚合，保留
+    # 每个 seed 的原始值供审计。
+    _best_by_seed = [_best_iteration(m) for m in models]
+    _best_by_seed = [int(v) for v in _best_by_seed if v is not None]
+    if _best_by_seed:
+        metrics["best_iteration_by_seed"] = _best_by_seed
+        metrics["best_iteration"] = int(np.ceil(np.median(_best_by_seed)))
+        metrics["best_iteration_spread"] = max(_best_by_seed) - min(_best_by_seed)
+        if len(set(_best_by_seed)) > 1:
+            logger.info("模型 %s 多 seed 早停树数=%s，采用中位数=%d",
+                        model_version, _best_by_seed, metrics["best_iteration"])
 
     # 二分类 AUC（在标签可用时）
     mask = valid_df[label_col].notna()

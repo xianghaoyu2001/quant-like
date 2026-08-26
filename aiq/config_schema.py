@@ -67,6 +67,10 @@ class MlConfig(BaseModel):
     min_auc: float = 0.50     # 注册质量门：auc_y_buy 下限（弱信号模型结构门槛）
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
+    label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，
+                                             # 模型只学"个股相对行业的 alpha"——行业间方差(~22%)不再进目标，
+                                             # 根治静态 f_industry_code 的行业贝塔外推（电子滞涨霸榜实证）。
+                                             # 行业轮动暴露交给配额层+偏离监控；f_industry_code 保留作行业内交互钥匙。
     drop_features: list[str] = []    # P（2026-08-24 行业编码实验）：训练前剔除的
                                      # 特征列（如 f_industry_code——静态行业身份
                                      # 17% gain 不可外推，对照实验验证）。推理侧
@@ -88,6 +92,8 @@ class MlConfig(BaseModel):
     feature_workers: int = 0                # 特征并行进程数（0=串行；远程大内存启用）
     lgb_params: LgbParams = Field(default_factory=LgbParams)
     cv_folds: int = 4
+    tree_count_selection: Literal["walk_forward_median", "seed_median_terminal",
+                                  "terminal"] = "walk_forward_median"
     n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
     sample_decay_halflife_days: int = 365  # 样本时间衰减半衰期（0 = 不衰减）
     refit_full: bool = True          # M1：验证集选定树数后在 train+valid 全窗口
@@ -198,6 +204,10 @@ class RiskRulesConfig(BaseModel):
     trailing_stop_pct: float = 0.10 # 峰值回撤 ≥10% → 卖出建议
     ma_stop_period: int = 20        # 收盘跌破 MA20 → 卖出建议
     event_sell_threshold: float = -0.4  # 新闻情绪 ≤ -0.4 → 立即卖出
+    trend_filter_loose: bool = False    # 买入趋势过滤放宽（2026-08-26 用户拍板）：
+                                        # true=仅 close>MA20（不要求 MA20>MA60 多头排列）。
+                                        # 行业中性模型高分股富含超跌行业内龙头，双条件
+                                        # 与其结构性冲突致系统性空仓（093522 TOP5 全拦实证）。
     max_industry_frac: float = 0.25 # 单行业持仓上限（0 = 不限制）
     max_positions: int = 8          # 持仓数上限
     # 高位抛售（进攻型退出，P 2026-08-15；默认关，回测验证后开启）

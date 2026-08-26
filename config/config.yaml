@@ -20,8 +20,12 @@ universe:
 ml:
   label_h: 20                          # M7：h=20 实证 ICIR 0.748 vs h=5 的 0.469
   residual_neutral_size: false         # 市值中性不可行：fundamental.market_cap 全 NULL——数据源无历史市值；硬断言防假中性化
+  label_industry_neutral: true         # 两层架构 P1（2026-08-25 用户拍板）：标签按(日,行业)去均值，只学行业内 alpha；
+                                       # 根治 f_industry_code 行业贝塔外推（电子滞涨霸榜/有色+19%被压制实锤）。
+                                       # 行业轮动暴露交给配额层(每行业≤2)+偏离监控；编码保留作行业内交互钥匙。
   label_threshold: 0.03             # 阈值注释随行保留
   fit_labels: binary_median         # M6b：二分类拟合+概率打分，全量实验逐日IC 0.0881 vs 回归 0.0693
+  drop_features: []                           # 迭代3（2026-08-25 凌晨）：实验证实去行业编码致主模型早停 3-6 棵无区分度——恢复编码作贝塔锚，行业覆盖由状态特征+配额层保障
   train_min_bars: 1200
   train_years: 5
   retrain_weekly: true
@@ -33,6 +37,7 @@ ml:
   history_min_bars: 800             # 长历史门槛（RL 池/回放/评估统一）
   feature_workers: 0                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
   cv_folds: 4                       # walk-forward 折数
+  tree_count_selection: walk_forward_median  # 用各折稳健树数中位数回灌，避免终端窗口过拟合
   n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
   sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
   refit_full: true                  # M1（2026-08-16）：验证集选定树数后在 train+valid 全窗口
@@ -156,6 +161,8 @@ schedule:
   snapshot_retention_days: 5        # 盘中快照保留（更早的按日聚合归档）
 
 risk_rules:
+  trend_filter_loose: true           # B 方案（2026-08-26 用户拍板）：买入趋势过滤仅要求 close>MA20，
+                                     # 放开 MA20>MA60 多头排列强制——行业中性模型高分股富含超跌行业内龙头
   enabled: true
   time_stop_days: 30                # M7 对齐：与 label_h=20 匹配的持有期风控
   stop_loss_pct: 0.08               # 收盘跌破成本 -8% → 卖出建议
@@ -175,7 +182,3 @@ risk_rules:
 logging:
   level: INFO
   file: logs/aiq.log
-
-
-
-
