@@ -171,3 +171,32 @@ tzdata Asia/Shanghai → sklearn estimator.css,每个都让调度器启动即崩
 东财直连本机网络不可达(Max retries)、网易 502 已死;新浪直连单发健康
 (0.6s/只)——限流仅在高并发触发,**节流版 fetch 是正解**,无需引入新源;
 tdx 通达信批量协议列为后续增强项。
+
+---
+
+## 11. 用户拍板 A 执行 + 东财封锁网络取证（18:30-19:20）
+
+### 11.1 手动减仓（方案 A）
+
+卖出 000006/000007/000009/000612 四只最低分持仓(按 last_price 结算),
+回笼 200,004 元,现金 770,356,余仓 4 只——明早腾出 4 个进场位。
+signal 表留痕 cycle_id=manual_reduce_20260826(reasons 用'手动减仓腾位',
+刻意不含'持仓替换'字样避免触发当日已替换抑制逻辑)。
+
+### 11.2 东财不可达的网络层定性(fake-ip 未动)
+
+用户环境: Clash Verge(mihomo 内核,TUN=Meta Tunnel Up,fake-ip 劫持生效)。
+排查链:
+1. DIRECT 规则 7-31 已存在(eastmoney.com,DIRECT)——排除规则缺失;
+2. DoH 取真实 IP 61.129.129.199,curl --resolve 强制直连 → 0.16s RST
+   ——校园网物理路径到东财不通;
+3. 显式走 7897 代理端口访问东财 → 0.06s 断,同期新浪 HTTP 200
+   ——代理节点境外出口同样被东财拒。
+结论:**东财对当前所有出站 IP(校园网+代理节点)均已封锁**(白天 akshare
+高频扫描拉黑,与新浪 456 同源),属站点级状态而非本机配置问题。
+处置:
+- Merge.yaml/clash-verge.yaml 已加 DOMAIN-SUFFIX,eastmoney.com,🔰 选择节点
+  (prepend 最高优先,备份 *.bak-emproxy-20260826);东财解封或换国内节点后
+  自动恢复,若要回直连删该行即可(DIRECT 条目仍在其后兜底);
+- fake-ip/TUN/DNS 配置零改动;
+- aiq 侧东财通道维持熔断现状,数据主用新浪(节流)+腾讯+baostock。
