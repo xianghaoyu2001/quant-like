@@ -95,6 +95,12 @@ def _adaptive_trend_filter(recs: list[dict],
         cond = f"{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}" if not trend_loose \
             else f"{c.iloc[-1]:.2f} vs MA20 {ma20:.2f}"
         r["reasons"].append(f"趋势过滤：未站上 MA20{'/MA60' if not trend_loose else ''}（{cond}）")
+    _kept = sum(1 for r in buys if r["action"] == "buy")
+    # P（2026-08-26 可观测性）：盘中 recs=0 时无法区分"没候选"和"被谁拦"——
+    # 漏斗打点让每轮决策透明化（signal 表只有 reasons 文本，无汇总视角）。
+    logger.info("趋势过滤(mode=%s): 候选 %d -> 通过 %d / 拦截 %d",
+                "loose" if trend_loose else "strict", len(buys), _kept,
+                len(buys) - _kept)
     return recs
 
 
@@ -206,6 +212,10 @@ def build_decision_chain(cfg: dict,
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
                    holdings=holdings_set, board_map=_pool_bm,
                    top_k_recommend=int(sig.get("top_k_recommend", 5)))
+    # P（2026-08-26 可观测性）：combine 漏斗起点打点
+    logger.info("[%s] combine: ml_scores=%d -> recs=%d (top_k=%d)",
+                cycle_id, len(ml_scores_adj or {}), len(recs),
+                int(sig.get("top_k_recommend", 5)))
 
     # P（2026-08-12 4B-1）：已持仓股不重复给 buy 信号（不加仓——信号层/推送
     # 观感干净；holdings_rebalance_sell 的替换比对不受影响）
@@ -289,12 +299,16 @@ def build_decision_chain(cfg: dict,
                     _t = str(_nr["title"] or "")
                     if any(_k in _t for _k in _hard_bad):
                         _bad_news[_sym] = f"公告标题含硬性利空：{_t[:40]}"
+            _blocked_bad = 0
             for _r in recs:
                 if _r["action"] == "buy" and _r["symbol"] in _bad_news:
                     _r["action"] = "hold"
                     _r["is_candidate"] = False
                     _r["confidence"] = min(_r.get("confidence", 0.0), 0.3)
                     _r["reasons"].append(f"利空过滤：{_bad_news[_r['symbol']]}")
+                    _blocked_bad += 1
+            if _blocked_bad:
+                logger.info("利空硬过滤: 拦截 %d 只候选", _blocked_bad)
         except Exception as e:  # noqa: BLE001
             logger.warning("利空硬过滤失败（继续）: %s", e)
 

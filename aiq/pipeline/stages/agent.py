@@ -19,6 +19,10 @@ from aiq.data.events import load_events_asof
 from aiq.llm.agents_bridge import AnalysisContext, get_agent_port
 from aiq.llm.agents_local import _fmt_ctx
 from aiq.pipeline.stages._shared import CycleContext, Stage
+# P（2026-08-26 修复）：_shallow_verdict 引用 _SHALLOW_SYSTEM 但本模块从未导入——
+# NameError 使浅层裁定 100% 崩溃，回退深度 LLM 又遇欠费时裁定层整体失效
+# （16:18 轮实证：28 只新闻股全部 "name '_SHALLOW_SYSTEM' is not defined"）。
+from aiq.pipeline.stages.news import _SHALLOW_SYSTEM  # noqa: F401  (运行时引用)
 
 logger = logging.getLogger(__name__)
 
