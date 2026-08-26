@@ -119,3 +119,55 @@ StopExisting 多实例策略 + ExecutionTimeLimit 10min；开机自愈已实测�
 `AIQ_PagefileMigrate`（ONCE/SYSTEM/02:00）：全停组件→重建 SYSTEM 守护→C 盘固定 4GB+
 E 盘系统托管→强制重启。开机自检挂 `AIQ_BootVerify`（ONSTART/SYSTEM），结果写
 `data/logs/boot_verify.log`。明晨看该日志即可确认自愈成功。
+
+---
+
+## 10. 晚间追加：recs=0 真相、watchdog 架构与打包数据缺失（18:00-19:00）
+
+### 10.1 盘中 recs=0 的完整因果链（signal 表取证）
+
+combine(2293 只打分) → TOP5 候选 → 趋势过滤(loose) 拦 3
+（001896 -5.8%/301590 -5.7% 深水,600927 贴线 13.08 vs 13.08 相等即拦）
+→ 通过 2 只 → enforce_portfolio_caps **持仓 8/8 满仓拦截**
+→ 【bug】caps 拦截分支裸 continue 未 append 回列表——候选连理由一起蒸发
+→ recs=0 且无任何可见原因。
+
+修复:2717d58。**持仓满仓是主因**:凌晨 03:27 替换逻辑卖出后未完成买入腿,
+8 只低分持仓占位至今,高分新信号全部被仓位上限挡住。
+
+### 10.2 浅层裁定 NameError（真 bug）
+
+stages/agent._shallow_verdict 引用 _SHALLOW_SYSTEM 但模块未导入——
+浅层裁定 100% NameError 崩溃(16:18 轮 28/28 全崩),回退深度 LLM 又遇欠费,
+裁定层整体失效。已修(7375412)。
+
+### 10.3 决策漏斗可观测性（防黑盒复发）
+
+decision.py 三处打点:combine 起点/趋势过滤通过率/利空拦截数。
+今后每轮日志可直接回答"为什么没有推荐"。
+
+### 10.4 分钟型任务全面废弃 → 常驻 watchdog 架构
+
+分钟型重复计划任务(Guard2/CheckSystem)在本机存在不可根治的状态机假死
+(State=Running 卡死/触发静默拒绝/服务重启仅偶发恢复);ONCE 型任务始终可靠。
+架构改为:
+- `watchdog.ps1` 常驻循环(SYSTEM):每 55s 执行 check_aiq.ps1 幂等检查,
+  每 32 轮并入 check_system.ps1 深度巡检;互斥锁防双跑。
+- `AIQ_Watchdog` 任务仅 ONSTART/SYSTEM 负责开机拉起一次。
+- AIQ_Guard2/AIQ_CheckSystem 任务已注销。
+- 实战验证:18:44 watchdog 3 秒拉起调度器+面板;调度器因数据文件崩溃期间,
+  watchdog 每 55s 忠实重拉直至修复——自愈语义经受住真实故障考验。
+
+### 10.5 打包数据文件连锁缺失（本次 dist 与上次差异的根源）
+
+PyInstaller 不自动收集三方库 import 期读取的数据文件。旧 _internal 因
+'合并拷贝残留'侥幸带齐;本次全新生成后连锁暴露:jaraco lorem.txt →
+tzdata Asia/Shanghai → sklearn estimator.css,每个都让调度器启动即崩。
+根治:build_portable.py 显式 --add-data 三处(2717d58);
+新增三方依赖若报 FileNotFoundError 数据缺失,在 _aiq_extra 追加条目。
+
+### 10.6 数据源结论（探针实测）
+
+东财直连本机网络不可达(Max retries)、网易 502 已死;新浪直连单发健康
+(0.6s/只)——限流仅在高并发触发,**节流版 fetch 是正解**,无需引入新源;
+tdx 通达信批量协议列为后续增强项。
