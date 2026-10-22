@@ -17,8 +17,31 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------- 暂停/恢复 ----------------
+def _pause_marker() -> "Path":
+    """暂停标记文件路径（shell 守护脚本可读的运行状态单一事实源）。
+
+    P（2026-09-16 巡检告警根治）：暂停此前只写 DB(app_state.paused)，而
+    check_system.ps1 等 PowerShell 守护读不到 DB → 用户在面板/CLI 暂停后，
+    告警仍按 cycle_progress 的陈旧 error 每分钟重复发信（用户实证"暂停也
+    一直邮件轰炸"）。set_paused 同步维护该标记文件，shell 侧据此静默。
+    """
+    from pathlib import Path
+    cfg = load_config()
+    return Path(cfg["paths"]["data_dir"]) / ".aiq_paused"
+
+
 def set_paused(store: SqliteStore, paused: bool) -> None:
     store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('paused', ?)", (str(int(paused)),))
+    # 同步 shell 可读标记（写失败不影响 DB 语义——暂停主状态仍在 DB）
+    try:
+        mk = _pause_marker()
+        if paused:
+            mk.parent.mkdir(parents=True, exist_ok=True)
+            mk.write_text("paused\n", encoding="utf-8")
+        else:
+            mk.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("暂停标记文件写入失败（shell 守护可能仍告警）: %s", e)
 
 
 def is_paused(store: SqliteStore) -> bool:

@@ -124,6 +124,11 @@ def daily_update() -> None:
 def _daily_update_impl() -> None:
     cfg = load_config()
     store = _store(cfg)
+    # P（2026-09-16 修复 NameError）：_today 原先只在 daily_update() 里定义，
+    # 本函数内多处使用（如商品期货增量）→ 运行到即 NameError，沪铜特征
+    # （f_cu_mom_20/60）自 8/25 起静默停更。在此按同一时区口径重新取。
+    from aiq.common.timezone import now as _tz_now
+    _today = _tz_now().strftime("%Y-%m-%d")
     provider = DataProvider()
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
     # P：指数日线必须随增量更新（000300 不在 instrument 表——个股比指数多 1 天时

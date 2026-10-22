@@ -135,8 +135,40 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
     return out
 
 
+def rebalance_due(store, now, every: int) -> bool:
+    """距上次持仓替换是否已达 every 个交易日（对齐回测 rebalance_every 语义）。
+
+    P（2026-09-10 换仓收敛）：实盘原为"每个周期（30 分钟）都可替换、每天至少
+    一次"，与回测 label_h=20 日的调仓周期结构性错配——模型预测的是 20 日收益，
+    分数却每 30 分钟刷新一次并据此换仓，日内噪声被当信号。回测实证（生产库
+    两窗口：近 1 年 / 近 2 年）：每日换仓 -19.7%，20 交易日 +11.3%（唯一两窗
+    口均为正的频率）。本函数把实盘收敛到与回测同一周期。
+    every<=1 → 每个周期都可换（旧行为）；store/now 缺失时放行（降级不阻断）。
+    """
+    if every <= 1 or store is None or now is None:
+        return True
+    try:
+        row = store.query_one(
+            "SELECT MAX(ts) m FROM signal WHERE reasons LIKE '%持仓替换%'")
+        last = str((row or {}).get("m") or "")[:10]
+    except Exception:  # noqa: BLE001
+        return True
+    if not last:
+        return True  # 从未替换过 → 首个周期即建仓期换仓
+    today = now.strftime("%Y-%m-%d") if hasattr(now, "strftime") else str(now)[:10]
+    if last >= today:
+        return False  # 今日已替换
+    from aiq.common.calendar import count_trade_days
+    n = count_trade_days(last, today)
+    if n is None:  # 日历不可用 → 自然日近似
+        n = (pd.Timestamp(today) - pd.Timestamp(last)).days + 1
+    # count_trade_days 含两端 → 已过交易日 = n - 1
+    return (n - 1) >= every
+
+
 def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
-                            holdings: set[str], top_k: int = 5) -> list[dict]:
+                            holdings: set[str], top_k: int = 5,
+                            max_drop: int = 0) -> list[dict]:
     """持仓替换（与回测引擎 TopkDropout 同构——2026-08-11 实盘补缺）。
 
     回测引擎（backtest.engine）：持仓不在 target(top5) 且分数低于新买最低分
@@ -146,6 +178,9 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
     本函数在决策链之后执行：持仓股（未触发风控卖出）若
     ①不在当日新买候选（top_k）且 ②raw_score < 新买候选最低分 → 转 sell。
     双条件对齐引擎语义——持仓分数仍高于新候选的保留（不无意义换手）。
+
+    max_drop: 单次最多替换的持仓数（qlib TopkDropout 换手上限，0=不限）——
+    与回测引擎 backtest.max_drop 同源；>0 时只卖分数最低的 max_drop 只。
     """
     if not holdings or not ml_scores:
         return recs
@@ -161,6 +196,9 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
     _min_new = min(_raws)
     buy_syms = {r["symbol"] for r in new_buys}
     out = list(recs)
+    # 先收集符合"让位新高分"条件的持仓（含分数），再按换手上限截断——
+    # 与回测引擎一致（method_sell=bottom：只卖分数最低的 max_drop 只）
+    _cands: list[tuple[float, dict]] = []
     for r in out:
         sym = str(r["symbol"]).zfill(6)
         if sym not in holdings or r["action"] == "sell":
@@ -170,10 +208,15 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
         raw = r.get("raw_score")
         if raw is None or float(raw) >= _min_new:
             continue  # 持仓分仍高于新买最低分——保留（不卖高买低）
+        _cands.append((float(raw), r))
+    if max_drop > 0 and len(_cands) > max_drop:
+        _cands.sort(key=lambda x: x[0])          # 先卖分数最低的
+        _cands = _cands[:max_drop]
+    for _raw, r in _cands:
         r["action"] = "sell"
         r["confidence"] = min(r.get("confidence", 0.0), 0.4)
         r["reasons"].append(
-            f"持仓替换：分 {float(raw):.3f} < 新买最低 {_min_new:.3f}，让位新高分")
+            f"持仓替换：分 {_raw:.3f} < 新买最低 {_min_new:.3f}，让位新高分")
     return out
 
 

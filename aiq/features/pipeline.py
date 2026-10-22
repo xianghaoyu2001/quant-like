@@ -759,10 +759,21 @@ def _fund_lookup(fund: pd.DataFrame | None):
 
     不再为每行预计算 features（原实现对每股 ~36 行各调一次 features，
     而实际只取最新公告行）——改为存原始行，_fund_asof_fast 命中后再算。
+
+    P（2026-09-10 修复 roe 遮蔽根因）：入库前对基本面各字段做**逐字段前向填充**
+    （f_ffill）——as-of 语义是"每字段各自取最近一次已公告的非空值"，而非
+    "取最新公告行的各字段"。fundamental 表混存财务行（roe 有值）与每日估值行
+    （roe=None），估值行 announce_date 更新会遮住财报的 roe；前向填充后，
+    任一行已携带"截至该行各字段的最新有效值"，单行取出即为正确 as-of 结果。
     """
     if fund is None or fund.empty:
         return None
-    f = fund.sort_values("announce_date")
+    f = fund.sort_values("announce_date", kind="stable").reset_index(drop=True)
+    fcols = [c for c, _ in _fund._FUND_COLS if c in f.columns]
+    if fcols:
+        f = f.copy()
+        f[fcols] = (f[fcols].apply(pd.to_numeric, errors="coerce")
+                    .ffill())
     announce = pd.to_datetime(f["announce_date"]).values
     raw = [r for _, r in f.iterrows()]
     return announce, raw

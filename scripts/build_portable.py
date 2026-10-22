@@ -90,7 +90,11 @@ def main() -> int:
     sep = ";" if sys.platform.startswith("win") else ":"
     _aiq_extra = []
     if _ak.exists():
-        for d in ("file_fold", "datasets"):
+        # P（2026-09-11）：data/ 含 ths.js（同花顺反爬脚本，资金流接口
+        # `_get_file_content_ths` 读）+ cninfo.js + crypto_info.zip——纯数据
+        # 目录无 .py 导入点，PyInstaller 不收集 → 运行期 "No module named
+        # 'akshare.data'"（DLL 缺失修复后暴露的第二层缺口）。
+        for d in ("file_fold", "datasets", "data"):
             if (_ak / d).exists():
                 _aiq_extra += ["--add-data", f"{_ak / d}{sep}akshare/{d}"]
     # P（2026-08-26 晚）：三方库 import 期即读的数据文件——PyInstaller 不自动收集,
@@ -114,9 +118,25 @@ def main() -> int:
         (_sp / "certifi", "certifi"),
         (_sp / "curl_cffi", "curl_cffi"),
         (_sp / "cffi", "cffi"),
+        # P（2026-09-11）py_mini_racer：同花顺资金流接口（akshare
+        # stock_fund_flow_individual）用它执行反爬 JS 生成 hexin-v token。
+        # 该包的原生库 mini_racer.dll(29MB)+icudtl.dat(10MB) 是 ctypes 运行时
+        # 按 _internal/py_mini_racer/ 路径加载的数据文件（_dll.py 冻结分支），
+        # PyInstaller 静态分析只收 .py 模块、不收这两个文件 → 冻结包 import 成功
+        # 但运行即 "Native library or dependency not available"。
+        # 实证：8/27 改 onedir 打包后资金流日更 8/28 起静默失败（onefile 旧版
+        # 解压全量依赖故正常），fund_flow_daily 停更。
+        (_sp / "py_mini_racer", "py_mini_racer"),
     ):
         if _pkg_src2.exists():
             _aiq_extra += ["--add-data", f"{_pkg_src2}{sep}{_dst2}"]
+        else:
+            print(f"[build] WARN data dir missing (skip): {_pkg_src2}")
+    # P（2026-09-11）akshare.data 是普通包（含 __init__.py + ths.js）——
+    # importlib.resources.path("akshare.data", "ths.js") 要求该包被 PyInstaller
+    # 当作模块收集（--add-data 只搬文件、不注册模块）；漏了则资金流运行期报
+    # "No module named 'akshare.data'"（py_mini_racer DLL 修复后暴露的第二层缺口）。
+    _aiq_extra += ["--hidden-import", "akshare.data"]
     import glob as _glob
     for _pyd in _glob.glob(str(_sp / "_cffi_backend.*.pyd")):
         _aiq_extra += ["--add-binary", f"{_pyd}{sep}."]
@@ -144,6 +164,12 @@ def main() -> int:
         "_cffi_backend.cp312-win_amd64.pyd",
         "certifi/cacert.pem",
         "curl_cffi/__init__.py",
+        # P（2026-09-11）py_mini_racer 原生库（同花顺资金流依赖）——缺失则
+        # 资金流日更静默失败（fund_flow_daily 断供，8/28 起实证）。加自检防复发。
+        "py_mini_racer/mini_racer.dll",
+        "py_mini_racer/icudtl.dat",
+        # P（2026-09-11）akshare 反爬 JS（同花顺资金流 _get_file_content_ths 读）
+        "akshare/data/ths.js",
     ]
     _missing = [m for m in _must if not (DIST / "aiq" / "_internal" / m).exists()]
     if _missing:
@@ -160,11 +186,20 @@ def main() -> int:
         _meta = ["--copy-metadata", "streamlit",
                  "--copy-metadata", "pandas",
                  "--copy-metadata", "numpy"]
+    # PATCH-DASH-V1 (2026-08-27): streamlit static 前端资源(22MB)未被收集,
+    # 打包版根路径永远 404 (health 200 假象; venv 对照根路径 200 实锤)。
+    # PyInstaller 6.x --collect-data: 单参数全量收集(585 文件手工展开会撞
+    # WinError 206 命令行长度上限), 且自动排除 .py 只收数据文件。
+    # P（2026-09-10 修复）：本段原被误缩进到 if 之外，--skip-dashboard 时
+    # _meta 未定义 → UnboundLocalError（构建已成功仍抛错）。收回分支内。
+    if not args.skip_dashboard:
+        _dash_extra = ["--collect-data", "streamlit"]
         _build("aiq-dashboard", "dashboard/launcher.py", [
             "--add-data", f"{ROOT / 'dashboard' / 'app.py'}{sep}dashboard",
             "--add-data", f"{ROOT / 'aiq'}{sep}aiq",
             "--hidden-import", "pymysql",
             *_meta,
+            *_dash_extra,
         ])
 
     print(f"[build] 全部完成（{time.time() - t0:.0f}s），产物：")

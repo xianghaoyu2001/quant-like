@@ -24,7 +24,7 @@ from aiq.signals.sizing import effective_sizing
 from aiq.signals.risk_rules import (apply_risk_rules, check_industry_drift,
                                     enforce_portfolio_caps,
                                     enforce_topk_industry_cap,
-                                    holdings_rebalance_sell)
+                                    holdings_rebalance_sell, rebalance_due)
 from aiq.pipeline.stages._shared import CycleContext, Stage
 
 logger = logging.getLogger(__name__)
@@ -78,16 +78,22 @@ class AggregateStage(Stage):
             # 顺序：风控卖出 → 替换卖出 → 组合上限。
             _sig = ctx.cfg.get("signals", {})
             if bool(_sig.get("holdings_rebalance", True)):
-                # P（2026-08-11 用户指出）：实盘 30 分钟周期 vs 回测 5 日调仓
-                # ——当日已替换过则跳过（防高频换手；频率对齐回测语义）
-                _today0 = ctx.now.strftime("%Y-%m-%d")
-                _rebalanced = ctx.store.query_one(
-                    "SELECT COUNT(*) c FROM signal WHERE ts>=? AND reasons LIKE '%持仓替换%'",
-                    (f"{_today0} 00:00:00",))
-                if not _rebalanced or int(_rebalanced.get("c") or 0) == 0:
-                    recs = holdings_rebalance_sell(recs, ctx.predictions,
-                                                   holdings_set,
-                                                   top_k=int(_sig.get("top_k_recommend", 5)))
+                # P（2026-09-10 换仓频率收敛）：实盘 30 分钟周期 vs 回测
+                # label_h=20 交易日调仓——原"每日一次"守卫仍允许每天换一批
+                # （实证 21 个交易日 20 天都在换、单日最多换 8 只），与模型
+                # 20 日预测周期结构性错配。回测两窗口实证：每日换仓 -19.7%，
+                # 20 交易日 +11.3%（唯一两窗口均为正）。现按 signals.
+                # rebalance_every_days（缺省 0=用 ml.label_h）做交易日间隔门，
+                # 并以 signals.max_drop（缺省 0=不限）限单次替换只数——与回测
+                # 引擎 backtest.max_drop/rebalance_every 同源语义。
+                _every = int(_sig.get("rebalance_every_days", 0) or 0)
+                if _every <= 0:
+                    _every = int(ctx.cfg.get("ml", {}).get("label_h", 1) or 1)
+                if rebalance_due(ctx.store, ctx.now, _every):
+                    recs = holdings_rebalance_sell(
+                        recs, ctx.predictions, holdings_set,
+                        top_k=int(_sig.get("top_k_recommend", 5)),
+                        max_drop=int(_sig.get("max_drop", 0) or 0))
             recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg)
         # P（2026-08-24 行业分散）：TOP-K 行业硬配额——模型行业编码 17% gain
         # 致 TOP5 全挤同一行业（当日实证通信设备 33/33 全 89%+），组合波动被

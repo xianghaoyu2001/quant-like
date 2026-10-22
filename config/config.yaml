@@ -124,6 +124,11 @@ signals:
   neutral_momentum_blend_weight: 0.0
   max_star_frac: 0.3                # 科创板（688/689）候选占比上限
   bear_width_halving: true          # 熊市且当日宽度 <40% 时基础仓位再减半
+  # P（2026-09-10 换仓频率收敛，实盘/回测同源）：生产库两窗口回测实证——
+  # 每日换仓 -19.7%、20 交易日 +11.3%（唯一两窗口均为正的频率），中间频率全噪声。
+  # 0=取 ml.label_h（20 交易日，与模型预测周期一致）。
+  rebalance_every_days: 0           # 持仓替换最小间隔（交易日；0=取 label_h）
+  max_drop: 0                       # 单次替换数上限（0=不限；频率已限制总换手）
 
 backtest:
   walk_forward: true                # 回测用当时最新模型（防样本内偏差），false=用当前模型

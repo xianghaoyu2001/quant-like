@@ -55,13 +55,25 @@ class PointInTimeView:
             return pd.DataFrame()
         return pd.concat(frames, ignore_index=True)
 
-    def bars_bulk_map(self, symbols: Sequence[str]) -> dict[str, pd.DataFrame]:
+    def bars_bulk_map(self, symbols: Sequence[str],
+                      lookback_days: int = 600) -> dict[str, pd.DataFrame]:
         """批量加载并应用 as-of 过滤，返回 {symbol: as-of bars DataFrame}。
 
         compute_features 用它一次 SQL 取全池日线，消除逐股查询的 IO 瓶颈。
+
+        lookback_days：只取截止日前 N 个自然日（默认 600 ≈ 400 交易日）。
+        P（2026-09-16 周期 OOM 根治）：原实现不传 start → `load_bars_many` 拉取
+        **全部历史**（实测 5535 只 × 1377 行 ≈ 760 万行）并以 list[dict] 驻留
+        （约 6-8GB 峰值）。16GB 机器上前台程序占用偏多时，周期特征阶段即
+        MemoryError → 周期 error → 巡检每分钟告警轰炸（用户实证）。
+        特征最长窗口为 f_dist_high_250（250 交易日）+ 前置丢弃 ~60 行 ≈ 310
+        交易日；600 自然日（≈400 交易日）留足余量，同时把加载量降到约 1/3。
+        三个调用方（compute_features / 趋势过滤 / 持仓 bars）均只需近期历史。
         """
         cutoff, exclusive = self._bars_cutoff_date()
-        raw = self.store.load_bars_many(symbols, self.data_version)
+        start = (pd.Timestamp(cutoff) - pd.Timedelta(days=lookback_days)) \
+            .strftime("%Y-%m-%d")
+        raw = self.store.load_bars_many(symbols, self.data_version, start=start)
         out: dict[str, pd.DataFrame] = {}
         for sym, rows in raw.items():
             if not rows:

@@ -194,6 +194,12 @@ class SignalsConfig(BaseModel):
     max_per_industry_topk: int = 2      # P（2026-08-24 行业分散）：TOP-K buy 每行业
                                         # 硬配额——模型行业编码 17% gain 致 TOP5 全挤
                                         # 同一行业，组合波动被单一行业贝塔主导
+    # ---- P（2026-09-10 换仓频率收敛）：与回测引擎 backtest.max_drop/
+    # rebalance_every 同源语义。回测两窗口实证：每日换仓 -19.7%，20 交易日
+    # +11.3%（唯一两窗口均为正）；中间频率全噪声。实盘原"每日至多一次"仍
+    # 允许单日换多只，与 label_h=20 日预测周期结构性错配。
+    rebalance_every_days: int = 0       # 持仓替换最小间隔（交易日；0=取 ml.label_h）
+    max_drop: int = 0                   # 单次最多替换持仓数（0=不限；对齐 qlib TopkDropout）
 
 
 class RiskRulesConfig(BaseModel):
@@ -228,6 +234,11 @@ class BacktestConfig(BaseModel):
     fill_on: Literal["next_open", "same_close"] = "next_open"
     benchmark: str = "000300"        # 基准指数（原 000688 是国城矿业个股——代码撞车，P 修复）
     walk_forward: bool = True   # 回测用当时最新模型（防样本内偏差）
+    # P（2026-09-10 换仓频率收敛）：回测侧换仓周期/换手上限的显式配置——
+    # 引擎缺省 rebalance_every=0 时取 ml.label_h（20 交易日），与实盘
+    # signals.rebalance_every_days 同源语义（单一事实来源）。
+    rebalance_every: int = 0    # 每 N 交易日再平衡（0=取 ml.label_h）
+    max_drop: int = 0           # 每期最多替换持仓数（0=不限；qlib TopkDropout）
 
 
 class PaperConfig(BaseModel):
