@@ -55,6 +55,10 @@ class CycleContext:
     n_universe: int = 0
     n_recs: int = 0
     regime: str = "neutral"  # P（审计 C10）：AggregateStage 检测结果，趋势过滤 bear 分支依赖
+    # 板块双轨（2026-10-22）：子上下文标出自己属于哪个轨。legacy 单轨模式下为
+    # "legacy"，下游（模拟盘账户/写库/推送标题）据此隔离，无需 if 分叉。
+    profile: str = "legacy"
+    profile_label: str = "全部A股"
 
 
 class Stage:

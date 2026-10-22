@@ -249,32 +249,63 @@ def _bars(closes: list[float]) -> pd.DataFrame:
     return pd.DataFrame({"close": closes})
 
 
-def test_trend_filter_skips_when_low_pass_rate():
-    """持续下跌池 → 全市场通过率 <15% → 跳过过滤，全部买入放行（防死锁）。"""
+def test_trend_filter_applies_per_stock_even_if_all_candidates_fail():
+    """P0-4 回归：全部候选都跌破 MA20 时**仍逐股过滤**（不得整层跳过）。
+
+    旧实现用候选池算通过率（≤5 只 → 0/0.2/…），`pass_rate < 0.15` 等价于
+    "本批全灭就关掉过滤"：单只候选跌破 MA20 → pass_rate=0 → 跳过 → 该股照买
+    （越弱越不拦）。现在跳过判据只用市场宽度 breadth，正常宽度下逐股执行。
+    """
     from aiq.signals.decision import _adaptive_trend_filter
 
     n = 80
     down = _bars([100.0 - i for i in range(n)])
-    recs = [{"symbol": "600001", "action": "buy", "is_candidate": True,
-             "confidence": 0.8, "reasons": ["候选"]},
-            {"symbol": "600002", "action": "buy", "is_candidate": True,
-             "confidence": 0.8, "reasons": ["候选"]}]
-    out = _adaptive_trend_filter(recs, {"600001": down, "600002": down}, "neutral")
+    # 单只候选跌破 → 必须被拦截（旧实现此处放行 1/1）
+    one = [{"symbol": "600001", "action": "buy", "is_candidate": True,
+            "confidence": 0.8, "reasons": ["候选"]}]
+    out = _adaptive_trend_filter(one, {"600001": down}, "neutral",
+                                 breadth=0.50, trend_loose=True)
+    assert out[0]["action"] == "hold"
+    assert any("趋势过滤" in x for x in out[0]["reasons"])
+    # 5 只全跌破 → 全部拦截（旧实现放行 5/5）
+    five = {f"60000{i}": down for i in range(5)}
+    recs = [{"symbol": s, "action": "buy", "is_candidate": True,
+             "confidence": 0.8, "reasons": []} for s in five]
+    out = _adaptive_trend_filter(recs, five, "neutral", breadth=0.50)
+    assert all(r["action"] == "hold" for r in out)
+
+
+def test_trend_filter_skips_when_market_breadth_collapses():
+    """极端行情跳过判据 = 市场宽度（独立于候选池）：breadth <15% → 全部放行。"""
+    from aiq.signals.decision import _adaptive_trend_filter
+
+    n = 80
+    down = _bars([100.0 - i for i in range(n)])
+    five = {f"60000{i}": down for i in range(5)}
+    recs = [{"symbol": s, "action": "buy", "is_candidate": True,
+             "confidence": 0.8, "reasons": []} for s in five]
+    out = _adaptive_trend_filter(recs, five, "neutral", breadth=0.10)
     assert all(r["action"] == "buy" for r in out)
+    # 宽度恰好 0.15（阈值边界）→ 不跳过，逐股过滤
+    out2 = _adaptive_trend_filter(
+        [{"symbol": s, "action": "buy", "is_candidate": True,
+          "confidence": 0.8, "reasons": []} for s in five], five, "neutral",
+        breadth=0.15)
+    assert all(r["action"] == "hold" for r in out2)
 
 
 def test_trend_filter_filters_downtrend_stock():
-    """多头市场（通过率高）→ 未站上 MA20/MA60 的个股降级 hold。"""
+    """多头市场（正常宽度）→ 未站上 MA20/MA60 的个股降级 hold。"""
     from aiq.signals.decision import _adaptive_trend_filter
 
     n = 80
     up = _bars([100.0 + i for i in range(n)])
     down = _bars([100.0 - i for i in range(n)])
     bars_map = {f"6000{i:02d}": up for i in range(7)}
-    bars_map["600100"] = down        # 8 只中 1 只下跌 → 通过率 87.5% ≥ 15%
+    bars_map["600100"] = down        # 8 只中 1 只下跌
     recs = [{"symbol": s, "action": "buy", "is_candidate": True,
              "confidence": 0.8, "reasons": []} for s in bars_map]
-    out = _adaptive_trend_filter(recs, bars_map, "neutral")
+    out = _adaptive_trend_filter(recs, bars_map, "neutral", breadth=0.55)
     by = {r["symbol"]: r for r in out}
     assert by["600100"]["action"] == "hold"
     assert any("趋势过滤" in x for x in by["600100"]["reasons"])
@@ -289,7 +320,8 @@ def test_trend_filter_skips_in_bear():
     down = _bars([100.0 - i for i in range(n)])
     recs = [{"symbol": "600001", "action": "buy", "is_candidate": True,
              "confidence": 0.8, "reasons": []}]
-    out = _adaptive_trend_filter(recs, {"600001": down}, "bear")
+    out = _adaptive_trend_filter(recs, {"600001": down}, "bear",
+                                 breadth=0.40)
     assert out[0]["action"] == "buy"
 
 
@@ -300,7 +332,8 @@ def test_trend_filter_passes_when_insufficient_data():
     closes = [100.0 - i for i in range(30)]   # 下跌但数据不足
     recs = [{"symbol": "600001", "action": "buy", "is_candidate": True,
              "confidence": 0.8, "reasons": []}]
-    out = _adaptive_trend_filter(recs, {"600001": _bars(closes)}, "neutral")
+    out = _adaptive_trend_filter(recs, {"600001": _bars(closes)}, "neutral",
+                                 breadth=0.50)
     assert out[0]["action"] == "buy"
 
 

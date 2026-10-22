@@ -1,0 +1,906 @@
+{
+ "str_cmp": {
+  "space_ge_T": 0,
+  "T_ge_T": 1
+ },
+ "mixed_src_syms": {
+  "n": 5535
+ },
+ "mixed_detail": [
+  {
+   "combo": "sina,eastmoney,sina_raw,tencent",
+   "syms": 1676
+  },
+  {
+   "combo": "sina,eastmoney,sina_raw",
+   "syms": 1591
+  },
+  {
+   "combo": "eastmoney,sina_raw,sina,tencent",
+   "syms": 712
+  },
+  {
+   "combo": "eastmoney,sina,sina_raw,tencent",
+   "syms": 549
+  },
+  {
+   "combo": "eastmoney,sina_raw,sina",
+   "syms": 399
+  },
+  {
+   "combo": "sina,eastmoney,sina_raw,baostock",
+   "syms": 335
+  },
+  {
+   "combo": "eastmoney,sina,sina_raw",
+   "syms": 249
+  },
+  {
+   "combo": "sina,eastmoney,sina_raw,tencent,baostock",
+   "syms": 7
+  },
+  {
+   "combo": "eastmoney,sina,sina_raw,baostock",
+   "syms": 7
+  },
+  {
+   "combo": "eastmoney,sina_raw",
+   "syms": 4
+  },
+  {
+   "combo": "tencent,eastmoney,sina_raw",
+   "syms": 1
+  },
+  {
+   "combo": "sina_raw,eastmoney,sina,tencent",
+   "syms": 1
+  }
+ ],
+ "sina_raw_overlap": {
+  "n": 0
+ },
+ "limit_ratio_by_board": [
+  {
+   "b": "002",
+   "n": 1486218,
+   "avg_r": 0.1005,
+   "mn": -0.9947,
+   "mx": 225.6129,
+   "n30": 334,
+   "n20": 299,
+   "n10": 1482848,
+   "n5": 1474
+  },
+  {
+   "b": "300",
+   "n": 1435377,
+   "avg_r": 0.2001,
+   "mn": -0.1725,
+   "mx": 1.4879,
+   "n30": 684,
+   "n20": 1434182,
+   "n10": 16,
+   "n5": 4
+  },
+  {
+   "b": "600",
+   "n": 1151308,
+   "avg_r": 0.1,
+   "mn": -0.0992,
+   "mx": 0.5955,
+   "n30": 69,
+   "n20": 131,
+   "n10": 1149051,
+   "n5": 1284
+  },
+  {
+   "b": "603",
+   "n": 855614,
+   "avg_r": 0.1,
+   "mn": -0.2382,
+   "mx": 0.6259,
+   "n30": 93,
+   "n20": 152,
+   "n10": 854147,
+   "n5": 628
+  },
+  {
+   "b": "688",
+   "n": 710521,
+   "avg_r": 0.2001,
+   "mn": -0.5653,
+   "mx": 3.1264,
+   "n30": 237,
+   "n20": 710042,
+   "n10": 9,
+   "n5": 3
+  },
+  {
+   "b": "000",
+   "n": 665022,
+   "avg_r": 0.1,
+   "mn": -0.1039,
+   "mx": 5.4711,
+   "n30": 42,
+   "n20": 103,
+   "n10": 663890,
+   "n5": 569
+  },
+  {
+   "b": "301",
+   "n": 420349,
+   "avg_r": 0.2,
+   "mn": -0.5717,
+   "mx": 1.4882,
+   "n30": 52,
+   "n20": 420233,
+   "n10": 0,
+   "n5": 1
+  },
+  {
+   "b": "601",
+   "n": 334832,
+   "avg_r": 0.1,
+   "mn": -0.002,
+   "mx": 0.6417,
+   "n30": 10,
+   "n20": 27,
+   "n10": 334518,
+   "n5": 127
+  },
+  {
+   "b": "920",
+   "n": 256861,
+   "avg_r": 0.1007,
+   "mn": -0.7284,
+   "mx": 5.2408,
+   "n30": 438,
+   "n20": 133,
+   "n10": 255484,
+   "n5": 159
+  },
+  {
+   "b": "605",
+   "n": 149540,
+   "avg_r": 0.1001,
+   "mn": -0.236,
+   "mx": 2.0252,
+   "n30": 21,
+   "n20": 32,
+   "n10": 149295,
+   "n5": 66
+  },
+  {
+   "b": "001",
+   "n": 103302,
+   "avg_r": 0.1,
+   "mn": -0.2676,
+   "mx": 0.5539,
+   "n30": 2,
+   "n20": 5,
+   "n10": 103260,
+   "n5": 3
+  },
+  {
+   "b": "003",
+   "n": 59090,
+   "avg_r": 0.1001,
+   "mn": 0.0156,
+   "mx": 0.6517,
+   "n30": 11,
+   "n20": 16,
+   "n10": 59019,
+   "n5": 8
+  },
+  {
+   "b": "302",
+   "n": 1242,
+   "avg_r": 0.1008,
+   "mn": 0.0995,
+   "mx": 0.2001,
+   "n30": 0,
+   "n20": 10,
+   "n10": 1232,
+   "n5": 0
+  },
+  {
+   "b": "689",
+   "n": 1234,
+   "avg_r": 0.2004,
+   "mn": 0.1998,
+   "mx": 0.4507,
+   "n30": 2,
+   "n20": 1232,
+   "n10": 0,
+   "n5": 0
+  }
+ ],
+ "bse_bars": [
+  {
+   "b": "920",
+   "n": 258413,
+   "ns": 331,
+   "mn": "2021-07-29",
+   "mx": "2026-09-29"
+  }
+ ],
+ "ff_regime": [
+  {
+   "m": "2026-08",
+   "n": 114531,
+   "sl": 104050,
+   "tr": 10481,
+   "abs_main": 36710035.0
+  },
+  {
+   "m": "2026-09",
+   "n": 98929,
+   "sl": 46827,
+   "tr": 52102,
+   "abs_main": 32164936.0
+  }
+ ],
+ "ff_daily_switch": [
+  {
+   "trade_date": "2026-09-01",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 40387417.0
+  },
+  {
+   "trade_date": "2026-09-02",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 27420936.0
+  },
+  {
+   "trade_date": "2026-09-03",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 29021012.0
+  },
+  {
+   "trade_date": "2026-09-04",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 39116946.0
+  },
+  {
+   "trade_date": "2026-09-07",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 44030318.0
+  },
+  {
+   "trade_date": "2026-09-08",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 35009863.0
+  },
+  {
+   "trade_date": "2026-09-09",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 32736637.0
+  },
+  {
+   "trade_date": "2026-09-10",
+   "n": 5203,
+   "sl_null": 0,
+   "tr_nn": 0,
+   "abs_main": 26276165.0
+  },
+  {
+   "trade_date": "2026-09-11",
+   "n": 5219,
+   "sl_null": 16,
+   "tr_nn": 16,
+   "abs_main": 29490077.0
+  },
+  {
+   "trade_date": "2026-09-14",
+   "n": 5207,
+   "sl_null": 5207,
+   "tr_nn": 5207,
+   "abs_main": 26126533.0
+  },
+  {
+   "trade_date": "2026-09-15",
+   "n": 5205,
+   "sl_null": 5205,
+   "tr_nn": 5205,
+   "abs_main": 28359993.0
+  },
+  {
+   "trade_date": "2026-09-16",
+   "n": 5206,
+   "sl_null": 5206,
+   "tr_nn": 5206,
+   "abs_main": 31864824.0
+  },
+  {
+   "trade_date": "2026-09-18",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr_nn": 5209,
+   "abs_main": 32544542.0
+  },
+  {
+   "trade_date": "2026-09-21",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr_nn": 5209,
+   "abs_main": 35959477.0
+  },
+  {
+   "trade_date": "2026-09-22",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr_nn": 5209,
+   "abs_main": 36111160.0
+  },
+  {
+   "trade_date": "2026-09-23",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr_nn": 5210,
+   "abs_main": 31692898.0
+  },
+  {
+   "trade_date": "2026-09-24",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr_nn": 5210,
+   "abs_main": 36425943.0
+  },
+  {
+   "trade_date": "2026-09-28",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr_nn": 5210,
+   "abs_main": 27190354.0
+  },
+  {
+   "trade_date": "2026-09-29",
+   "n": 5211,
+   "sl_null": 5211,
+   "tr_nn": 5211,
+   "abs_main": 21391985.0
+  }
+ ],
+ "val_tr_dates": [
+  {
+   "n": 1262,
+   "mn": "2021-07-01",
+   "mx": "2026-09-21"
+  }
+ ],
+ "val_ps_nonnull": {
+  "n": 0
+ },
+ "val_phantom": [
+  {
+   "trade_date": "2026-09-27",
+   "n": 5533
+  },
+  {
+   "trade_date": "2026-09-26",
+   "n": 369
+  },
+  {
+   "trade_date": "2026-09-25",
+   "n": 1787
+  },
+  {
+   "trade_date": "2026-09-20",
+   "n": 1043
+  },
+  {
+   "trade_date": "2026-09-19",
+   "n": 2354
+  },
+  {
+   "trade_date": "2026-09-13",
+   "n": 5533
+  },
+  {
+   "trade_date": "2026-09-12",
+   "n": 378
+  },
+  {
+   "trade_date": "2026-09-06",
+   "n": 1053
+  },
+  {
+   "trade_date": "2026-09-05",
+   "n": 2390
+  },
+  {
+   "trade_date": "2026-08-30",
+   "n": 5533
+  },
+  {
+   "trade_date": "2026-08-29",
+   "n": 398
+  },
+  {
+   "trade_date": "2026-08-23",
+   "n": 1063
+  },
+  {
+   "trade_date": "2026-08-22",
+   "n": 2464
+  },
+  {
+   "trade_date": "2026-08-16",
+   "n": 2116
+  },
+  {
+   "trade_date": "2026-08-15",
+   "n": 1556
+  },
+  {
+   "trade_date": "2026-08-09",
+   "n": 1320
+  },
+  {
+   "trade_date": "2026-08-08",
+   "n": 2203
+  },
+  {
+   "trade_date": "2026-08-02",
+   "n": 2408
+  },
+  {
+   "trade_date": "2026-08-01",
+   "n": 1267
+  },
+  {
+   "trade_date": "2026-07-26",
+   "n": 1211
+  },
+  {
+   "trade_date": "2026-07-25",
+   "n": 3167
+  },
+  {
+   "trade_date": "2026-07-19",
+   "n": 3088
+  },
+  {
+   "trade_date": "2026-07-18",
+   "n": 1476
+  },
+  {
+   "trade_date": "2026-07-12",
+   "n": 1045
+  },
+  {
+   "trade_date": "2026-07-11",
+   "n": 2688
+  }
+ ],
+ "val_phantom_total": {
+  "nd": 632,
+  "n": 780080
+ },
+ "fundamental_old": {
+  "n": 323885,
+  "mn": "1990-04-30",
+  "mx": "2026-08-30",
+  "ns": 5534
+ },
+ "fundamental_new": {
+  "n": 426612,
+  "mn": "1990-04-30",
+  "mx": "2026-09-21",
+  "ns": 5533
+ },
+ "fund_old_overlap": {
+  "n": 5534
+ },
+ "fund_both": {
+  "n": 5533
+ },
+ "signal_span": {
+  "n": 877300,
+  "mn": "2026-07-31T10:05:00",
+  "mx": "2026-09-30T11:05:05.263576+08:00",
+  "nc": 257
+ },
+ "signal_actions": [
+  {
+   "action": "hold",
+   "n": 876934
+  },
+  {
+   "action": "buy",
+   "n": 219
+  },
+  {
+   "action": "sell",
+   "n": 147
+  }
+ ],
+ "cycle_status": [
+  {
+   "status": "error",
+   "n": 24,
+   "mn": "2026-07-31T10:05:00",
+   "mx": "2026-09-24T10:35:12.590239+08:00"
+  },
+  {
+   "status": "ok",
+   "n": 272,
+   "mn": "2026-07-31T10:05:00",
+   "mx": "2026-09-30T11:05:05.263576+08:00"
+  }
+ ],
+ "recent_cycles": [
+  {
+   "cycle_id": "cyc_20260930_110505_64b6a55e",
+   "ts": "2026-09-30T11:05:05.263576+08:00",
+   "n_universe": 4021,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260930_103504_a2cd4aff",
+   "ts": "2026-09-30T10:35:04.722527+08:00",
+   "n_universe": 4013,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260930_100504_48e67653",
+   "ts": "2026-09-30T10:05:04.744381+08:00",
+   "n_universe": 4024,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260930_093506_0ba6c40c",
+   "ts": "2026-09-30T09:35:06.211386+08:00",
+   "n_universe": 4029,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_143021_f3aedeb3",
+   "ts": "2026-09-29T14:30:21.587182+08:00",
+   "n_universe": 4037,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_140016_00a638bb",
+   "ts": "2026-09-29T14:00:16.467003+08:00",
+   "n_universe": 4035,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_133016_efbb38f4",
+   "ts": "2026-09-29T13:30:16.325032+08:00",
+   "n_universe": 4033,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_130027_78cc5a01",
+   "ts": "2026-09-29T13:00:27.457544+08:00",
+   "n_universe": 4029,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_110514_853af1bb",
+   "ts": "2026-09-29T11:05:14.957452+08:00",
+   "n_universe": 4029,
+   "n_recs": 0,
+   "status": "ok"
+  },
+  {
+   "cycle_id": "cyc_20260929_093516_46ce1be3",
+   "ts": "2026-09-29T09:35:16.997908+08:00",
+   "n_universe": 4008,
+   "n_recs": 1,
+   "status": "ok"
+  }
+ ],
+ "rec_span": {
+  "n": 355,
+  "mn": "2026-07-31T10:05:00",
+  "mx": "2026-09-29T09:35:16.997908+08:00"
+ },
+ "pred_span": {
+  "n": 212369,
+  "mn": "2026-07-30",
+  "mx": "2026-09-29",
+  "nm": 20
+ },
+ "snapshot_span": {
+  "n": 150367,
+  "mn": "2026-09-24T09:35:12.733120+08:00",
+  "mx": "2026-09-30T13:00:06.145517+08:00",
+  "nd": 4
+ },
+ "paper": {
+  "pos": [
+   {
+    "symbol": "002064",
+    "qty": 4900,
+    "avg_cost": 10.02001,
+    "last_price": 9.62,
+    "buy_date": "2026-09-11"
+   },
+   {
+    "symbol": "300908",
+    "qty": 3000,
+    "avg_cost": 16.67666,
+    "last_price": 17.02,
+    "buy_date": "2026-09-16"
+   },
+   {
+    "symbol": "300772",
+    "qty": 5400,
+    "avg_cost": 9.129119999999999,
+    "last_price": 9.93,
+    "buy_date": "2026-09-17"
+   },
+   {
+    "symbol": "688339",
+    "qty": 2920,
+    "avg_cost": 17.13712,
+    "last_price": 20.01,
+    "buy_date": "2026-09-21"
+   },
+   {
+    "symbol": "688717",
+    "qty": 1144,
+    "avg_cost": 43.733689999999996,
+    "last_price": 41.2,
+    "buy_date": "2026-09-21"
+   },
+   {
+    "symbol": "301636",
+    "qty": 1100,
+    "avg_cost": 42.37232999999999,
+    "last_price": 40.7,
+    "buy_date": "2026-09-22"
+   },
+   {
+    "symbol": "300979",
+    "qty": 1400,
+    "avg_cost": 34.19415999999999,
+    "last_price": 33.31,
+    "buy_date": "2026-09-28"
+   },
+   {
+    "symbol": "688249",
+    "qty": 1477,
+    "avg_cost": 33.87384,
+    "last_price": 33.35,
+    "buy_date": "2026-09-29"
+   }
+  ],
+  "acct": {
+   "id": 1,
+   "name": "模拟盘",
+   "cash": 570345.4685481647,
+   "market_value": 398043.95,
+   "total_asset": 968389.4185481647,
+   "updated_at": "2026-09-30T11:30:11.313143+08:00"
+  }
+ },
+ "model_registry": [
+  {
+   "model_version": "lgb_20260910_202625_bear",
+   "kind": "lgb",
+   "trained_at": "2026-09-10T22:28:42.742455+08:00",
+   "train_end_date": "2026-07-22",
+   "status": "active",
+   "regime": "bear"
+  },
+  {
+   "model_version": "lgb_20260910_202625_bull",
+   "kind": "lgb",
+   "trained_at": "2026-09-10T22:22:34.786519+08:00",
+   "train_end_date": "2026-08-10",
+   "status": "active",
+   "regime": "bull"
+  },
+  {
+   "model_version": "lgb_20260910_202625",
+   "kind": "lgb",
+   "trained_at": "2026-09-10T22:12:59.613777+08:00",
+   "train_end_date": "2026-08-11",
+   "status": "active",
+   "regime": null
+  },
+  {
+   "model_version": "lgb_20260908_120801_bear",
+   "kind": "lgb",
+   "trained_at": "2026-09-08T13:25:33.893297+08:00",
+   "train_end_date": "2026-07-22",
+   "status": "active",
+   "regime": "bear"
+  },
+  {
+   "model_version": "lgb_20260908_120801_bull",
+   "kind": "lgb",
+   "trained_at": "2026-09-08T13:21:23.386927+08:00",
+   "train_end_date": "2026-07-01",
+   "status": "active",
+   "regime": "bull"
+  },
+  {
+   "model_version": "lgb_20260908_120801",
+   "kind": "lgb",
+   "trained_at": "2026-09-08T13:16:00.369901+08:00",
+   "train_end_date": "2026-08-06",
+   "status": "active",
+   "regime": null
+  },
+  {
+   "model_version": "lgb_20260826_014104_bear",
+   "kind": "lgb",
+   "trained_at": "2026-08-26T02:50:01.521213+08:00",
+   "train_end_date": "2026-07-22",
+   "status": "active",
+   "regime": "bear"
+  },
+  {
+   "model_version": "lgb_20260826_014104_bull",
+   "kind": "lgb",
+   "trained_at": "2026-08-26T02:46:42.308268+08:00",
+   "train_end_date": "2026-07-01",
+   "status": "active",
+   "regime": "bull"
+  },
+  {
+   "model_version": "lgb_20260826_014104",
+   "kind": "lgb",
+   "trained_at": "2026-08-26T02:42:18.341565+08:00",
+   "train_end_date": "2026-07-27",
+   "status": "active",
+   "regime": null
+  },
+  {
+   "model_version": "lgb_20260825_214717_bear",
+   "kind": "lgb",
+   "trained_at": "2026-08-25T23:08:20.105254+08:00",
+   "train_end_date": "2026-07-22",
+   "status": "active",
+   "regime": "bear"
+  },
+  {
+   "model_version": "lgb_20260825_214717_bull",
+   "kind": "lgb",
+   "trained_at": "2026-08-25T23:04:55.540517+08:00",
+   "train_end_date": "2026-07-01",
+   "status": "active",
+   "regime": "bull"
+  },
+  {
+   "model_version": "lgb_20260825_214717",
+   "kind": "lgb",
+   "trained_at": "2026-08-25T22:59:24.680763+08:00",
+   "train_end_date": "2026-07-27",
+   "status": "active",
+   "regime": null
+  }
+ ],
+ "model_count": [
+  {
+   "kind": "lgb",
+   "n": 42
+  }
+ ],
+ "st_mismatch": {
+  "name_st_flag_not_set": 0,
+  "flag_set_name_not": 0,
+  "tui": 0
+ },
+ "bse_limits": {
+  "n": 258413,
+  "null_lu": 1221
+ },
+ "news_span": {
+  "n": 12075,
+  "mn": "2026-03-20T20:19:13",
+  "mx": "2026-09-29T19:04:30"
+ },
+ "verdict_span": {
+  "n": 3967,
+  "mn": "2026-07-31T10:05:00",
+  "mx": "2026-09-28T14:00:17.462367+08:00"
+ },
+ "llm_cost": [
+  {
+   "date": "2026-09-28",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 120046,
+   "completion_tokens": 193370,
+   "cost_rmb": 1.7870519999999996,
+   "calls": 173
+  },
+  {
+   "date": "2026-09-24",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 197548,
+   "completion_tokens": 292580,
+   "cost_rmb": 2.7357359999999997,
+   "calls": 276
+  },
+  {
+   "date": "2026-09-22",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 365596,
+   "completion_tokens": 524023,
+   "cost_rmb": 4.923375999999996,
+   "calls": 496
+  },
+  {
+   "date": "2026-09-21",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 199257,
+   "completion_tokens": 286675,
+   "cost_rmb": 2.6919139999999984,
+   "calls": 279
+  },
+  {
+   "date": "2026-09-18",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 43828,
+   "completion_tokens": 66222,
+   "cost_rmb": 0.6174319999999998,
+   "calls": 68
+  },
+  {
+   "date": "2026-09-17",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 231863,
+   "completion_tokens": 358179,
+   "cost_rmb": 3.329158000000002,
+   "calls": 322
+  },
+  {
+   "date": "2026-09-16",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 87636,
+   "completion_tokens": 137187,
+   "cost_rmb": 1.2727680000000001,
+   "calls": 128
+  },
+  {
+   "date": "2026-09-15",
+   "model": "deepseek-v4-flash",
+   "prompt_tokens": 132667,
+   "completion_tokens": 199295,
+   "cost_rmb": 1.8596939999999993,
+   "calls": 187
+  }
+ ],
+ "app_state": [
+  {
+   "k": "paused",
+   "v": "0"
+  },
+  {
+   "k": "paper_last_settle",
+   "v": "2026-09-30"
+  },
+  {
+   "k": "regime",
+   "v": "2026-09-30|neutral"
+  }
+ ]
+}

@@ -4,6 +4,15 @@
 最近 20% 数据只用于早停选树数、从未参与训练）。修复后：选择模型确定
 best_iteration → 固定树数在 train+valid 全窗口重训 → 注册回灌模型；
 metrics 沿用选择模型的验证集口径（诚实 OOS）并标记 refit=true。
+
+P0-2/P0-5/P0-6/P1-1（2026-10-22）新增覆盖：
+- 三段切分 train/valid/test：注册 metrics 里有 held-out 的 ic_test/icir_test/
+  test_days，且回灌训练只含 train+valid（train_end_date < 最后交易日 = test 不可见）；
+- 模型注册记录标签定义（target_col/label_h/label_industry_neutral/fit_labels/
+  median_group）与分轨 profile；注册新模型会把同轨道旧模型置 retired；
+- 质量门 min_auc / min_best_iteration 接上真实消费（不再是死配置）；
+- 分轨训练 run_training(profile=..., boards=...) 与 model_version 后缀；
+- load_valuation_many 新增 start/end 时间窗口（向后兼容）。
 """
 
 from __future__ import annotations
@@ -75,6 +84,8 @@ def _cfg(tmp_path) -> dict:
             "engine": "lightgbm", "use_ranker": False, "cv_folds": 2,
             "ensemble": [], "auto_ensemble_k": 1,
             "refit_full": True,
+            # P1-1：质量门真实消费（此前是死配置）
+            "min_auc": 0.50, "min_best_iteration": 1,
             "tune": {"enabled": False},
             "lgb_params": {
                 "n_estimators": 200, "learning_rate": 0.1, "num_leaves": 15,
@@ -100,9 +111,41 @@ def test_run_training_refits_on_full_window(train_store, tmp_path):
     row = train_store.query_one(
         "SELECT * FROM model_registry WHERE model_version=?", (ver,))
     assert row is not None and row["regime"] is None
+    # P0-3：ml.regime_models 默认 false → 只注册全量单模型（不再有三件套）
+    all_rows = train_store.query("SELECT model_version, regime FROM model_registry")
+    assert len(all_rows) == 1 and all_rows[0]["model_version"] == ver
+    # P0-5：默认轨道 profile=None + 新注册模型 active
+    assert row["profile"] is None
+    assert row["status"] in (None, "active")
     m = json.loads(row["metrics_json"])
     assert m.get("refit") is True
     assert int(m.get("refit_n_estimators") or 0) >= 1
+    # P0-2：回灌训练只含 train+valid——最后一段（test）不参与训练
+    assert m.get("refit_excludes_test") is True
+    assert row["train_end_date"] < _DATES[-1]
+
+    # P0-2：诚实样本外指标（held-out test 段只报一次）
+    assert m.get("eval_protocol") == "terminal_holdout"
+    assert m.get("ic_test") is not None
+    assert m.get("icir_test") is not None
+    assert int(m.get("test_days") or 0) >= 1
+    # 选择集指标仍在（口径不同：被早停选择过 → 乐观值）
+    assert m.get("ic_valid") is not None and m.get("ic_days") is not None
+    cv = m.get("cv") or {}
+    assert cv.get("eval_protocol") == "nested_cv"
+    assert cv.get("ic_mean") is not None          # 乐观值（保留与历史可比）
+    assert cv.get("ic_test_mean") is not None      # 诚实样本外
+    assert "选择后乐观值" in str(cv.get("note") or "")
+
+    # P0-5：标签定义写进注册 metrics（08-26 口径切换可追溯）
+    assert m.get("target_col") == "ret_fwd_excess"
+    assert m.get("label_h") == 5
+    assert m.get("label_industry_neutral") is False
+    assert m.get("fit_labels") == "continuous"
+    assert "median_group" in m and m["median_group"] is None
+    # P1-2：AUC 的 y 换成与训练目标同源的 y_buy_q
+    assert m.get("auc_label_col") == "y_buy_q"
+    assert m.get("auc_y_buy") is not None
 
     # 回灌模型 train_end 落在验证段（80% 边界之后），不再是滞后一年的选择模型
     dates = _DATES
@@ -141,3 +184,231 @@ def test_train_fixed_trees_without_early_stop(tmp_path):
     assert payload["model"].n_estimators == 7
     # 无早停时 best_iteration_ 为 0/None（非正数）——不影响回灌逻辑
     assert not art.metrics.get("best_iteration")
+
+
+# ---------------- P1-1：质量门接上真实消费 ----------------
+
+def test_quality_gate_min_auc_and_min_best_iteration():
+    from aiq.pipeline.train import _quality_gate
+
+    cfg = {"ml": {"min_auc": 0.50, "min_best_iteration": 2}}
+    assert _quality_gate({"auc_y_buy": 0.55, "best_iteration": 5}, cfg) is None
+    low_auc = _quality_gate({"auc_y_buy": 0.45, "best_iteration": 5}, cfg)
+    assert low_auc and "min_auc" in low_auc
+    low_it = _quality_gate({"auc_y_buy": 0.55, "best_iteration": 1}, cfg)
+    assert low_it and "min_best_iteration" in low_it
+    # 指标不可得（无标签列 / 无早停）→ 不拦
+    assert _quality_gate({"auc_y_buy": None, "best_iteration": 5}, cfg) is None
+    assert _quality_gate({"auc_y_buy": 0.55}, cfg) is None
+    # cfg 未配置时取 schema 默认：min_auc=0.50 / min_best_iteration=1
+    assert _quality_gate({"auc_y_buy": 0.49}, {}) is not None
+    assert _quality_gate({"auc_y_buy": 0.51}, {}) is None
+
+
+# ---------------- P0-5：分轨注册 / 退役 / profile 过滤 ----------------
+
+def _reg(store: SqliteStore, version: str, trained_at: str = "2025-01-01T00:00:00",
+         **kw) -> None:
+    store.register_model({
+        "model_version": version, "kind": "lgb", "path": "",
+        "trained_at": trained_at, "params_json": "{}", "metrics_json": "{}",
+        "train_end_date": "2025-01-01", **kw,
+    })
+
+
+def _status(store: SqliteStore, version: str) -> str | None:
+    row = store.query_one(
+        "SELECT status FROM model_registry WHERE model_version=?", (version,))
+    return row["status"] if row else None
+
+
+def test_register_model_retires_same_track_and_profile_filters(store):
+    _reg(store, "full_v1", regime=None, profile=None)
+    _reg(store, "star_v1", regime=None, profile="star")
+    # 不同轨道（profile）互不退役
+    assert _status(store, "full_v1") in (None, "active")
+    assert _status(store, "star_v1") in (None, "active")
+
+    # 同 kind+regime+profile 再注册 → 旧模型 retired（旧实现从不置 retired）
+    _reg(store, "full_v2", trained_at="2025-02-01T00:00:00", regime=None, profile=None)
+    assert _status(store, "full_v1") == "retired"
+    assert _status(store, "star_v1") in (None, "active")
+
+    # latest_model：不传 profile = 旧调用兼容（跨轨道取最新全量模型）
+    assert store.latest_model("lgb")["model_version"] == "full_v2"
+    assert store.latest_model("lgb", profile="star")["model_version"] == "star_v1"
+    assert store.latest_model("lgb", profile="unknown") is None
+    # models_timeline 默认过滤 retired；回放场景可显式 include_retired=True
+    assert [r["model_version"] for r in store.models_timeline("lgb")] == \
+        ["star_v1", "full_v2"]
+    assert [r["model_version"] for r in
+            store.models_timeline("lgb", include_retired=True)] == \
+        ["full_v1", "star_v1", "full_v2"]
+
+    # regime 桶独立退役：bull 桶的注册不影响全量轨道
+    _reg(store, "bull_v1", trained_at="2025-03-01T00:00:00", regime="bull", profile=None)
+    _reg(store, "bear_v1", trained_at="2025-03-02T00:00:00", regime="bear", profile=None)
+    assert store.latest_model("lgb", regime="bull")["model_version"] == "bull_v1"
+    _reg(store, "bull_v2", trained_at="2025-04-01T00:00:00", regime="bull", profile=None)
+    assert _status(store, "bull_v1") == "retired"
+    assert store.latest_model("lgb", regime="bull")["model_version"] == "bull_v2"
+    assert _status(store, "full_v2") in (None, "active")
+
+
+def test_gen_model_version_profile_suffix():
+    from aiq.ml import registry
+    v0 = registry.gen_model_version()
+    assert v0.startswith("lgb_") and not v0.endswith("_star")
+    v1 = registry.gen_model_version("star")
+    assert v1.startswith("lgb_") and v1.endswith("_star")
+
+
+def test_run_training_profile_track(train_store, tmp_path):
+    """P0-6：profile 只做注册标记（列 + 版本后缀），不 import aiq.profiles。"""
+    from aiq.pipeline.train import run_training
+    ver = run_training(_cfg(tmp_path), profile="star", boards=["600"])
+    assert ver.endswith("_star") and ver.startswith("lgb_")
+    row = train_store.query_one(
+        "SELECT * FROM model_registry WHERE model_version=?", (ver,))
+    assert row is not None
+    assert row["profile"] == "star"
+    assert train_store.latest_model("lgb", profile="star")["model_version"] == ver
+    # boards 与实际股票池不匹配 → 明确报错（不静默训全市场）
+    with pytest.raises(RuntimeError, match="boards"):
+        run_training(_cfg(tmp_path), boards=["688"])
+
+
+# ---------------- 分轨训练：并集算特征 + 全市场 population（审计 B P0-2） ----------------
+
+def _mixed_bars() -> dict[str, pd.DataFrame]:
+    """4 只科创板（688）+ 4 只沪主板（600）× 260 日，正弦路径。"""
+    out: dict[str, pd.DataFrame] = {}
+    rng = np.random.default_rng(17)
+    for i, sym in enumerate(["688001", "688002", "688003", "688004",
+                             "600519", "600520", "600521", "600522"]):
+        period = 9 + i
+        rets = 0.03 * np.sin(2 * np.pi * np.arange(len(_DATES)) / period + i) \
+            + rng.normal(0, 0.002, len(_DATES))
+        price = 20 * np.cumprod(1 + rets)
+        out[sym] = pd.DataFrame({
+            "symbol": sym, "trade_date": _DATES,
+            "open": price * 0.999, "high": price * 1.01, "low": price * 0.99,
+            "close": price, "volume": rng.uniform(1e6, 5e6, len(_DATES)),
+            "amount": None,
+            "limit_up": price * 1.1, "limit_down": price * 0.9, "suspended": 0,
+        })
+    idx_ret = 0.004 * np.sin(2 * np.pi * np.arange(len(_DATES)) / 30)
+    idx = 4000 * np.cumprod(1 + idx_ret)
+    out["000300"] = pd.DataFrame({
+        "symbol": "000300", "trade_date": _DATES,
+        "open": idx * 0.999, "high": idx * 1.005, "low": idx * 0.995,
+        "close": idx, "volume": 1e9, "amount": None,
+        "limit_up": None, "limit_down": None, "suspended": 0,
+    })
+    return out
+
+
+def test_boards_training_uses_union_features_and_full_market_population(tmp_path,
+                                                                       monkeypatch):
+    """分轨训练：特征在**并集**上算（缓存键只有 data_version，不能按轨各算一份），
+    行业/市场状态 builder 吃全市场 population，训前才按轨过滤样本。"""
+    from aiq.ml import lgb_model as lm
+    from aiq.ml.lgb_model import ModelArtifact
+    import aiq.features.pipeline as fp
+    import aiq.pipeline.train as T
+
+    # 必须与 _cfg() 的 paths.db_file 一致（"test.db"）：run_training 内部会按
+    # cfg 自己打开 DB，用别的文件名会让它读到空库 → "库内无日线数据"。
+    store = SqliteStore(tmp_path / "test.db")
+    bars = _mixed_bars()
+    for df in bars.values():
+        store.upsert_bars(df.to_dict("records"), DATA_VERSION)
+    all_syms = {s for s in bars if s != "000300"}
+    for sym in all_syms:
+        store.execute(
+            "INSERT INTO instrument(symbol, name, board, is_st, status) "
+            "VALUES(?,?,?,?,?)", (sym, f"股{sym}", sym[:3], 0, "active"))
+
+    captured: dict = {}
+    real_mom, real_state, real_mkt = (fp.build_industry_momentum,
+                                      fp.build_industry_state, fp.build_market_state)
+    real_labels = T.make_labels
+
+    def _mom(bars_arg, industry_map=None, **kw):
+        captured.setdefault("mom", set(bars_arg))
+        return {}
+
+    def _state(bars_arg, industry_map=None, *a, **kw):
+        captured.setdefault("state", set(bars_arg))
+        return {}
+
+    def _mkt(index_bars=None, bars_by_symbol=None, **kw):
+        captured.setdefault("mkt", set(bars_by_symbol or {}))
+        return {}
+
+    def _labels(features, bars_arg, *a, **kw):
+        captured.setdefault("label_syms", set(features["symbol"].astype(str)))
+        return real_labels(features, bars_arg, *a, **kw)
+
+    def _fake_train(tr, va, params, model_version, model_dir, **kw):
+        captured.setdefault("train_syms", set(tr["symbol"].astype(str)))
+        return ModelArtifact(model_version=model_version, path="", metrics={
+            "ic_valid": 0.10, "icir_valid": 1.0, "ic_days": 10,
+            "degenerate": False, "best_iteration": 5,
+            "auc_y_buy": None, "train_end_date": "2025-01-01",
+        })
+
+    monkeypatch.setattr(fp, "build_industry_momentum", _mom)
+    monkeypatch.setattr(fp, "build_industry_state", _state)
+    monkeypatch.setattr(fp, "build_market_state", _mkt)
+    monkeypatch.setattr(T, "make_labels", _labels)
+    monkeypatch.setattr(lm, "train", _fake_train)
+
+    cfg = _cfg(tmp_path)
+    ver = T.run_training(cfg, profile="star", boards=["688"])
+    assert ver.endswith("_star")
+
+    star = {s for s in all_syms if s.startswith("688")}
+    # ① 三处 builder 的 population = 全市场并集（含非本轨 600*），不是本轨
+    assert captured["mom"] == all_syms, captured.get("mom")
+    assert captured["state"] == all_syms
+    assert captured["mkt"] == all_syms
+    # ② 标签/训练样本只含本轨
+    assert captured["label_syms"] == star
+    assert captured["train_syms"] <= star and captured["train_syms"]
+    # ③ 注册到本轨（profile 列 + 版本后缀）
+    row = store.query_one("SELECT * FROM model_registry WHERE model_version=?", (ver,))
+    assert row is not None and row["profile"] == "star"
+
+
+def test_label_min_group_reader():
+    """ml.label_min_group 接线（profile 可覆盖：star=10 / main=5，默认 5）。"""
+    from aiq.pipeline.train import _label_min_group
+    assert _label_min_group({}) == 5
+    assert _label_min_group({"ml": {}}) == 5
+    assert _label_min_group({"ml": {"label_min_group": 10}}) == 10
+    assert _label_min_group({"ml": {"label_min_group": 0}}) == 5      # 非法值回退
+    assert _label_min_group({"ml": {"median_group_min_size": 7}}) == 7  # 旧键兼容
+
+
+# ---------------- 估值批量读取的时间窗口（E 报告 OOM 修复配套） ----------------
+
+def test_load_valuation_many_time_window(store):
+    rows = [{"symbol": s, "trade_date": d, "pe_ttm": 10.0, "pb_mrq": 1.0}
+            for s in ("600001", "600002")
+            for d in ("2025-01-02", "2025-01-03", "2025-01-06")]
+    store.upsert_valuation(rows, DATA_VERSION)
+
+    full = store.load_valuation_many(["600001", "600002"], DATA_VERSION)
+    assert sum(len(v) for v in full.values()) == 6          # 旧行为：无窗口全量
+
+    win = store.load_valuation_many(["600001", "600002"], DATA_VERSION,
+                                    start="2025-01-03", end="2025-01-06")
+    assert {r["trade_date"] for r in win["600001"]} == {"2025-01-03", "2025-01-06"}
+    assert {r["trade_date"] for r in win["600002"]} == {"2025-01-03", "2025-01-06"}
+
+    only_start = store.load_valuation_many(["600001"], DATA_VERSION, start="2025-01-06")
+    assert len(only_start["600001"]) == 1
+    only_end = store.load_valuation_many(["600001"], DATA_VERSION, end="2025-01-02")
+    assert len(only_end["600001"]) == 1
+    assert store.load_valuation_many([], DATA_VERSION) == {}

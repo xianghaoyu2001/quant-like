@@ -90,6 +90,18 @@ class MlConfig(BaseModel):
     min_bars: int = 100
     history_min_bars: int = 800             # 长历史门槛（RL 池/回放/评估统一）
     feature_workers: int = 0                # 特征并行进程数（0=串行；远程大内存启用）
+    # P（2026-10-22 审计 E P0-1）：估值/行业 PB 分位的取数窗口（年）。旧实现
+    # 无窗口一次拉 656 万行 ≈2GB，是 9-30 停摆的真因；3 年与全历史的
+    # f_ind_pb_pct 实测 max|diff|=0.0（语义无损），内存降 16.9×
+    valuation_window_years: int = 3
+    # P（2026-10-22 审计 B P1-9）：行业中性标签的组内最小样本数。组内不足时
+    # 回退该日中位数（否则去均值后恒为 0，二值化恒 False → 小行业全负例）
+    label_min_group: int = 5
+    # P（2026-10-22 审计 C）：牛熊分桶模型默认关闭。实测 bear 桶 IC 只建立在
+    # 13 个交易日、bull 桶 37 天（bull ICIR=2.24 不可信），且三件套共用混池
+    # 树数 361 而各自终端早停是 564/188/233（bull 部署复杂度 = 自身最优 1.92 倍）。
+    # 关闭后只训全量单模型，推理走 regime=None 回退（stages/ml.py 已有该路径）。
+    regime_models: bool = False
     lgb_params: LgbParams = Field(default_factory=LgbParams)
     cv_folds: int = 4
     tree_count_selection: Literal["walk_forward_median", "seed_median_terminal",
@@ -239,6 +251,9 @@ class BacktestConfig(BaseModel):
     # signals.rebalance_every_days 同源语义（单一事实来源）。
     rebalance_every: int = 0    # 每 N 交易日再平衡（0=取 ml.label_h）
     max_drop: int = 0           # 每期最多替换持仓数（0=不限；qlib TopkDropout）
+    # P（2026-10-22 审计 D §5）：绩效口径修复后新增的两个口径旋钮
+    warmup_days: int = 0        # 净值曲线热身期剔除天数（0=自动：以首个成交日为界）
+    min_annualize_days: int = 60  # 有效交易日少于此值不出年化/夏普（防小样本外推）
 
 
 class PaperConfig(BaseModel):
@@ -264,11 +279,46 @@ class ScheduleConfig(BaseModel):
     retrain_check: str = "sun 20:00"
     valuation_backfill: str = "sun 22:30"  # pe_ttm/ps_ttm 百度源每周自动回补
     snapshot_retention_days: int = 5      # 盘中快照保留（最近 N 天全量，更早聚合归档）
+    # P（2026-10-22 审计 E P0-2）：周期锁最大持有时长。超过即判僵尸锁并抢占
+    # （旧实现只判 PID 存活，生产 cycle.lock=40972 挂了 3 周仍在阻塞新周期）
+    cycle_lock_ttl_minutes: int = 45
 
 
 class LoggingConfig(BaseModel):
     level: str = "INFO"
     file: str = "logs/aiq.log"
+
+
+class ProfileConfig(BaseModel):
+    """板块双轨之一（2026-10-22）：配置文件里允许覆盖基础配置的分段。
+
+    只需声明 tracks 的最小信息（boards + label + account）；signals /
+    risk_rules / ml / llm / paper / push 段可选，覆盖后由
+    `aiq.profiles.profile_cfg` 深合并到基础配置上。
+    """
+    enabled: bool = True
+    label: str = ""
+    boards: list[str] = []
+    account_name: str = ""
+    initial_capital: float | None = None
+    signals: dict[str, Any] = {}
+    risk_rules: dict[str, Any] = {}
+    ml: dict[str, Any] = {}
+    llm: dict[str, Any] = {}
+    paper: dict[str, Any] = {}
+    push: dict[str, Any] = {}
+
+    @field_validator("boards")
+    @classmethod
+    def _boards(cls, v: list[str]) -> list[str]:
+        """代码前缀必须是 3 位数字字符串（6 位代码用前缀匹配）。"""
+        out = []
+        for b in v:
+            b = str(b)
+            if len(b) != 3 or not b.isdigit():
+                raise ValueError(f"profiles.*.boards 必须是 3 位数字前缀，收到 {b!r}")
+            out.append(b)
+        return out
 
 
 class AppConfig(BaseModel):
@@ -285,6 +335,8 @@ class AppConfig(BaseModel):
     push: PushConfig = Field(default_factory=PushConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    # 板块双轨（2026-10-22）：缺省为空 → 单轨兼容模式，行为与改造前一致
+    profiles: dict[str, ProfileConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _paths_abs(self) -> "AppConfig":

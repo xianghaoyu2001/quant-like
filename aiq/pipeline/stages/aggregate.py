@@ -18,6 +18,7 @@ import pandas as pd
 from aiq.backtest.broker import round_buy_qty
 from aiq.data.industry import load_industry_map
 from aiq.data.sqlite_store import SqliteStore
+from aiq.profiles import LEGACY, has_column
 from aiq.signals.decision import build_decision_chain
 from aiq.signals.regime import regime_params
 from aiq.signals.sizing import effective_sizing
@@ -30,6 +31,22 @@ from aiq.pipeline.stages._shared import CycleContext, Stage
 logger = logging.getLogger(__name__)
 
 
+def profile_holdings(store: SqliteStore, profile: str) -> set[str]:
+    """该轨当前持仓（板块双轨 2026-10-22）。
+
+    轨是按代码前缀互斥划分的，所以即使迁移未跑（无 profile 列）也能正确
+    过滤：legacy 轨不过滤，分轨按 `aiq.profiles` 的前缀归属判断。
+    """
+    rows = store.query("SELECT symbol FROM paper_position")
+    syms = {str(r["symbol"]).zfill(6) for r in rows}
+    if profile == LEGACY:
+        return syms
+    from aiq.config import load_config           # 延迟导入：避免 config 循环
+    cfg = load_config()
+    from aiq.profiles import profile_of_symbol
+    return {s for s in syms if profile_of_symbol(s, cfg) == profile}
+
+
 class AggregateStage(Stage):
     name = "聚合"
     fatal = True
@@ -38,7 +55,10 @@ class AggregateStage(Stage):
         # P（2026-08-09 同构重构）：决策链（regime/动量加成/combine/冷却/超跌/
         # 趋势/利空/LLM/空仓门/科创上限）单一来源 = aiq.signals.decision。
         # build_decision_chain——回放回测与实盘共享同一决策链（方法论修复）。
-        holdings_set = {p["symbol"] for p in ctx.store.query("SELECT symbol FROM paper_position")}
+        # P（2026-10-22 板块双轨）：持仓按轨过滤——子上下文的 universe/predictions
+        # 已只含本轨股票，持仓也必须同口径，否则另一轨的持仓会把候选全降级成
+        # "已持仓不加仓"（旧 `max_star_frac` 时代的隐性互相干扰）。
+        holdings_set = profile_holdings(ctx.store, ctx.profile)
         ctx.holdings = holdings_set
         ctx.recs, ctx.regime = build_decision_chain(
             ctx.cfg, ctx.predictions, ctx.features, ctx.news_scores,
@@ -63,7 +83,7 @@ class AggregateStage(Stage):
         except Exception:  # noqa: BLE001
             ind_map = None
         if rules_cfg.get("enabled", True):
-            meta = _holdings_meta(ctx.store, ctx.snapshot)
+            meta = _holdings_meta(ctx.store, ctx.snapshot, ctx.profile)
             bars_lookup = {}
             if ctx.view is not None:
                 try:
@@ -115,20 +135,37 @@ class AggregateStage(Stage):
         # 落库 signal / recommendation（dry_run 诊断路径跳过，见下）
         cycle_id = ctx.cycle_id
         now_iso = ctx.now.isoformat()
+        # 板块双轨：signal/recommendation 增加 profile 列（迁移后存在；旧库
+        # 无该列时自动退回原 SQL，保证单测与回滚可用）
+        _sig_pf = has_column(ctx.store, "signal")
+        _rec_pf = has_column(ctx.store, "recommendation")
         if not ctx.dry_run:
-            ctx.store.executemany(
-                "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, "
-                "final_score, action, confidence, is_candidate, raw_score, reasons) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                [(cycle_id, now_iso, r["symbol"],
-                  # P（2026-08-11 用户指出）：ml_score 落库存真实模型分——
-                  # 原存 combine 池内归一化分（池外全 0.5——面板显示无区分度，
-                  # 用户误判"高分没进 LLM"）；真实分在 raw_score（全市场有值）
-                  r.get("raw_score", r.get("ml_score")), r.get("news_score"),
-                  r["final_score"], r["action"], r.get("confidence"),
-                  int(bool(r.get("is_candidate"))), r.get("raw_score"),
-                  "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None)
-                 for r in recs])
+            if _sig_pf:
+                ctx.store.executemany(
+                    "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, "
+                    "final_score, action, confidence, is_candidate, raw_score, reasons, profile) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [(cycle_id, now_iso, r["symbol"],
+                      r.get("raw_score", r.get("ml_score")), r.get("news_score"),
+                      r["final_score"], r["action"], r.get("confidence"),
+                      int(bool(r.get("is_candidate"))), r.get("raw_score"),
+                      "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None,
+                      ctx.profile)
+                     for r in recs])
+            else:
+                ctx.store.executemany(
+                    "INSERT INTO signal(cycle_id, ts, symbol, ml_score, news_score, "
+                    "final_score, action, confidence, is_candidate, raw_score, reasons) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    [(cycle_id, now_iso, r["symbol"],
+                      # P（2026-08-11 用户指出）：ml_score 落库存真实模型分——
+                      # 原存 combine 池内归一化分（池外全 0.5——面板显示无区分度，
+                      # 用户误判"高分没进 LLM"）；真实分在 raw_score（全市场有值）
+                      r.get("raw_score", r.get("ml_score")), r.get("news_score"),
+                      r["final_score"], r["action"], r.get("confidence"),
+                      int(bool(r.get("is_candidate"))), r.get("raw_score"),
+                      "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None)
+                     for r in recs])
         active_recs = [r for r in recs if r["action"] in ("buy", "sell")]
         ctx.active_recs = active_recs
         ctx.n_recs = len(active_recs)
@@ -167,18 +204,32 @@ class AggregateStage(Stage):
             # 诊断干扰实盘决策。signal 表同理跳过。
             if ctx.dry_run:
                 continue
-            ctx.store.execute(
-                "INSERT INTO recommendation(cycle_id, ts, symbol, action, ref_price, target_qty, "
-                "confidence, reasons_json, pushed_flag) VALUES(?,?,?,?,?,?,?,?,0)",
-                (cycle_id, now_iso, r["symbol"], r["action"], price, tq,
-                 r.get("confidence"), json.dumps(r.get("reasons", []), ensure_ascii=False)))
+            if _rec_pf:
+                ctx.store.execute(
+                    "INSERT INTO recommendation(cycle_id, ts, symbol, action, ref_price, "
+                    "target_qty, confidence, reasons_json, pushed_flag, profile) "
+                    "VALUES(?,?,?,?,?,?,?,?,0,?)",
+                    (cycle_id, now_iso, r["symbol"], r["action"], price, tq,
+                     r.get("confidence"),
+                     json.dumps(r.get("reasons", []), ensure_ascii=False), ctx.profile))
+            else:
+                ctx.store.execute(
+                    "INSERT INTO recommendation(cycle_id, ts, symbol, action, ref_price, target_qty, "
+                    "confidence, reasons_json, pushed_flag) VALUES(?,?,?,?,?,?,?,?,0)",
+                    (cycle_id, now_iso, r["symbol"], r["action"], price, tq,
+                     r.get("confidence"), json.dumps(r.get("reasons", []), ensure_ascii=False)))
 
 
-def _holdings_meta(store: SqliteStore, snapshot: pd.DataFrame | None) -> dict[str, dict]:
-    """持仓元信息（buy_date/avg_cost/last_price/peak_price）供风险规则使用。"""
+def _holdings_meta(store: SqliteStore, snapshot: pd.DataFrame | None,
+                   profile: str = LEGACY) -> dict[str, dict]:
+    """持仓元信息（buy_date/avg_cost/last_price/peak_price）供风险规则使用。
+
+    板块双轨：只返回本轨持仓（风控的行业占比/持仓数上限都按轨单独计算）。
+    """
     meta: dict[str, dict] = {}
     rows = store.query("SELECT symbol, qty, avg_cost, buy_date, peak_price, last_price "
                        "FROM paper_position")
+    _mine = profile_holdings(store, profile) if profile != LEGACY else None
     px: dict[str, float] = {}
     if snapshot is not None and not snapshot.empty:
         for _, r in snapshot.iterrows():
@@ -188,6 +239,8 @@ def _holdings_meta(store: SqliteStore, snapshot: pd.DataFrame | None) -> dict[st
                 continue
     for p in rows:
         sym = str(p["symbol"]).zfill(6)
+        if _mine is not None and sym not in _mine:
+            continue
         last = px.get(sym) or p.get("last_price") or p.get("avg_cost")
         meta[sym] = {"buy_date": p.get("buy_date"), "avg_cost": p.get("avg_cost"),
                      "last_price": last, "peak_price": p.get("peak_price") or last,

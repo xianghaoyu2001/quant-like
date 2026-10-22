@@ -17,39 +17,96 @@ class PaperSnapshot:
     positions: list[dict]
 
 
+def _column_exists(store: SqliteStore, table: str, column: str) -> bool:
+    """表是否有某列（分轨迁移前的旧库没有 profile 列——据此优雅降级）。
+
+    注意：`SqliteStore.query` 返回 **dict 列表**，必须按列名取值（`r[1]` 会
+    抛 KeyError 被吞掉 → 永远判 False → 分账本静默退化，2026-10-23 实测踩到）。
+    """
+    try:
+        for r in store.query(f'PRAGMA table_info("{table}")'):
+            try:
+                name = r["name"]
+            except (KeyError, TypeError, IndexError):
+                name = r[1]
+            if name == column:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class PaperAccount:
-    def __init__(self, store: SqliteStore, cfg: dict):
+    def __init__(self, store: SqliteStore, cfg: dict, profile: str = "legacy"):
         self.store = store
-        self.name = cfg["paper"]["account_name"]
+        # 板块双轨（2026-10-22）：每个轨一个独立虚拟账户。profile 缺省 "legacy"
+        # → 与改造前完全一致（单账户、旧 app_state 键名），保证可回滚。
+        self.profile = str(profile or "legacy")
+        self._labeled = self.profile != "legacy"
+        # 账户名直接取配置：profiles.<track>.account_name 已由 profile_cfg 合并进
+        # paper.account_name（"模拟盘-科创" / "模拟盘-主板"）。此处不再追加轨道
+        # 标签——早期实现会生成 "模拟盘-科创-科创板" 这种双重后缀。
+        self.name = cfg["paper"].get("account_name") or "模拟盘"
         self.broker = BrokerAccount(BrokerConfig(**{k: cfg["backtest"][k] for k in
                                                     ("commission_rate", "min_commission",
                                                      "stamp_tax_rate", "transfer_fee_rate",
                                                      "slippage")},
                                                   initial_capital=cfg["paper"]["initial_capital"]))
+        self._has_profile_col = _column_exists(store, "paper_account", "profile")
         self._load()
 
+    # ---- 双轨辅助 ----
+    def _state_key(self, base: str) -> str:
+        """app_state 键名：legacy 用旧键，分轨加后缀（互不覆盖）。"""
+        return base if not self._labeled else f"{base}:{self.profile}"
+
+    def _pos_where(self) -> tuple[str, tuple]:
+        return ("WHERE profile=?", (self.profile,)) if self._has_profile_col else ("", ())
+
     def _load(self) -> None:
-        row = self.store.query_one("SELECT * FROM paper_account WHERE id=1")
+        row = None
+        if self._has_profile_col:
+            row = self.store.query_one(
+                "SELECT * FROM paper_account WHERE profile=?", (self.profile,))
+        if row is None:
+            row = self.store.query_one("SELECT * FROM paper_account WHERE id=1")
+        if row and self._has_profile_col and row.get("profile") not in (None, self.profile):
+            row = None   # 列存在但该轨还没有账户 → 走初始化分支
         if row:
             self.broker.cash = float(row["cash"])
-            for p in self.store.query("SELECT * FROM paper_position"):
+            where, params = self._pos_where()
+            for p in self.store.query(f"SELECT * FROM paper_position {where}", params):
                 self.broker.positions[p["symbol"]] = Position(
                     symbol=p["symbol"], qty=int(p["qty"]), available_qty=int(p["available_qty"]),
                     avg_cost=float(p["avg_cost"]), realized_pnl=float(p["realized_pnl"]))
         else:
-            self.store.execute(
-                "INSERT INTO paper_account(id, name, cash, market_value, total_asset, updated_at) "
-                "VALUES(1,?,?,0,?,?)",
-                (self.name, self.broker.cash, self.broker.cash, now().isoformat()))
+            if self._has_profile_col:
+                self.store.execute(
+                    "INSERT INTO paper_account(profile, name, cash, market_value, "
+                    "total_asset, updated_at) VALUES(?,?,?,0,?,?)",
+                    (self.profile, self.name, self.broker.cash, self.broker.cash,
+                     now().isoformat()))
+            else:
+                self.store.execute(
+                    "INSERT INTO paper_account(id, name, cash, market_value, total_asset, updated_at) "
+                    "VALUES(1,?,?,0,?,?)",
+                    (self.name, self.broker.cash, self.broker.cash, now().isoformat()))
         self._last_settle_date = self._load_last_settle()
         self._pos_meta = {}
         # P（审计 PaperOrders F1）：从库恢复 last_price——旧实现置空后 _persist
         # 用 avg_cost 覆盖（每次构造 PaperAccount 都触发：cmd_paper/close_summary/
         # 调度器重启 → 面板浮动盈亏=0、风控止损 pnl_pct 恒 0 失明）
-        self._last_prices = {
-            p["symbol"]: float(p["last_price"])
-            for p in self.store.query("SELECT symbol, last_price FROM paper_position")
-            if p["last_price"] is not None}
+        if self._has_profile_col:
+            self._last_prices = {
+                p["symbol"]: float(p["last_price"])
+                for p in self.store.query(
+                    "SELECT symbol, last_price FROM paper_position "
+                    "WHERE profile=? AND last_price IS NOT NULL", (self.profile,))}
+        else:
+            self._last_prices = {
+                p["symbol"]: float(p["last_price"])
+                for p in self.store.query("SELECT symbol, last_price FROM paper_position")
+                if p["last_price"] is not None}
         self._load_pos_meta()
         self._persist_positions()
 

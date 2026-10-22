@@ -4,12 +4,15 @@
 1. effective_sizing：regime 覆盖 + 熊市宽度减半 + regime max_positions。
 2. 引擎 dict 信号路径：每只扁平 position_frac（候选稀疏日总敞口=候选数×pf，
    不再 pf×N 投满）、单只 max_frac 上限、当日 max_positions 档生效。
+3. （2026-10-22 审计 D）effective_sizing 的新增 overrides 参数：分轨/分板参数
+   注入，旧调用行为逐字不变。
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from aiq.signals.sizing import effective_sizing
 
@@ -36,6 +39,25 @@ def test_effective_sizing_bear_width_halving():
     assert effective_sizing(CFG, "bull", 0.10)["position_frac"] == 0.08
     # 熊市无宽度数据（快照缺失）→ 不减半（与实盘一致：breadth None 不触发）
     assert effective_sizing(CFG, "bear", None)["position_frac"] == 0.03
+
+
+def test_effective_sizing_overrides():
+    """overrides（分轨/分板参数注入）：优先于 regime 表，仍受熊市宽度减半约束。"""
+    # 旧调用（不传 / 传 None）行为逐字不变——向后兼容
+    base = {"position_frac": 0.05, "max_positions": 8, "max_frac": 0.15}
+    assert effective_sizing(CFG, "neutral", None) == base
+    assert effective_sizing(CFG, "neutral", None, overrides=None) == base
+    # 三个仓位键可注入
+    assert effective_sizing(CFG, "neutral", None,
+                            overrides={"position_frac": 0.0625,
+                                       "max_positions": 6, "max_frac": 0.12}) == {
+        "position_frac": 0.0625, "max_positions": 6, "max_frac": 0.12}
+    # 未知键与 None 值忽略（不污染既有语义）
+    assert effective_sizing(CFG, "neutral", None,
+                            overrides={"position_frac": None, "foo": 1}) == base
+    # 熊市宽度减半对"注入后"的 position_frac 依然生效（风控不被绕过）
+    ob = effective_sizing(CFG, "bear", 0.30, overrides={"position_frac": 0.04})
+    assert ob["position_frac"] == pytest.approx(0.02)
 
 
 def _mk_bars(syms, dates):

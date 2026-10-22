@@ -32,23 +32,59 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 
 
-def load_sentiment_by_date(store) -> dict[str, dict[str, dict]]:
+def _window_sql(col: str, start: str | None, end: str | None) -> tuple[str, tuple]:
+    """构造 (WHERE 子句, 参数) —— 供情绪三表按 as-of 窗口裁剪。"""
+    conds, params = [], []
+    if start:
+        conds.append(f"{col} >= ?")
+        params.append(str(start)[:10])
+    if end:
+        conds.append(f"{col} <= ?")
+        params.append(str(end)[:10])
+    return (("WHERE " + " AND ".join(conds)) if conds else "", tuple(params))
+
+
+def load_sentiment_by_date(store, start: str | None = None,
+                           end: str | None = None) -> dict[str, dict[str, dict]]:
     """从库读取情绪快照 → {date: {symbol: {f_xxx: value}}}。
 
     仅当日快照有数据（历史被东财封锁），故情绪特征只在快照日可用；
     未抓取到的日期返回空 dict（对应特征列保持 NaN，模型不依赖）。
+
+    ## 为什么必须带窗口（P0，2026-10-22 审计 B）
+
+    旧实现三张表全表读：`fund_flow_daily` 621 万行 ⟕ `daily_bar` 767 万行，
+    实测 **53.4 秒 / 峰值 +5.1 GB**（dict 3185MB + DataFrame 1907MB，
+    shape=(6222211, 11)）。这与交接文档里数次 OOM 的 `(6102205, 11)` 列数
+    精确吻合——是 9-15/9-16/9-24/9-30 停摆的**最大单笔内存**。
+
+    关键事实：`_add_sentiment` 按特征行的 date 精确对齐，而**实盘一个周期
+    的特征帧只有 asof 那一天**——只需读那一天附近的几行，完全不需要历史。
+    训练侧确实需要全历史（要与训练特征列对齐），因此 `start/end` 默认 None
+    （旧行为），由调用方按需裁剪。
     """
+    where_ff, p_ff = _window_sql("ff.trade_date", start, end)
+    where_zt, p_zt = _window_sql("trade_date", start, end)
+    where_lhb, p_lhb = _window_sql("trade_date", start, end)
+
+    def _q(sql: str, params: tuple):
+        """无参时按单参调用——兼容只实现 `query(sql)` 的最小 FakeStore（单测）。"""
+        return store.query(sql, params) if params else store.query(sql)
+
     try:
-        ff = store.query(
-            """SELECT ff.trade_date AS td, ff.symbol AS sym, ff.main_net AS mn,
-                      ff.super_large_net AS sln, ff.large_net AS ln,
-                      b.amount AS amt
-               FROM fund_flow_daily ff
-               LEFT JOIN daily_bar b
-                 ON b.trade_date = ff.trade_date AND b.symbol = ff.symbol""")
-        zt = store.query("SELECT trade_date, symbol, change_pct, first_limit_time, "
-                         "last_limit_time, open_times, limit_stat FROM limit_up_pool")
-        lhb = store.query("SELECT trade_date, symbol, net_buy, buy_amt, sell_amt FROM lhb_record")
+        ff = _q(
+            f"""SELECT ff.trade_date AS td, ff.symbol AS sym, ff.main_net AS mn,
+                       ff.super_large_net AS sln, ff.large_net AS ln,
+                       b.amount AS amt
+                FROM fund_flow_daily ff
+                LEFT JOIN daily_bar b
+                  ON b.trade_date = ff.trade_date AND b.symbol = ff.symbol
+                {where_ff}""", p_ff)
+        zt = _q("SELECT trade_date, symbol, change_pct, first_limit_time, "
+                f"last_limit_time, open_times, limit_stat FROM limit_up_pool "
+                f"{where_zt}", p_zt)
+        lhb = _q("SELECT trade_date, symbol, net_buy, buy_amt, sell_amt "
+                 f"FROM lhb_record {where_lhb}", p_lhb)
     except Exception as e:  # noqa: BLE001
         logger.warning("情绪快照读取失败: %s", e)
         return {}

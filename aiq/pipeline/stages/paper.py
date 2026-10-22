@@ -23,13 +23,16 @@ from aiq.pipeline.stages._shared import CycleContext, Stage
 logger = logging.getLogger(__name__)
 
 
-def _breaker_fired_today(store, today: str) -> bool:
+def _breaker_fired_today(store, today: str, profile: str = "legacy") -> bool:
     """组合熔断当日是否已触发（app_state 记录）——单日一次语义。
 
     减半是日级去风险动作，不是 30 分钟级；回撤未恢复时每周期再减半会把
     仓位磨到零，故当日首次触发后其余周期不再触发。
+
+    板块双轨：两轨各自持有各自的熔断标记（否则一轨熔断会把另一轨也锁死一天）。
     """
-    row = store.query_one("SELECT v FROM app_state WHERE k='circuit_breaker_date'")
+    key = "circuit_breaker_date" if profile == "legacy" else f"circuit_breaker_date:{profile}"
+    row = store.query_one("SELECT v FROM app_state WHERE k=?", (key,))
     return bool(row and row["v"] == today)
 
 
@@ -55,7 +58,10 @@ class PaperStage(Stage):
             return
         ctx.prog("模拟盘", 92, "模拟盘结算与成交")
         try:
-            paper = PaperAccount(ctx.store, ctx.cfg)
+            # P（2026-10-22 板块双轨）：每个轨一套独立虚拟账户（现金/持仓/权益
+            # /结算日/熔断标记全部隔离）。profile 由子上下文带入，legacy 单轨
+            # 模式与原行为一致。
+            paper = PaperAccount(ctx.store, ctx.cfg, profile=ctx.profile)
             # 组合熔断（D 配置）：峰值回撤超阈值 → 当日首次触发时组合减半仓
             # 单日一次（app_state 记录）——减半是日级去风险动作，不是 30 分钟级；
             # 防止回撤未恢复时每周期再减半把仓位磨到零。
@@ -74,11 +80,13 @@ class PaperStage(Stage):
             if _snap_total:
                 from aiq.signals.risk_rules import circuit_breaker_drawdown
                 _today = ctx.now.date().isoformat()
-                if (not _breaker_fired_today(ctx.store, _today)
+                if (not _breaker_fired_today(ctx.store, _today, ctx.profile)
                         and circuit_breaker_drawdown(ctx.store, ctx.cfg, _today, _snap_total)):
+                    _key = ("circuit_breaker_date" if ctx.profile == "legacy"
+                            else f"circuit_breaker_date:{ctx.profile}")
                     ctx.store.execute(
-                        "INSERT OR REPLACE INTO app_state(k,v) VALUES('circuit_breaker_date', ?)",
-                        (_today,))
+                        "INSERT OR REPLACE INTO app_state(k,v) VALUES(?, ?)",
+                        (_key, _today))
                     half_sells = []
                     for _sym, _pos in paper.broker.positions.items():
                         if _pos.qty <= 0:

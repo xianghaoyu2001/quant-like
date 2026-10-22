@@ -38,6 +38,38 @@ def _bars_from_store(store: SqliteStore, symbols: list[str], data_version: str,
     return out
 
 
+def _label_min_group(cfg: dict) -> int:
+    """二值化组内最小样本数（P0-1）：读 `ml.label_min_group`，回退旧键，默认 5。
+
+    profile 可按轨覆盖（科创板行业内股票少 → star=10 更保守；主板 main=5）：
+    组内样本 < 该值时该组回退"当日全市场中位数"（见 aiq/ml/labels.binary_median_label）。
+    """
+    ml = (cfg or {}).get("ml", {}) or {}
+    return int(ml.get("label_min_group", ml.get("median_group_min_size", 5)) or 5)
+
+
+def _split_valid_test(dates, h: int, valid_frac: float = 0.45) -> tuple[set, set]:
+    """把一段连续交易日切成 valid（早停/选树数）与 test（只报告）两段。
+
+    P0-2（2026-10-22）：旧实现把 CV 的 `te` 折直接当 valid 传给 lgb_model.train
+    ——同一份数据既做早停（选树数）、又报 ic_valid、又算 AUC、又拟合校准器，
+    早停集 = 报告集，报告 IC 系统性上偏（审计估计 +0.005~+0.015，恰好吃掉
+    "IC 0.118 vs 0.1224" 这类代际对比的分辨力）。
+
+    切法：前 ~45% 交易日做 valid（早停），后 ~55% 做 test（只报告），
+    边界各让出 h 个交易日（purge，对齐 label_h 前向窗口，防标签跨段泄漏）。
+    数据太少导致一侧为空时由调用方决定跳过该折（不静默退回"早停集=报告集"）。
+    """
+    d = sorted(str(x) for x in dates)
+    n = len(d)
+    if n < 3:
+        return set(d[:1]), set(d[1:])
+    cut = min(max(int(round(n * valid_frac)), 1), n - 2)
+    valid = set(d[:max(cut - h, 1)])
+    test = set(d[min(cut + h, n - 1):])
+    return valid, test
+
+
 def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           model_dir: Path, folds: int = 4,
                           categorical_feature: list[str] | None = None,
@@ -46,10 +78,16 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           use_ranker: bool = False,
                           fit_labels: str = "continuous",
                           engine: str = "lightgbm",
-                          industry_map: dict[str, str] | None = None) -> dict | None:
+                          industry_map: dict[str, str] | None = None,
+                          label_col: str = "y_buy",
+                          label_industry_neutral: bool | None = None) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
 
     不落盘模型文件（save_artifact=False）；结果供注册模型的 metrics 附加。
+
+    P0-2（2026-10-22）：每折的 `te` 再切 valid/test——valid 只做早停，test 只报
+    ic_test/icir_test。`ic_mean/icir_mean` 保留（= 各折 valid 均值），但在报告里
+    明确标注为"选择后乐观值"，与 `ic_test_mean/icir_test_mean`（诚实样本外）并列。
     """
     from aiq.ml.cv import PurgedGroupTimeSeriesSplit
     cv = PurgedGroupTimeSeriesSplit(n_splits=folds, purge=h, embargo=1)
@@ -59,31 +97,51 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
         if len(te) < 100:
             continue
         keys = ["date", "board"] if "board" in tr.columns else ["date"]
+        va_dates, test_dates = _split_valid_test(te["date"].unique(), h)
+        va = te[te["date"].isin(va_dates)]
+        tst = te[te["date"].isin(test_dates)]
+        if va.empty or tst.empty:
+            logger.warning("CV 折 %d valid/test 切分为空（te 交易日 %d），跳过该折",
+                           len(out), len(te["date"].unique()))
+            continue
         groups_tr = tr.sort_values(keys).groupby(keys).size().tolist()
-        groups_te = te.sort_values(keys).groupby(keys).size().tolist()
-        art = lgb_model.train(tr, te, dict(params), f"cv{len(out)}", model_dir,
+        groups_va = va.sort_values(keys).groupby(keys).size().tolist()
+        art = lgb_model.train(tr, va, dict(params), f"cv{len(out)}", model_dir,
                               use_ranker=use_ranker, groups_train=groups_tr,
-                              groups_valid=groups_te, rank_group_cols=keys,
+                              groups_valid=groups_va, rank_group_cols=keys,
                               save_artifact=False, categorical_feature=categorical_feature,
                               rank_target_col=rank_target_col, target_col=target_col,
                               fit_labels=fit_labels,
-                              n_seeds=1, engine=engine, industry_map=industry_map)
+                              n_seeds=1, engine=engine, industry_map=industry_map,
+                              test_df=tst, label_col=label_col, label_h=h,
+                              label_industry_neutral=label_industry_neutral)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
         # P（2026-08-07）：逐折释放该折切片（~840k 行 ≈ 0.8GB）——cv 阶段
-        # labeled 全量驻留 + 每折 tr/te + 双引擎 dataset 在 16GB 机器上叠加
+        # labeled 全量驻留 + 每折 tr/te/va/tst + 双引擎 dataset 在 16GB 机器上叠加
         # OOM（final3 崩在 vstack 1.13GB 分配，机器负载时临界）
-        del tr, te
+        del tr, te, va, tst
         import gc as _gc_cv
         _gc_cv.collect()
     if not out:
         return None
     aucs = [m["auc_y_buy"] for m in out if m.get("auc_y_buy") is not None]
+    _t = [m for m in out if m.get("ic_test") is not None]
     report = {
         "folds": len(out),
+        # 选择后乐观值：valid 同时用于早停选树数，IC 上偏（保留以与历史口径可比）
         "ic_mean": float(np.mean([m["ic_valid"] for m in out])),
         "icir_mean": float(np.mean([m.get("icir_valid") or 0.0 for m in out])),
         "auc_mean": float(np.mean(aucs)) if aucs else None,
+        # 诚实样本外：test 段不参与早停/校准，各折均值
+        "ic_test_mean": float(np.mean([m["ic_test"] for m in _t])) if _t else None,
+        "icir_test_mean": (float(np.mean([m.get("icir_test") or 0.0 for m in _t]))
+                           if _t else None),
+        "test_days_mean": (float(np.mean([m.get("test_days") or 0 for m in _t]))
+                           if _t else None),
+        "eval_protocol": "nested_cv",
+        "note": ("ic_mean/icir_mean 为选择后乐观值（valid 折用于早停选树数）；"
+                 "ic_test_mean/icir_test_mean 为诚实样本外（test 折不参与训练/早停/校准）"),
     }
     # 用 walk-forward 各折的稳健树数中位数做最终回灌的默认树数。
     # 终端 20% 窗口只用于诚实 OOS 评分，不再单独决定最终复杂度。
@@ -95,15 +153,52 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
     return report
 
 
+def _quality_gate(metrics: dict, cfg: dict) -> str | None:
+    """注册质量门（P1-1，2026-10-22：把 `ml.min_auc` / `ml.min_best_iteration`
+    这两个"全仓库无消费方"的死配置接上真实消费）。
+
+    - `min_auc`：用 `auc_y_buy`（y 由调用方传 y_buy_q——当日 ret_fwd 截面 top 20%，
+      与训练目标同源；旧实现 label_col=y_buy 是"绝对收益>3%"，含市场/行业 beta，
+      门槛对它无效）。AUC 算不出来（单类/无标签列）时不拦（无法判定）。
+    - `min_best_iteration`：用 `best_iteration`（早停树数）。无早停（固定树数
+      回灌）时该键缺失 → 不拦。
+
+    返回拒绝原因字符串；通过返回 None。默认值取自 cfg（config_schema 默认
+    min_auc=0.50 / min_best_iteration=1）。
+    """
+    ml = (cfg or {}).get("ml", {}) or {}
+    min_auc = float(ml.get("min_auc", 0.50))
+    min_best = int(ml.get("min_best_iteration", 1))
+    reasons = []
+    auc = metrics.get("auc_y_buy")
+    if auc is not None and float(auc) < min_auc:
+        reasons.append(f"auc_y_buy={float(auc):.4f} < min_auc={min_auc:.2f}")
+    best_it = metrics.get("best_iteration")
+    if best_it is not None and int(best_it) < min_best:
+        reasons.append(f"best_iteration={int(best_it)} < min_best_iteration={min_best}")
+    return "；".join(reasons) if reasons else None
+
+
 def run_training(cfg: dict | None = None, start: str | None = None,
-                 end: str | None = None) -> str:
-    """执行训练，返回 model_version。"""
+                 end: str | None = None, profile: str | None = None,
+                 boards: list[str] | None = None) -> str:
+    """执行训练，返回 model_version。
+
+    P0-6（2026-10-22，分轨模型注册）：
+    - `profile`：轨道标识（如 "star"）——**只用于注册标记**（model_registry.profile
+      + model_version 后缀），不引入任何 `aiq.profiles` 依赖（该模块由另一任务
+      创建，import 会造成循环依赖/启动顺序耦合）。
+    - `boards`：股票池前缀过滤（`symbol[:3] in boards`，如 ["688","689"] 训科创板
+      轨）。非空时训练股票池只保留这些板块前缀。
+    """
     from aiq.common.task_lock import exclusive
-    return _run_training_impl(cfg, start, end)
+    return _run_training_impl(cfg, start, end, profile, boards)
 
 
 @exclusive("train")
-def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> str:
+def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
+                       profile: str | None = None,
+                       boards: list[str] | None = None) -> str:
     """执行训练，返回 model_version。"""
     from aiq.pipeline.progress import write_progress as _wp
     cfg = cfg or load_config()
@@ -133,13 +228,38 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
             logger.warning("代码表获取失败: %s", e)
     if not symbols:
         raise RuntimeError("无股票池，请先运行 init/抓取脚本")
-    logger.info("训练股票池 %d 只，窗口 %s ~ %s", len(symbols), start, end)
+    # P0（2026-10-22，分轨训练缓存串味）：**特征始终在并集上算，训前再按轨过滤**。
+    # 根因：feature_cache_path 只键到 data_version（不含 profile/boards），而
+    # compute_features_cached 的输入原本是本轨 bars_by_symbol → 先训 star 写出
+    # 只含 534 只的缓存，再训 main 时命中同一缓存 → main 在 star 的特征表上训练，
+    # 且没有任何报错。修法：并集算特征（两轨共用一份缓存，只建一次）；下游
+    # make_labels/训练只用本轨样本。特征逐股 + 全市场聚合 population，本就与轨
+    # 无关（aiq/profiles 设计前提），因此并集口径不改变本轨特征值。
+    symbols_all = [str(s) for s in symbols]
+    symbols_track = list(symbols_all)          # 本轨（无 boards 时 = 全部）
+    # P0-6（2026-10-22 分轨训练）：boards 非空时**训练样本**只保留这些前缀的
+    # symbol（688/689=科创板，300/301/302=创业板，其余=主板）。
+    if boards:
+        _boards = tuple(str(b) for b in boards)
+        symbols_track = [s for s in symbols_all if s[:3] in _boards]
+        logger.info("分轨训练 boards=%s：训练样本池 %d → %d 只"
+                    "（特征仍在 %d 只并集上算，缓存两轨共用）",
+                    list(_boards), len(symbols_all), len(symbols_track),
+                    len(symbols_all))
+        if not symbols_track:
+            raise RuntimeError(f"boards={list(_boards)} 过滤后股票池为空")
+    _track_set = set(symbols_track)
+    logger.info("训练股票池 %d 只（并集 %d 只），窗口 %s ~ %s",
+                len(symbols_track), len(symbols_all), start, end)
 
-    bars_by_symbol = _bars_from_store(store, symbols, dv)
+    bars_by_symbol = _bars_from_store(store, symbols_all, dv)
     if not bars_by_symbol:
         raise RuntimeError("库内无日线数据，请先 scripts/fetch_daily.py 补数")
-    logger.info("有日线的股票 %d 只", len(bars_by_symbol))
-    prog("数据", 15, f"行情加载完成（{len(bars_by_symbol)} 只）")
+    # 本轨 bars（只给 make_labels 算前向收益）；并集 bars 保留给行业/市场状态 builder
+    track_bars = ({s: b for s, b in bars_by_symbol.items() if s in _track_set}
+                  if boards else bars_by_symbol)
+    logger.info("有日线的股票 %d 只（本轨 %d 只）", len(bars_by_symbol), len(track_bars))
+    prog("数据", 15, f"行情加载完成（并集 {len(bars_by_symbol)} 只 / 本轨 {len(track_bars)} 只）")
 
     fund_by_symbol: dict[str, pd.DataFrame] = {}
     for sym in bars_by_symbol:
@@ -161,20 +281,34 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     from aiq.data.industry import load_industry_map
     industry_map = load_industry_map(store)
     # 情绪快照（P1-10）：历史回填后训练特征含情绪列，与实盘列集一致
+    # P（2026-10-22，E 报告 §6 OOM/耗时）：全表加载一次即可（单次 ≈53s / +5GB 量级），
+    # 旧实现 build_market_state 与 compute_features_cached 各调一次 = 双倍成本。
     from aiq.features.pipeline import load_sentiment_by_date
+    sentiment_by_date = load_sentiment_by_date(store)
     # 特征增量缓存（P：全历史原始特征 + 每日增量追加；情绪/横截面读取时后处理，
     # 情绪回填无需删缓存；改特征代码自动失效（缓存键含 mtime））
     from aiq.features.pipeline import (build_market_state, compute_features_cached,
                                        feature_cache_path)
     cache_file = feature_cache_path(cfg["paths"]["data_dir"], dv)
+    # 审计 B P0-2：行业/市场状态类特征必须用**全市场** population（实盘同口径）。
+    # 并集算特征后 bars_by_symbol 本身就是全市场（active instrument 全量），
+    # 三处 builder 直接吃它——不再额外做 slim 重建（并集 bars 已在内存，
+    # 复制一份只会把峰值再抬数 GB）。
+    logger.info("特征 population：%d 只（全市场并集，与实盘 stages/features.py 同口径）",
+                len(bars_by_symbol))
     # P：市场状态表（牛熊 regime 特征；训练用全市场日线宽度，as-of）
     market_state = build_market_state(index_bars, bars_by_symbol=bars_by_symbol,
-                                      sentiment_by_date=load_sentiment_by_date(store))
+                                      sentiment_by_date=sentiment_by_date)
     # P（2026-08-13 补估值数据）：逐日估值（pe/pb/ps/换手率）接入特征——
     # fundamental 表 pe/pb 历史全 NULL，估值维度缺失；baostock 免费补。
+    # P（2026-10-22，E 报告 §6 OOM）：无窗口的 load_valuation_many 对全市场返回
+    # 656 万行，是生产 OOM 的直接原因——训练只用到 start 之后（+400 自然日回看，
+    # 覆盖估值 ffill/分位的前置窗口），故按窗口取数；end 之后的行也用不到。
     valuation_by_symbol: dict[str, pd.DataFrame] = {}
     try:
-        val_rows = store.load_valuation_many(list(bars_by_symbol.keys()), dv)
+        _val_start = (pd.Timestamp(start) - pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+        val_rows = store.load_valuation_many(list(bars_by_symbol.keys()), dv,
+                                             start=_val_start, end=end)
         for sym, rows in val_rows.items():
             if rows:
                 valuation_by_symbol[sym] = pd.DataFrame(rows)
@@ -184,8 +318,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 len(bars_by_symbol))
     # P：特征并行（ml.feature_workers>1 时进程池；本机 0=串行，远程大内存启用）
     _fw = int(cfg["ml"].get("feature_workers", 0) or 0)
-    # P（2026-08-21 M4 行业动量）：bars_by_symbol 即全市场 → 同口径构建，
-    # 与实盘 FeatureStage 的 store 全市场查询 population 一致
+    # P（2026-08-21 M4 行业动量）：审计 B P0-2——population 必须是全市场并集，
+    # 与实盘 FeatureStage 的 store 全市场查询同口径；分轨训练不得只用本轨 bars。
     from aiq.features.pipeline import build_industry_momentum
     ind_mom = build_industry_momentum(bars_by_symbol, industry_map)
     logger.info("行业动量字典: %d 个交易日", len(ind_mom))
@@ -215,7 +349,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     logger.info("行业状态字典: %d 个交易日", len(ind_state))
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
-                                       sentiment_by_date=load_sentiment_by_date(store),
+                                       sentiment_by_date=sentiment_by_date,
                                        market_state_by_date=market_state,
                                        valuation_by_symbol=valuation_by_symbol,
                                        industry_momentum_by_date=ind_mom,
@@ -226,11 +360,22 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 "命中" if Path(cache_file).exists() else "新建")
     if features.empty:
         raise RuntimeError("特征表为空")
+    # P0（2026-10-22，分轨训练缓存串味）：并集特征表只用于建缓存；**训练样本**
+    # 在这里按轨过滤（含标签窗口外的行也一并裁掉），之后 make_labels/切分/训练
+    # 全部只见本轨股票。
+    if boards:
+        _before = len(features)
+        features = features[features["symbol"].astype(str).isin(_track_set)]\
+            .reset_index(drop=True)
+        logger.info("按轨过滤训练样本：%d → %d 行（profile=%s）",
+                    _before, len(features), profile or "-")
+        if features.empty:
+            raise RuntimeError(f"按轨 {profile or boards} 过滤后特征表为空")
     prog("特征", 30, f"特征表 {len(features)} 行 x {len(lgb_model.feature_columns(features))} 列")
 
     bt = cfg["backtest"]
     cost_rate = 2 * bt["commission_rate"] + bt["stamp_tax_rate"] + 2 * bt["slippage"]
-    labeled = make_labels(features, bars_by_symbol, cfg["ml"]["label_h"],
+    labeled = make_labels(features, track_bars, cfg["ml"]["label_h"],
                           cfg["ml"]["label_threshold"], cost_rate=cost_rate)
     # P（2026-08-07 性能 + HuntPipeline 修复）：训练前释放特征大帧（5.9M×109
     # float32 ≈ 2.5GB）——训练峰值由分块 scaler + 后处理原地化控制后，features
@@ -333,17 +478,33 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     logger.info("带标签样本 %d 行（窗口 %s ~ %s）", len(labeled), start, end)
     prog("标签", 40, f"带标签样本 {len(labeled)} 行")
 
-    # 时序切分：前 80% 训练，后 20% 验证（边界 purge）
+    # P0-2（2026-10-22）：**三段切分 train / valid / test**。
+    # 旧实现只有 train(80%)/valid(20%)，且这份 valid 同时承担：早停选树数、
+    # 报 ic_valid、算 AUC、拟合校准器——"早停集 = 报告集"，报告 IC 系统性上偏。
+    # 新口径：valid 只做早停/树数选择/校准（"选择集"）；test 段不参与任何训练、
+    # 早停、校准，只在训练结束后预测一次，写 ic_test/icir_test/test_days。
+    # 比例 70/15/15（5 年窗口 ≈ valid/test 各 ~9 个月），边界各 purge h 日。
     h = cfg["ml"]["label_h"]
     dates = sorted(labeled["date"].unique())
-    cut = int(len(dates) * 0.8)
-    train_dates = set(dates[:max(cut - h, 1)])
-    valid_dates = set(dates[cut + h:])
+    _n_dates = len(dates)
+    _cut1 = max(int(_n_dates * 0.70), 1)
+    _cut2 = max(int(_n_dates * 0.85), _cut1 + 2)
+    train_dates = set(dates[:max(_cut1 - h, 1)])
+    valid_dates = set(dates[_cut1 + h:max(_cut2 - h, _cut1 + h + 1)])
+    test_dates = set(dates[_cut2 + h:])
     train_df = labeled[labeled["date"].isin(train_dates)]
     valid_df = labeled[labeled["date"].isin(valid_dates)]
+    test_df = labeled[labeled["date"].isin(test_dates)]
     if valid_df.empty or train_df.empty:
         raise RuntimeError("切分后训练/验证集为空")
-    prog("训练", 50, f"时序切分完成（训练 {len(train_df)} / 验证 {len(valid_df)} 行）")
+    if test_df.empty:
+        logger.warning("test 段为空（交易日 %d，窗口过短），ic_test 不可用", _n_dates)
+    prog("训练", 50, f"时序切分完成（训练 {len(train_df)} / 验证 {len(valid_df)} "
+                     f"/ 测试 {len(test_df)} 行）")
+    logger.info("三段切分：train %d 行(%d 日) / valid %d 行(%d 日) / test %d 行(%d 日)"
+                "——valid 只做早停选树数与校准，test 只报诚实样本外",
+                len(train_df), len(train_dates), len(valid_df), len(valid_dates),
+                len(test_df), len(test_dates))
 
     import json as _json
     params = dict(cfg["ml"]["lgb_params"])
@@ -367,13 +528,22 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
             logger.info("调参合并: %s", best)
         else:
             logger.warning("调参未产出参数，使用配置默认值")
-    model_version = registry.gen_model_version()
+    # P0-6（2026-10-22）：分轨模型版本号后缀 `_<profile>`（如 lgb_20261023_star）。
+    # profile 只用于注册标记，**不 import aiq.profiles**（该模块由另一任务创建，
+    # 避免循环依赖/启动顺序耦合）。
+    model_version = registry.gen_model_version(profile)
     model_dir = Path(cfg["paths"]["data_dir"]) / "models"
 
     # Purged 时序 walk-forward 评估（不落盘；结果附加到注册 metrics，P1-6）
     cat_cols = ["f_industry_code"] if "f_industry_code" in labeled.columns else None
     use_ranker = bool(cfg["ml"].get("use_ranker", False))
     fit_labels = str(cfg["ml"].get("fit_labels", "continuous"))
+    # 标签定义快照（写入注册 metrics，DB 层可追溯 08-26 口径切换，P0-5）
+    _label_ind_neutral = (_target_col == "ret_fwd_ind_neutral")
+    # P1-2（2026-10-22）：AUC 的 y 必须与训练目标同源——y_buy_q = 当日 ret_fwd
+    # 截面 top 20%（无牛熊基率漂移）；旧 label_col=y_buy（绝对收益>3%）含市场/
+    # 行业 beta，与行业中性目标不同源，min_auc 质量门对它无效。
+    _auc_label_col = "y_buy_q" if "y_buy_q" in labeled.columns else "y_buy"
     rank_tgt = "ret_fwd_risk_adj" if "ret_fwd_risk_adj" in labeled.columns else None
     # P（审查 P1 修复）：中性标签启用时 rank 目标与回归目标一致（原恒用
     # risk_adj——中性残差从未进入 LambdaRank 优化目标）
@@ -385,7 +555,9 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         target_col=_target_col, use_ranker=use_ranker,
         fit_labels=fit_labels,
         engine=str(cfg["ml"].get("engine", "auto")),
-        industry_map=industry_map)
+        industry_map=industry_map,
+        label_col=_auc_label_col,
+        label_industry_neutral=_label_ind_neutral)
     if cv_report:
         logger.info("Walk-forward %d 折: IC=%.3f ICIR=%.2f AUC=%s",
                     cv_report["folds"], cv_report["ic_mean"],
@@ -408,7 +580,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # P（2026-08-13 修复）：sort 键与 groupby 键统一用 group_cols——旧实现
     # sort_values(["date","board"]) 硬编码 board，当 board 列缺失时会 KeyError
     # （当前 make_labels 恒生成 board 所以未爆，但属隐患）
-    prog("训练", 70, "LightGBM 训练中（全量保底 + 牛熊增强）...")
+    prog("训练", 70, "LightGBM 训练中（三段切分：valid 早停 / test 只报告）...")
     # P（2026-08-13 分 regime 训练重构）：结构 = **全量单模型（保底） + 牛/熊专门模型（增强）**
     #   - 全量单模型（regime=NULL）：全样本训练，含 f_mkt_regime 特征（能感知市场状态）。
     #     neutral（震荡市）推理用它——震荡市样本少 + f_mkt_regime 剔除后数据同质，
@@ -417,14 +589,31 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     #     因子权重在牛熊市方向反转，单模型被迫折中；分桶后各学各的。
     # 注册顺序：全量 → bull → bear。推理侧：neutral 用全量，bull/bear 用专门。
     trained: list[str] = []
+    rejected: list[str] = []      # 质量门/退化拒绝原因（全拒时用于运维定位）
 
     def _register(v: str, art: ModelArtifact, regime: str | None,
                   skip_cv_note: bool = True) -> bool:
         if art.metrics.get("degenerate"):
             logger.warning("模型 %s 训练退化（IC=%.3f），放弃注册",
                            v, art.metrics.get("ic_valid") or 0.0)
+            rejected.append(f"{v}: degenerate(ic_valid="
+                            f"{art.metrics.get('ic_valid')})")
+            return False
+        # P1-1（2026-10-22）：质量门接上真实消费——旧实现 ml.min_auc /
+        # ml.min_best_iteration 全仓库无消费方（"看起来有门"比没有门更危险）。
+        _gate = _quality_gate(art.metrics, cfg)
+        if _gate:
+            logger.warning("模型 %s 未通过质量门（%s），拒绝注册", v, _gate)
+            rejected.append(f"{v}: {_gate}")
             return False
         metrics_json = dict(art.metrics)
+        # P0-5（2026-10-22）：标签定义必须进注册 metrics——否则 08-26 的
+        # ret_fwd_excess → ret_fwd_ind_neutral 口径切换在 DB 层不可追溯。
+        metrics_json.setdefault("target_col", _target_col)
+        metrics_json.setdefault("label_h", h)
+        metrics_json.setdefault("fit_labels", fit_labels_final)
+        metrics_json.setdefault("label_col", _auc_label_col)
+        metrics_json["label_industry_neutral"] = bool(_label_ind_neutral)
         if cv_report:
             metrics_json["cv"] = cv_report
         store.register_model({
@@ -434,11 +623,18 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
             "metrics_json": _json.dumps(metrics_json, ensure_ascii=False),
             "train_end_date": art.metrics.get("train_end_date", end),
             "regime": regime,
+            # P0-5/P0-6：分轨标记（None=普通 A 股轨；写入 model_registry.profile）
+            "profile": profile,
         })
-        trained.append(regime or "full")
-        logger.info("模型注册: %s（regime=%s，IC=%.3f ICIR=%.2f%s）", v, regime or "全量",
+        trained.append(f"{regime or 'full'}{'@' + profile if profile else ''}")
+        logger.info("模型注册: %s（regime=%s profile=%s，IC_valid=%.3f "
+                    "IC_test=%s ICIR_test=%s%s）", v, regime or "全量",
+                    profile or "-",
                     art.metrics.get("ic_valid") or 0.0,
-                    art.metrics.get("icir_valid") or 0.0,
+                    ("%.3f" % art.metrics["ic_test"]
+                     if art.metrics.get("ic_test") is not None else "NA"),
+                    ("%.2f" % art.metrics["icir_test"]
+                     if art.metrics.get("icir_test") is not None else "NA"),
                     " 回灌重训" if art.metrics.get("refit") else "")
         return True
 
@@ -447,13 +643,23 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
     # 从未参与训练。lgb_20260815 三件套 train_end_date=2025-08-06（部署于
     # 2026-08-15）实证。现改为标准做法：验证集确定 best_iteration 后，以固定
     # 树数在 train+valid 全窗口重训最终模型；注册的 metrics 仍是选择模型在
-    # 验证集上的诚实 OOS 指标（标 refit=true），回灌模型的指标不可作 OOS 引用。
+    # **held-out test 段**上的诚实样本外指标（标 refit=true），回灌模型的指标
+    # 不可作 OOS 引用。
+    # P0-2（2026-10-22）：test 段**不并入回灌训练**——即使 refit 也不让测试集信息
+    # 进入部署模型（审计允许并入，但"任何训练中都不可见"是本次验收的硬口径）。
     refit_full = bool(cfg["ml"].get("refit_full", True))
     _fit_kw = {
         "use_ranker": use_ranker, "rank_group_cols": group_cols,
         "target_col": _target_col, "categorical_feature": cat_cols,
         "rank_target_col": rank_tgt,
         "fit_labels": fit_labels_final,
+        # P1-2：AUC 用与训练目标同源的 y_buy_q（不是绝对收益>3% 的 y_buy）
+        "label_col": _auc_label_col,
+        # P0-1：二值化组内最小样本数（<5 回退当日全市场中位数）；profile 可按轨覆盖
+        "median_group_min_size": _label_min_group(cfg),
+        # P0-5：标签定义参数（写进 metrics，DB 层可追溯）
+        "label_h": h,
+        "label_industry_neutral": bool(_label_ind_neutral),
         "n_seeds": int(cfg["ml"].get("n_seeds", 1)),
         "sample_halflife_days": int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         "calibrate": bool(cfg["ml"].get("calibrate_prob", False)),
@@ -462,13 +668,25 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         "industry_map": industry_map,
     }
 
-    def _train_register(tr: pd.DataFrame, va: pd.DataFrame, version: str,
+    def _train_register(tr: pd.DataFrame, va: pd.DataFrame,
+                        tst: pd.DataFrame | None, version: str,
                         regime: str | None) -> None:
         groups_tr = tr.sort_values(group_cols).groupby(group_cols).size().tolist()
         groups_va = va.sort_values(group_cols).groupby(group_cols).size().tolist()
+        # 选择模型：早停/树数/校准只看 va；tst 只在训练后预测一次（P0-2）
         art_sel = lgb_model.train(tr, va, dict(params), f"{version}_sel", model_dir,
                                   groups_train=groups_tr, groups_valid=groups_va,
-                                  **_fit_kw)
+                                  test_df=tst, **_fit_kw)
+        # P0-2：把"诚实样本外"打在日志里——避免下游/人再拿 ic_valid 当 OOS 引用
+        if art_sel.metrics.get("ic_test") is not None:
+            logger.info("模型 %s 诚实样本外（test 段，未参与训练/早停/校准）: "
+                        "IC=%.4f ICIR=%.2f 天数=%d",
+                        version, art_sel.metrics["ic_test"],
+                        art_sel.metrics.get("icir_test") or 0.0,
+                        art_sel.metrics.get("test_days") or 0)
+        else:
+            logger.warning("模型 %s 无 held-out test 段，ic_test 不可用（只能引用 "
+                           "被早停污染的 ic_valid）", version)
         art = art_sel
         if refit_full:
             terminal_it = int(art_sel.metrics.get("best_iteration") or 0)
@@ -481,6 +699,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 tree_count_source = "seed_median_terminal" \
                     if terminal_it >= 1 else "unavailable"
             if best_it >= 1:
+                # 回灌只用 train+valid（test 保持不可见）
                 full_df = (pd.concat([tr, va], ignore_index=True)
                            .sort_values(group_cols).reset_index(drop=True))
                 groups_full = full_df.groupby(group_cols).size().tolist()
@@ -490,13 +709,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
                 art = lgb_model.train(full_df, va, final_params, version, model_dir,
                                       groups_train=groups_full, groups_valid=groups_va,
                                       **_fit_kw)
-                # 指标沿用选择模型的验证集口径（诚实 OOS）；train_end 为全窗口末日
+                # 指标沿用选择模型的指标口径：ic_test/icir_test 是 held-out test
+                # 上的一次性诚实样本外；train_end 为回灌全窗口末日
                 art.metrics = {**art_sel.metrics,
                                "refit": True,
                                "refit_n_estimators": best_it,
                                "selection_best_iteration": terminal_it,
                                "cv_best_iteration": cv_it or None,
                                "refit_tree_count_source": tree_count_source,
+                               "refit_excludes_test": True,
                                "train_end_date": str(full_df["date"].max())}
                 logger.info("模型 %s 回灌树数=%d（来源=%s，终端选择树数=%s）",
                             version, best_it, tree_count_source,
@@ -507,25 +728,47 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None) -> 
         _register(version, art, regime)
 
     # 1) 全量单模型（保底；neutral 推理用）。用完整 train_df/valid_df，含 f_mkt_regime。
-    _train_register(train_df, valid_df, model_version, None)
+    _train_register(train_df, valid_df, test_df, model_version, None)
 
-    # 2) bull / bear 专门模型（桶内训练，剔除 f_mkt_regime——桶内恒定无信息）
-    regime_map = {"bull": 1.0, "bear": -1.0}
-    for r_name, r_val in regime_map.items():
-        tr = train_df[train_df["f_mkt_regime"] == r_val].reset_index(drop=True)
-        va = valid_df[valid_df["f_mkt_regime"] == r_val].reset_index(drop=True)
-        if len(tr) < 8000 or len(va) < 2000:
-            logger.warning("regime %s 样本不足（训 %d/验 %d），跳过", r_name, len(tr), len(va))
-            continue
-        if "f_mkt_regime" in tr.columns:
-            tr = tr.drop(columns=["f_mkt_regime"])
-            va = va.drop(columns=["f_mkt_regime"])
-        _train_register(tr, va, f"{model_version}_{r_name}", r_name)
+    # 2) bull / bear 专门模型（P0-3，2026-10-22：默认关闭）
+    # 旧实现无条件训三件套，但桶内验证集只有 37/13 个交易日（bear),bull ICIR=2.24
+    # 建立在 37 天上、三件套又共用混池 CV 树数 361（各自终端早停 564/188/233，
+    # bull 部署复杂度是自己最优值的 1.92 倍）——桶模型的可信度无法支撑部署。
+    # 开关关闭时只训全量单模型；推理侧 ml.py 的"无对应 regime 模型 → latest_model
+    # ('lgb')（regime IS NULL）"回退逻辑已存在，`regime=None` 即走到。
+    # 代码路径保留（配置 ml.regime_models=true 可随时重开复核）。
+    regime_models = bool(cfg["ml"].get("regime_models", False))
+    if regime_models:
+        regime_map = {"bull": 1.0, "bear": -1.0}
+        for r_name, r_val in regime_map.items():
+            tr = train_df[train_df["f_mkt_regime"] == r_val].reset_index(drop=True)
+            va = valid_df[valid_df["f_mkt_regime"] == r_val].reset_index(drop=True)
+            tst = (test_df[test_df["f_mkt_regime"] == r_val].reset_index(drop=True)
+                   if not test_df.empty else None)
+            if len(tr) < 8000 or len(va) < 2000:
+                logger.warning("regime %s 样本不足（训 %d/验 %d），跳过",
+                               r_name, len(tr), len(va))
+                continue
+            if "f_mkt_regime" in tr.columns:
+                tr = tr.drop(columns=["f_mkt_regime"])
+                va = va.drop(columns=["f_mkt_regime"])
+                if tst is not None and "f_mkt_regime" in tst.columns:
+                    tst = tst.drop(columns=["f_mkt_regime"])
+            _train_register(tr, va, tst if (tst is not None and not tst.empty) else None,
+                            f"{model_version}_{r_name}", r_name)
+    else:
+        logger.info("ml.regime_models=false：只训全量单模型（推理侧 regime=None 回退全量；"
+                    "bull/bear 桶模型路径保留，重开需配置 ml.regime_models=true）")
 
     if not trained:
-        logger.error("所有模型训练失败/退化，放弃本次重训")
-        prog("完成", 100, "所有模型训练失败，保留现有模型", status="skipped")
+        logger.error("所有模型训练失败/被质量门拒绝，放弃本次重训：%s",
+                     "；".join(rejected) or "无候选模型")
+        prog("完成", 100,
+             f"所有模型训练失败/被质量门拒绝，保留现有模型（{'; '.join(rejected)[:200]}）",
+             status="skipped")
         return "skipped_degenerate"
 
-    prog("完成", 100, f"训练完成：{','.join(trained)}（全量保底 + 牛熊增强）", status="done")
+    prog("完成", 100,
+         f"训练完成：{','.join(trained)}"
+         f"{'（分轨 profile=' + profile + '）' if profile else ''}", status="done")
     return model_version

@@ -7,6 +7,7 @@ run_cycle 保留对外 API（scheduler / 面板 / CLI 均调用）：
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -29,8 +30,25 @@ def _store(cfg: dict) -> SqliteStore:
     return SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
 
 
-# ---- 周期重叠锁（线程级 + 进程级文件锁）----
+# ---- 周期重叠锁（线程级 + 进程级文件锁，带 TTL / 心跳）----
+# P0-2（2026-10-22 审计 E §4）：原实现只有"PID 还活着吗"一个判据 →
+# 一个活着但卡死的 cycle 会让之后所有周期秒退且无任何告警（生产实锤：
+# data/cycle.lock=40972、cycle_progress 停在 pct=8，人工 12 分钟后才止血）。
+# 现在锁文件为 JSON {"pid","cycle_id","phase","started_at","heartbeat"}，
+# 兼容旧的纯 pid 文本；锁龄（心跳）超过 schedule.cycle_lock_ttl_minutes
+# （缺省 45）即判僵尸锁并抢占（记 WARNING）。
 _cycle_thread_lock = threading.Lock()
+_DEFAULT_LOCK_TTL_MINUTES = 45.0
+
+
+def _lock_ttl_minutes(cfg: dict) -> float:
+    """锁 TTL（分钟）：cfg.schedule.cycle_lock_ttl_minutes，缺省 45；非法值回退。"""
+    try:
+        _v = float((cfg or {}).get("schedule", {}).get(
+            "cycle_lock_ttl_minutes", _DEFAULT_LOCK_TTL_MINUTES))
+    except (TypeError, ValueError, AttributeError):
+        return _DEFAULT_LOCK_TTL_MINUTES
+    return _v if _v > 0 else _DEFAULT_LOCK_TTL_MINUTES
 
 
 def _pid_alive(pid: int) -> bool:
@@ -50,20 +68,136 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _acquire_cycle_lock(cfg: dict) -> bool:
+def _parse_dt(v) -> datetime | None:
+    if v is None:
+        return None
+    try:
+        return datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _dt_age_minutes(ts: datetime | None, ref: datetime) -> float:
+    """ts 距 ref 的分钟数（容忍 naive/aware 混用；缺失视为无穷老）。"""
+    if ts is None:
+        return float("inf")
+    try:
+        _a, _b = ts, ref
+        if _a.tzinfo is None and _b.tzinfo is not None:
+            _a = _a.replace(tzinfo=_b.tzinfo)
+        elif _a.tzinfo is not None and _b.tzinfo is None:
+            _b = _b.replace(tzinfo=_a.tzinfo)
+        return (_b - _a).total_seconds() / 60.0
+    except Exception:  # noqa: BLE001
+        return float("inf")
+
+
+def _lock_path(cfg: dict) -> Path:
+    return Path(cfg["paths"]["data_dir"]) / "cycle.lock"
+
+
+def _read_cycle_lock(lock_path: Path) -> dict:
+    """读周期锁：新格式 JSON 或旧格式纯 pid 文本（向后兼容）。
+
+    返回 {pid, cycle_id, phase, started_at, heartbeat, legacy, raw}。
+    heartbeat 缺失（旧格式/坏文件）→ 退回文件 mtime 作为锁龄依据。
+    """
+    out: dict = {"pid": 0, "cycle_id": "", "phase": "", "started_at": None,
+                 "heartbeat": None, "legacy": True, "raw": ""}
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return out
+    out["raw"] = raw
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            out["legacy"] = False
+            try:
+                out["pid"] = int(data.get("pid") or 0)
+            except (TypeError, ValueError):
+                out["pid"] = 0
+            out["started_at"] = _parse_dt(data.get("started_at"))
+            out["heartbeat"] = _parse_dt(data.get("heartbeat"))
+            out["cycle_id"] = str(data.get("cycle_id") or "")
+            out["phase"] = str(data.get("phase") or "")
+    elif raw:
+        # 旧格式：纯 pid 文本（可能带空白/换行）
+        try:
+            out["pid"] = int(raw.split()[0])
+        except (ValueError, IndexError):
+            out["pid"] = 0
+    if out["heartbeat"] is None:
+        try:
+            out["heartbeat"] = datetime.fromtimestamp(lock_path.stat().st_mtime)
+        except OSError:
+            out["heartbeat"] = None
+    return out
+
+
+def _write_cycle_lock(lock_path: Path, cycle_id: str, phase: str,
+                      started_at: datetime | None = None) -> None:
+    """原子写锁（tmp + replace）：JSON 内容含 pid/started_at/heartbeat。"""
+    _now = now_cn()
+    payload = {"pid": os.getpid(), "cycle_id": cycle_id or "", "phase": phase or "",
+               "started_at": (started_at or _now).isoformat(),
+               "heartbeat": _now.isoformat()}
+    tmp = lock_path.parent / (lock_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(lock_path)
+
+
+def _heartbeat_cycle_lock(cfg: dict, phase: str = "") -> None:
+    """刷新本进程持有的锁心跳（每阶段/每次进度写入调用；非本进程锁不动）。"""
+    try:
+        lock_path = _lock_path(cfg)
+        st = _read_cycle_lock(lock_path)
+        if st["legacy"] or st["pid"] != os.getpid():
+            return  # 锁已被抢占/不是本进程写的 → 不覆盖
+        _write_cycle_lock(lock_path, st["cycle_id"], phase or st["phase"],
+                          started_at=st["started_at"])
+    except Exception as e:  # noqa: BLE001
+        logger.debug("周期锁心跳刷新失败（忽略）: %s", e)
+
+
+def _acquire_cycle_lock(cfg: dict, cycle_id: str = "") -> bool:
     if not _cycle_thread_lock.acquire(blocking=False):
         logger.warning("已有周期在本进程运行中（线程锁），跳过本次")
         return False
-    lock_path = Path(cfg["paths"]["data_dir"]) / "cycle.lock"
+    lock_path = _lock_path(cfg)
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         if lock_path.exists():
-            pid = int(lock_path.read_text().strip() or "0")
-            if pid != os.getpid() and _pid_alive(pid):
-                logger.warning("已有周期在进程 %d 运行中（文件锁），跳过本次", pid)
+            st = _read_cycle_lock(lock_path)
+            pid = int(st["pid"] or 0)
+            ttl = _lock_ttl_minutes(cfg)
+            age = _dt_age_minutes(st["heartbeat"], now_cn())
+            _self = bool(pid) and pid == os.getpid()
+            _alive = False if (not pid or _self) else _pid_alive(pid)
+            if not _self and _alive and age <= ttl:
+                logger.warning(
+                    "已有周期在进程 %d 运行中（文件锁，心跳 %.1f 分钟前 < TTL %.0f 分钟），"
+                    "跳过本次", pid, age, ttl)
                 _cycle_thread_lock.release()
                 return False
-        lock_path.write_text(str(os.getpid()))
+            if not _self and _alive:
+                # 进程还活着但心跳停了 → 卡死周期（僵尸锁）：抢占，否则系统永久停摆
+                logger.warning(
+                    "僵尸周期锁抢占：pid=%d 仍存活但心跳已停 %.1f 分钟 > TTL %.0f 分钟"
+                    "（锁内 phase=%s）——判为卡死周期并强制接管",
+                    pid, age, ttl, st["phase"] or "?")
+            elif not _self and pid:
+                logger.warning("残留周期锁抢占：pid=%d 已不存在（最后心跳 %.1f 分钟前）",
+                               pid, age)
+            elif _self:
+                logger.warning("发现本进程残留周期锁（pid=%d），强制接管", pid)
+            else:
+                logger.warning("周期锁文件内容无法识别（legacy=%s raw=%r），强制接管",
+                               st["legacy"], str(st["raw"])[:80])
+        _write_cycle_lock(lock_path, cycle_id, "启动")
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning("周期锁检查失败（继续执行）: %s", e)
@@ -73,13 +207,86 @@ def _acquire_cycle_lock(cfg: dict) -> bool:
 
 def _release_cycle_lock(cfg: dict) -> None:
     try:
-        lock_path = Path(cfg["paths"]["data_dir"]) / "cycle.lock"
-        if lock_path.exists() and lock_path.read_text().strip() == str(os.getpid()):
-            lock_path.unlink(missing_ok=True)
+        lock_path = _lock_path(cfg)
+        if lock_path.exists():
+            st = _read_cycle_lock(lock_path)
+            if int(st["pid"] or 0) == os.getpid():
+                lock_path.unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         pass
     finally:
-        _cycle_thread_lock.release()
+        try:
+            _cycle_thread_lock.release()
+        except RuntimeError:
+            pass
+
+
+class _HeartbeatStage:
+    """阶段心跳包装（P0-2）：每个 stage 开始/结束时刷新 cycle.lock 心跳。
+
+    run_stages 只依赖 name / fatal / run，包装后行为与直接传 stage 完全一致。
+    """
+
+    def __init__(self, inner, beat) -> None:
+        self._inner = inner
+        self._beat = beat
+
+    @property
+    def name(self) -> str:
+        return getattr(self._inner, "name", "stage")
+
+    @property
+    def fatal(self) -> bool:
+        return bool(getattr(self._inner, "fatal", False))
+
+    def run(self, ctx) -> None:
+        try:
+            self._beat(self.name)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return self._inner.run(ctx)
+        finally:
+            try:
+                self._beat(self.name)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _enforce_stage_invariants(ctx, prog) -> None:
+    """P0-4 兜底：ML 静默降级必须可区分（绝不允许"ok + 0 推荐 + 风控失明"）。
+
+    stages/ml.py 的非致命异常只 warning 后继续 → ctx.predictions 空 → 聚合照跑
+    → apply_risk_rules 只遍历 recs（signals/risk_rules.py:92）→ 持仓止损/止盈
+    整体失明，而 cycle_log 仍记 ok。此处把"特征为空 / 预测为空"升级为 error 并
+    写明确 phase 到 error 进度，不依赖 ML 阶段自身的 fatal 声明。
+    """
+    if ctx.status == "error":
+        return
+    _feat_n = 0
+    try:
+        if ctx.features is not None and not ctx.features.empty:
+            _feat_n = len(ctx.features)
+    except Exception:  # noqa: BLE001
+        _feat_n = 0
+    if _feat_n <= 0:
+        ctx.status = "error"
+        ctx.error = "阶段不变量失败：特征为空（ctx.features 无行），拒绝静默 ok"
+        logger.error("[%s] %s", ctx.cycle_id, ctx.error)
+        try:
+            prog("特征", 100, ctx.error, status="error", error=ctx.error[:300])
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    if not ctx.predictions:
+        ctx.status = "error"
+        ctx.error = (f"阶段不变量失败：ML 未产出任何预测（features {_feat_n} 行，"
+                     "predictions 为空）——聚合将无候选且持仓风控失明，拒绝静默 ok")
+        logger.error("[%s] %s", ctx.cycle_id, ctx.error)
+        try:
+            prog("ML 推理", 100, ctx.error, status="error", error=ctx.error[:300])
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _write_progress(cfg: dict, cycle_id: str, phase: str, pct: int, msg: str,
@@ -105,6 +312,13 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
     def prog(phase: str, pct: int, msg: str, status: str = "running",
              error: str | None = None):
         _write_progress(cfg, cycle_id, phase, pct, msg, status, error)
+        # P0-2：每次进度写入顺带刷新锁心跳（stage 内部长耗时时也能续期，
+        # 避免单阶段超过 TTL 被下一次周期误判为僵尸锁）
+        if status == "running":
+            _heartbeat_cycle_lock(cfg, phase)
+
+    def _beat(phase: str = "") -> None:
+        _heartbeat_cycle_lock(cfg, phase)
 
     ctx = CycleContext(cfg=cfg, store=store, provider=provider, now=now,
                        cycle_id=cycle_id, dry_run=dry_run, force=force, prog=prog)
@@ -115,14 +329,42 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
         return {"status": ctx.skip, "cycle_id": cycle_id}
 
     # 2. 周期重叠锁：获取失败说明有周期在跑，直接跳过
-    if not _acquire_cycle_lock(cfg):
+    if not _acquire_cycle_lock(cfg, cycle_id):
         prog("校验", 100, "已有周期在运行，本次跳过", status="skipped")
+        # P0-2：skip_overlap 必须落 cycle_log——否则生产上无法统计/告警
+        # "有多少周期因重叠被丢"（原实现只有 progress 文件被覆盖，库里看不到）
+        try:
+            store.log_cycle(cycle_id, now.isoformat(), (time.time() - t0) * 1000,
+                            0, 0, "skip_overlap", None)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("skip_overlap 写 cycle_log 失败: %s", _e)
+        logger.warning("周期 %s 因重叠被跳过（skip_overlap 已落库）", cycle_id)
         return {"status": "skip_overlap", "cycle_id": cycle_id}
 
     # 3. 顺序执行其余阶段（每阶段独立降级；致命失败终止）
+    #
+    # P（2026-10-22 板块双轨）：前段（快照→股票池→特征）必须在**并集**上算一次，
+    # 后段（ML→新闻→智能体→聚合→模拟盘→告警→推送）逐轨执行。理由：
+    #   - 特征与轨无关（逐股 f_* + 全市场聚合特征），并集算一次不会让两轨
+    #     看到不同的特征值；而整周期跑两遍会让快照/全市场聚合查询/LLM 成本
+    #     翻倍，并把 OOM 概率翻倍（9-30 停摆就是估值全表读所致）。
+    #   - 后段必须分开：模型按轨选，决策池按轨排，模拟盘按轨记账，推送按轨分组。
+    # legacy（未配置 profiles）时走原路径，逐行等价，便于回滚。
     from aiq.pipeline.stages import STAGES
+    from aiq.pipeline.profile_runner import merge_results, run_profiles
+    from aiq.profiles import is_legacy
+
+    _head = STAGES[1:4]      # 快照 / 股票池 / 特征（共享成本）
+    _tail = STAGES[4:]       # ML … 推送（逐轨）
     try:
-        run_stages(ctx, STAGES[1:])
+        run_stages(ctx, [_HeartbeatStage(st, _beat) for st in _head])
+        if not ctx.skip and ctx.status != "error":
+            if is_legacy(ctx.cfg):
+                run_stages(ctx, [_HeartbeatStage(st, _beat) for st in _tail])
+            else:
+                _children = run_profiles(
+                    ctx, [_HeartbeatStage(st, _beat) for st in _tail])
+                merge_results(ctx, _children)
     except CycleFatal as e:
         ctx.status = "error"
         ctx.error = str(e)
@@ -130,6 +372,9 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
         ctx.status = "error"
         ctx.error = str(e)
         logger.exception("周期 %s 未捕获异常: %s", cycle_id, e)
+
+    # 3.5 阶段不变量校验（P0-4：ML 静默降级不得记 ok）
+    _enforce_stage_invariants(ctx, prog)
 
     # 4. 收尾
     duration = (time.time() - t0) * 1000

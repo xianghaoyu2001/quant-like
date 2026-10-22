@@ -46,14 +46,24 @@ def _asof_upper(now) -> str:
 def _adaptive_trend_filter(recs: list[dict],
                            bars_map: dict[str, pd.DataFrame | None],
                            regime: str | None = None,
-                           pass_rate_threshold: float = 0.15,
+                           breadth: float | None = None,
+                           breadth_threshold: float = 0.15,
                            trend_loose: bool = False) -> list[dict]:
     """买入趋势过滤：strict=close>MA20 且 MA20>MA60；loose=仅 close>MA20。
 
-    原实现牛熊通用：极端熊市全市场通过率仅 8.3%，唯二候选全被转 hold →
-    系统只卖不买死锁。改为：bear 或全市场通过率 < pass_rate_threshold 时视为
-    极端行情，跳过趋势过滤（模型信号优先，防死锁）；否则保持原条件。
-    行为与内联实现逐行一致（提取仅搬移）；原地修改 recs 并返回。
+    "极端行情跳过"判据 = **市场宽度**（`breadth`，当日上涨家数占比，由
+    build_decision_chain 算好传入）或 regime=bear：宽度 < breadth_threshold
+    或熊市 → 模型信号优先，跳过过滤（防极端行情下只卖不买死锁）；
+    否则**逐个候选**执行过滤。
+
+    P0-4（2026-10-22 审计 D 口径修复）：原实现用 `bars_map` 算通过率，而
+    `bars_map` 只含本批 buy 候选（≤ top_k = 5 只）——`pass_rate` 只能是
+    0 / 0.2 / 0.4 / … 的离散小样本，阈值 0.15 实际等价于"通过率 == 0 时关闭
+    过滤"。后果：**单只候选跌破 MA20 → pass_rate=0 → 整个过滤被跳过 → 该股
+    照买**；5 只全跌破 → 5 只全买（越弱越不拦，生产 76% 的周期走到了这条
+    跳过分枝）。现在不再用候选池算通过率：宽度是独立的全市场量，候选过滤
+    本身对所有 buy 逐个执行（数据不足 <61 根的个股跳过，不误杀）。
+    原地修改 recs 并返回。
     P（2026-08-26 用户拍板 loose 模式）：行业中性标签下高分股="行业内相对最强"，
     天然富含超卖反弹候选（跌破 MA20 的行业龙头）——双条件与中性模型结构性
     冲突导致系统性空仓（093522 实证 TOP5 全拦）。loose 只保留"不接深度下跌"
@@ -62,22 +72,11 @@ def _adaptive_trend_filter(recs: list[dict],
     buys = [r for r in recs if r["action"] == "buy"]
     if not buys:
         return recs
-    trend_ok = 0
-    trend_n = 0
-    for _s, _b in bars_map.items():
-        if _b is None or len(_b) < 61:
-            continue
-        _c = _b["close"].astype(float)
-        _ma20 = _c.rolling(20).mean().iloc[-1]
-        _ma60 = _c.rolling(60).mean().iloc[-1]
-        trend_n += 1
-        if (_c.iloc[-1] > _ma20 and _ma20 > _ma60) if not trend_loose \
-                else (_c.iloc[-1] > _ma20):
-            trend_ok += 1
-    pass_rate = trend_ok / trend_n if trend_n else 0.0
-    if (regime or "") == "bear" or pass_rate < pass_rate_threshold:
-        logger.info("趋势过滤跳过：regime=%s 全市场通过率 %.0f%%（极端行情防死锁）",
-                    regime or "", pass_rate * 100)
+    if (regime or "") == "bear" or (breadth is not None
+                                    and breadth < breadth_threshold):
+        logger.info("趋势过滤跳过：regime=%s 市场宽度 %s < %.0f%%（极端行情防死锁）",
+                    regime or "", f"{breadth:.0%}" if breadth is not None else "?",
+                    breadth_threshold * 100)
         return recs
     for r in buys:
         b = bars_map.get(r["symbol"])
@@ -122,10 +121,20 @@ def build_decision_chain(cfg: dict,
     """实盘/回测共享决策链。返回 (recs, regime)。
 
     breadth_override: 回测侧无实时快照时由调用方注入当日上涨占比；None 时
-    从 snapshot 计算（实盘路径）。
+    从 snapshot 计算（实盘路径）。breadth 同时是趋势过滤"极端行情跳过"的唯一
+    判据（不再用候选池通过率，见 _adaptive_trend_filter）。
     bars_provider: callable(list[str]) -> dict[str, DataFrame|None]；None 时
     趋势过滤跳过（无行情视图）。
     now: 决策时刻（Timestamp 或 'YYYY-MM-DD' 字符串）。
+
+    P0-5 / P0-6（2026-10-22 审计 D 默认值修正）：
+      - signals.board_pool_normalize 默认 **False**（全市场单池归一化）。分板块
+        归一化会让每板块第 1 名恒为 1.0（强制每板块各占 top5 一席），且归一化
+        分母随该板块持仓数漂移（持仓越多的板块越容易再送人 = 正反馈）。
+        **分板块双轨（sleeve）后应保持关闭**——轨内单池即正确口径。
+      - signals.max_star_frac 默认 **0**（关闭）。它限制的是候选**只数**占比而非
+        持仓市值占比（只拦科创板、无下限），**双轨后关闭**：板块资金暴露应由
+        sleeve 的资金上限表达。参数与逻辑保留供兼容/回滚。
     """
     sig = cfg.get("signals", {})
     # P（2026-08-13 清理）：buy_threshold/sell_threshold 在否决制下从未被消费——
@@ -205,10 +214,17 @@ def build_decision_chain(cfg: dict,
         except Exception as _me:  # noqa: BLE001
             logger.warning("动量加成失败（用纯模型分）: %s", _me)
 
-    # P（2026-08-11 A/B）：板块分池归一化开关——board_pool_normalize=true
-    # （默认，现状）：按 main/300/688 分池归一化（防板块垄断，但全市场第 2
-    # 高分可能因板块内第 2 被挤出前 5）；false：全市场单池归一化（纯排名）
-    _pool_bm = board_map if bool(sig.get("board_pool_normalize", True)) else None
+    # ---- P0-5（2026-10-22 审计 D）：板块分池归一化默认关闭 ----
+    # board_pool_normalize=true 的旧行为：按 main/300/688 三池各自 rank(pct)
+    # → 每池第 1 名恒为 1.0 → **强制每板块各占 top5 一席**（与"全市场择优"
+    # 无关）；且 norm(第 k 名)=(pool-k)/pool、pool=top_k∪该板块持仓 →
+    # **持仓越多的板块越容易再送人（正反馈）**，与"分散"初衷相反。
+    # 生产实证：主板第 2 名 raw 0.99867 落选、科创板第 2 名 raw 0.98617 入选；
+    # 792 个候选的 final_score 只有 19 个唯一值（分位被量化成 5~9 档）。
+    # 现默认 False（全市场单池归一化，纯排名）；开关保留以便回滚。
+    # **分板块双轨（sleeve，见 docs/audit_20261022/D_signals.md §6）后应保持
+    # 关闭**——双轨后每轨内部天然同板、单池即是正确口径，再分池 = 轨内二次扭曲。
+    _pool_bm = board_map if bool(sig.get("board_pool_normalize", False)) else None
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
                    holdings=holdings_set, board_map=_pool_bm,
                    top_k_recommend=int(sig.get("top_k_recommend", 5)))
@@ -260,7 +276,10 @@ def build_decision_chain(cfg: dict,
         except Exception as e:  # noqa: BLE001
             logger.warning("弱市超跌过滤失败（继续）: %s", e)
 
-    # ---- P（2026-08-04 修复）：买入趋势过滤器 regime/通过率自适应 ----
+    # ---- P（2026-08-04 修复）：买入趋势过滤器 regime/市场宽度自适应 ----
+    # P0-4（审计 D）：跳过判据 = 市场宽度 breadth（独立于候选池），不再用候选
+    # 池通过率——后者在 ≤5 只候选上只有 0/0.2/… 的取值，"通过率 <15%" 实为
+    # "本批候选全灭就关闭过滤"（越弱越不拦）。
     if sig.get("trend_filter", True) and bars_provider is not None:
         try:
             _buys = [r for r in recs if r["action"] == "buy"]
@@ -268,7 +287,7 @@ def build_decision_chain(cfg: dict,
                 _bars = bars_provider(sorted({r["symbol"] for r in _buys}))
                 _trend_loose = bool(cfg.get("risk_rules", {})
                                     .get("trend_filter_loose", False))
-                _adaptive_trend_filter(recs, _bars, regime,
+                _adaptive_trend_filter(recs, _bars, regime, breadth=breadth,
                                        trend_loose=_trend_loose)
         except Exception as e:  # noqa: BLE001
             logger.warning("趋势过滤失败: %s", e)
@@ -354,8 +373,13 @@ def build_decision_chain(cfg: dict,
                     f"择时空仓门：regime={regime} 宽度 {breadth:.0%}"
                     + (" 指数空头" if _trend_down else ""))
 
-    # ---- P：科创板候选上限 ----
-    max_star = float(sig.get("max_star_frac", 0.3))
+    # ---- P0-6（2026-10-22 审计 D）：科创板候选上限默认关闭 ----
+    # 语义错：max_star_frac 限制的是"候选**只数**占比"，不是"持仓市值占比"，
+    # 且只拦科创板、不设下限——生产实证 688 三只占持仓市值 38.9%，超配置 30%
+    # （上限压根没管到资金暴露）。默认值改 0（关闭）：**双轨拆分后每个轨内部
+    # 天然同板**，板块暴露由 sleeve 资金上限（而非只数比）表达。
+    # 参数与逻辑保留供兼容/回滚（0 或 ≥1 = 关闭）。
+    max_star = float(sig.get("max_star_frac", 0.0))
     if 0 < max_star < 1:
         star_buys = [r for r in recs if r["action"] == "buy"
                      and str(r["symbol"]).startswith(("688", "689"))]

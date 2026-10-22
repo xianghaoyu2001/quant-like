@@ -23,6 +23,80 @@ from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# 取数窗口工具（P0-1：特征阶段内存爆炸 = 9-30 停摆真因）
+# ---------------------------------------------------------------------------
+# 生产实证（审计 E §6）：daily_valuation 6,560,728 行；原实现两处都无窗口——
+# ① load_valuation_many 整表读进 dict[str, list[dict]] 再转 5,533 个 DataFrame；
+# ② _build_ind_state 的 pb 全见行再读一遍成 3 列 DataFrame。单这两步 GB 级常驻，
+# 叠加 bars_bulk_map 后逼近 16GB 机器的 commit limit → 9-15/9-16/9-24 MemoryError，
+# 9-30 13:02:33 打完 asof 日志、cycle_progress 停在 pct=8 后再无输出。
+#
+# 硬约束：窗口上界一律取 **asof**（已按数据末日截断的决策时点），
+# **禁止 wall-clock today**——凌晨 force 周期 / asof 回退时用 today 会引入未来行
+# （未来函数）。asof 已在 FeatureStage.run 里按"数据末日 + 行数<1000 回退"算出。
+
+# 逐日估值加载窗口（自然日）。_add_valuation 只 merge 特征表已有的日期，而
+# compute_features 用 min_date=asof-10d 计算、再切片到 asof 当日；pe/pb 走
+# ffill 只需一个前置种子。120 天 ≈ 80 交易日，对半月频估值的 ffill 种子绰绰
+# 有余（原先无窗口 = 全历史）。
+_VALUATION_LOAD_LOOKBACK_DAYS = 120
+
+
+def _asof_hi(asof) -> str:
+    """窗口上界（含当日），必须是 asof —— 防未来函数。"""
+    return pd.Timestamp(asof).strftime("%Y-%m-%d")
+
+
+def _asof_lo(asof, days: int) -> str:
+    """窗口下界：asof 往前推 days 个自然日。"""
+    return (pd.Timestamp(asof) - pd.Timedelta(days=int(days))).strftime("%Y-%m-%d")
+
+
+def _valuation_window_years(cfg: dict) -> int:
+    """PB 分位窗口年数：cfg.ml.valuation_window_years（缺省 3，非法值回退 3）。"""
+    try:
+        _y = int((cfg or {}).get("ml", {}).get("valuation_window_years", 3) or 3)
+    except (TypeError, ValueError, AttributeError):
+        _y = 3
+    return _y if _y > 0 else 3
+
+
+def _load_valuation_window_raw(store, symbols: list[str], dv: str,
+                               lo: str, hi: str) -> dict[str, list[dict]]:
+    """兜底：store 尚未支持 start/end 时自己拼带窗口的 SQL（分块防变量上限）。"""
+    out: dict[str, list[dict]] = {s: [] for s in symbols}
+    _chunk = 400
+    for _i in range(0, len(symbols), _chunk):
+        _cs = symbols[_i:_i + _chunk]
+        _ph = ",".join("?" * len(_cs))
+        _sql = (f"SELECT * FROM daily_valuation WHERE symbol IN ({_ph}) "
+                "AND data_version=? AND trade_date>=? AND trade_date<=?")
+        for r in store.query(_sql, list(_cs) + [dv, lo, hi]):
+            out.setdefault(r["symbol"], []).append(dict(r))
+    return out
+
+
+def _load_valuation_window(ctx: CycleContext, asof) -> dict[str, list[dict]]:
+    """带 [asof-N, asof] 窗口加载逐日估值（P0-1：不再全表进内存）。
+
+    优先调 load_valuation_many(symbols, dv, start=..., end=...)（新签名由
+    数据层任务并行落地）；TypeError 说明对方尚未落地 → 本地 SQL 兜底。
+    """
+    _syms = list(ctx.universe)
+    if not _syms:
+        return {}
+    _dv = registry.current_data_version()
+    _lo = _asof_lo(asof, _VALUATION_LOAD_LOOKBACK_DAYS)
+    _hi = _asof_hi(asof)
+    try:
+        return ctx.store.load_valuation_many(_syms, _dv, start=_lo, end=_hi)
+    except TypeError:  # TODO(P0-1)：数据层落地 start/end 后可删除本兜底分支
+        logger.warning("load_valuation_many 尚不支持 start/end（TypeError），"
+                       "改用带窗口的自拼 SQL 兜底（窗口 %s ~ %s）", _lo, _hi)
+        return _load_valuation_window_raw(ctx.store, _syms, _dv, _lo, _hi)
+
+
 def _build_ind_mom(ctx: CycleContext, asof) -> dict | None:
     """全市场口径行业动量（M4，2026-08-21）——与训练同 population。
 
@@ -34,10 +108,13 @@ def _build_ind_mom(ctx: CycleContext, asof) -> dict | None:
     """
     try:
         from aiq.features.pipeline import build_industry_momentum
-        _lo = (pd.Timestamp(asof) - pd.Timedelta(days=130)).strftime("%Y-%m-%d")
+        _lo = _asof_lo(asof, 130)
+        _hi = _asof_hi(asof)
+        # 上界=asof（防未来行；asof 回退到上一交易日时库里可能已有"今天"的行）
         _rows = ctx.store.query(
             "SELECT symbol, trade_date, close FROM daily_bar "
-            "WHERE trade_date >= ? AND symbol != '000300'", (_lo,))
+            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300'",
+            (_lo, _hi))
         if not _rows:
             return None
         _bdf = pd.DataFrame(_rows)
@@ -53,16 +130,22 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
     """全市场口径行业状态（P 2026-08-24）——与训练同 population。
 
     资金流（fund_flow_daily 深历史 2021-07 起）+ PB 估值 → 行业聚合状态
-    （flow 强度/NEWHIGH 占比/RSI 中位/PB 分位）。查询窗口与 _build_ind_mom
-    同（近 130 自然日，覆盖 60 日窗口 + PB 250 分位用库内全历史——分位
-    窗口越长越稳，训练侧为全历史，实盘近似可接受）。异常返回 None。
+    （flow 强度/NEWHIGH 占比/RSI 中位/PB 分位）。查询窗口：
+      - daily_bar / fund_flow_daily：近 130 自然日（覆盖 60 日窗口 + 余量）；
+      - daily_valuation：近 `ml.valuation_window_years` 年（缺省 3）——PB 250
+        日分位在 3 年窗口尾部取值与全历史口径一致（≥500 交易日 > 250）；
+      - commodity_daily：全表仅 ~1,391 行（沪铜主力单序列，实测内存可忽略），
+        不设下界，仅用 asof 上界裁掉未来行。
+    全部窗口上界 = asof（**非 wall-clock today**，防未来函数）。异常返回 None。
     """
     try:
         from aiq.features.pipeline import build_industry_state
-        _lo = (pd.Timestamp(asof) - pd.Timedelta(days=130)).strftime("%Y-%m-%d")
+        _lo = _asof_lo(asof, 130)
+        _hi = _asof_hi(asof)
         _rows = ctx.store.query(
             "SELECT symbol, trade_date, close FROM daily_bar "
-            "WHERE trade_date >= ? AND symbol != '000300'", (_lo,))
+            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300'",
+            (_lo, _hi))
         if not _rows:
             return None
         _bdf = pd.DataFrame(_rows)
@@ -70,16 +153,25 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
                  for s, g in _bdf.groupby("symbol")}
         _ff = pd.DataFrame(ctx.store.query(
             "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily "
-            "WHERE trade_date >= ?", (_lo,)))
+            "WHERE trade_date >= ? AND trade_date <= ?", (_lo, _hi)))
+        # P0-1（2026-10-22 审计 E §4）：原查询 `WHERE pb_mrq IS NOT NULL` 无窗口
+        # → 生产 6,560,728 行全表进内存（每周期第二次全表拉取，第一处是
+        # load_valuation_many）。改为近 3 年窗口：rolling(250, min_periods=120)
+        # 在窗口尾部取值与全历史完全一致，只丢窗口头部的 NaN 段（本就不用于当日）。
+        _pb_lo = _asof_lo(asof, 365 * _valuation_window_years(ctx.cfg))
         try:
             _pv = pd.DataFrame(ctx.store.query(
                 "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
-                "WHERE pb_mrq IS NOT NULL"))
+                "WHERE pb_mrq IS NOT NULL AND trade_date >= ? AND trade_date <= ?",
+                (_pb_lo, _hi)))
         except Exception:  # noqa: BLE001
             _pv = None
         try:
+            # commodity_daily 仅 ~1,391 行（沪铜单序列）→ 不设下界；上界仍用
+            # asof 裁掉未来行（asof 回退时库里可能已有更晚的收盘）。
             _cu = pd.DataFrame(ctx.store.query(
-                "SELECT trade_date, symbol, close FROM commodity_daily"))
+                "SELECT trade_date, symbol, close FROM commodity_daily "
+                "WHERE trade_date <= ?", (_hi,)))
         except Exception:  # noqa: BLE001
             _cu = None
         # P（2026-08-25 紧急修复）：`_ff or None` 对 DataFrame 求布尔抛
@@ -129,21 +221,44 @@ class FeatureStage(Stage):
         ctx.view = view
         ctx.asof = _asof
         feature_version = registry.gen_feature_version()
-        sentiment = load_sentiment_by_date(ctx.store)
+        # P（2026-10-22 审计 B P0-1）：情绪三表按 as-of 窄窗口读取。
+        # 实盘特征帧只有 asof 这一天，旧实现却全表读 621 万行资金流
+        # （53.4s / +5.1GB，是多次 OOM 的最大单笔）。回看 10 个自然日
+        # 足以覆盖周末/节假日（_add_sentiment 只按行日期精确对齐）。
+        _sent_lo = (pd.Timestamp(_asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+        _sent_hi = pd.Timestamp(_asof).strftime("%Y-%m-%d")
+        sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo, end=_sent_hi)
         # P：市场状态特征（牛熊 regime；实盘宽度/离散度来自当日快照，as-of）
+        # P（2026-10-22 审计 B P0-3）：asof_date 必须与特征行日期一致——旧实现传
+        # wall-clock `ctx.now`，而特征行是数据末日（_asof，盘中=上一交易日 15:00），
+        # 两者差一天 → f_mkt_breadth / f_mkt_dispersion 在盘中周期恒 NaN
+        # （两列都在在模 107 列里、训练覆盖率 1.0 → 推理被钉成训练均值）。
         from aiq.features.pipeline import build_market_state
         market_state = build_market_state(
             view.market_index("000300"), sentiment_by_date=sentiment,
-            snapshot=ctx.snapshot, asof_date=ctx.now.date().isoformat())
+            snapshot=ctx.snapshot, asof_date=pd.Timestamp(_asof).date().isoformat())
         # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
         # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
         valuation_by_symbol: dict[str, pd.DataFrame] = {}
         try:
-            _val = ctx.store.load_valuation_many(
-                list(ctx.universe), registry.current_data_version())
+            # P0-1（2026-10-22 审计 E §4/§6）：原调用无时间窗口 →
+            # load_valuation_many 把生产 daily_valuation 6,560,728 行整表读进
+            # 内存（dict[str, list[dict]]）再转 5,533 个 DataFrame，是 9-30 停摆
+            # 的内存峰值之一。改为 [asof-120d, asof] 窗口（上界=asof，非 today）。
+            _val = _load_valuation_window(ctx, _asof)
             for _sym, _rows in _val.items():
-                if _rows:
-                    valuation_by_symbol[_sym] = pd.DataFrame(_rows)
+                if not _rows:
+                    continue
+                # 防御（pandas 3.0.5 实测）：pd.DataFrame(list[sqlite3.Row]) 得到的是
+                # 0/1 整数列而非列名 → _add_valuation 的 v["trade_date"] KeyError →
+                # 整个估值块被吞成"估值特征全 NaN"。sqlite_store.query 已转 dict，
+                # 但数据层若改成直接返回 Row（新 start/end 签名），这里必须先转 dict。
+                valuation_by_symbol[_sym] = pd.DataFrame(
+                    _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
+            logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
+                        len(valuation_by_symbol),
+                        _asof_lo(_asof, _VALUATION_LOAD_LOOKBACK_DAYS),
+                        _asof_hi(_asof))
         except Exception as _e:  # noqa: BLE001
             logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
         features = compute_features(getattr(ctx, "asof", ctx.now), view, ctx.universe,

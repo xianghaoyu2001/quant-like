@@ -56,3 +56,31 @@ def test_best_iteration_uses_seed_median(tmp_path):
     assert metrics["best_iteration"] == int(
         np.ceil(np.median(metrics["best_iteration_by_seed"])))
     assert json.dumps(metrics, ensure_ascii=False)
+
+
+def test_heldout_test_segment_never_influences_training(tmp_path):
+    """P0-2（2026-10-22）：test_df 只报一次指标，不参与早停/选树数。
+
+    同一份 train/valid、同一 seed：加不加 test_df，best_iteration 与 ic_valid
+    必须逐值一致（证明 test 段在训练/早停中完全不可见）；差别只在新增的
+    ic_test/icir_test/test_days 三个诚实样本外键。
+    """
+    df = _frame(3)
+    tr, va, te = df.iloc[:480].copy(), df.iloc[480:560].copy(), df.iloc[560:].copy()
+    params = {"n_estimators": 60, "learning_rate": 0.05, "num_leaves": 8,
+              "min_child_samples": 5, "early_stopping_rounds": 8, "seed": 42}
+    a = train(tr, va, dict(params), "no_test", tmp_path, use_ranker=False)
+    b = train(tr, va, dict(params), "with_test", tmp_path, use_ranker=False,
+              test_df=te)
+    assert a.metrics["best_iteration"] == b.metrics["best_iteration"]
+    assert a.metrics["ic_valid"] == b.metrics["ic_valid"]
+    assert a.metrics["ic_days"] == b.metrics["ic_days"]
+    # 无 test 段：显式 None + 协议标记（不再冒充"OOS"）
+    assert a.metrics["ic_test"] is None
+    assert a.metrics["icir_test"] is None
+    assert a.metrics["test_days"] is None
+    assert a.metrics["eval_protocol"] == "valid_only"
+    # 有 test 段：诚实样本外指标齐全
+    assert b.metrics["eval_protocol"] == "terminal_holdout"
+    assert b.metrics["ic_test"] is not None
+    assert int(b.metrics["test_days"]) == int(te["date"].nunique())

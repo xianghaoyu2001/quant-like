@@ -50,13 +50,60 @@ def is_paused(store: SqliteStore) -> bool:
 
 
 # ---------------- IC 漂移监控（自训练触发） ----------------
-def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
-               window_days: int = 30) -> dict | None:
-    """预测分 vs 已实现超额前向收益的 Spearman 秩相关（近 window_days 个交易日）。
+def model_target_col(store: SqliteStore, model_version: str) -> str:
+    """从模型注册的 metrics 里读训练目标列（标签定义的单点，P1-3/P0-4）。
 
-    超额收益 = 个股前向收益 - 当日全市场等权均值（与训练目标 ret_fwd_excess
-    口径一致，P0-7）。返回 {ic_mean, ic_std, icir, n_days}；样本不足返回 None。
+    08-26 起训练目标从 `ret_fwd_excess`（全市场去均值）切到
+    `ret_fwd_ind_neutral`（行业内去均值）。IC 漂移监控若仍用超额收益口径，
+    会把行业 beta 当噪声稀释 IC（≈低估 12%：sqrt(0.78)）→ 阈值被卡在被低估
+    的量上 → 假触发重训。目标列读不到（旧模型/无注册）时回退超额收益，与旧
+    行为一致。
     """
+    try:
+        row = store.query_one(
+            "SELECT metrics_json FROM model_registry WHERE model_version=?",
+            (model_version,))
+        if row and row.get("metrics_json"):
+            import json as _json
+            m = _json.loads(row["metrics_json"]) or {}
+            tgt = m.get("target_col")
+            if tgt:
+                return str(tgt)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("模型目标列读取失败（回退 ret_fwd_excess）: %s", e)
+    return "ret_fwd_excess"
+
+
+def _industry_by_symbol(store: SqliteStore) -> dict[str, str]:
+    """symbol → 行业名（只读本地 instrument 表，绝不触发网络抓取）。
+
+    IC 监控按与训练相同的 (date, industry) 口径去均值需要行业映射；直接用
+    instrument.industry（训练侧 f_industry_code 即由该表编码而来）。表为空
+    （未灌行业）时返回 {}，调用方回退全市场去均值并打警告。
+    """
+    try:
+        rows = store.query(
+            "SELECT symbol, industry FROM instrument "
+            "WHERE industry IS NOT NULL AND industry!=''")
+        return {str(r["symbol"]): str(r["industry"]) for r in rows}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("行业映射读取失败（回退全市场去均值）: %s", e)
+        return {}
+
+
+def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
+               window_days: int = 30, target_col: str | None = None) -> dict | None:
+    """预测分 vs 已实现**与训练同源**前向收益的 Spearman 秩相关（近 window_days 日）。
+
+    target_col 缺省时从模型注册的 metrics 里读（`model_target_col`）：
+    - `ret_fwd_ind_neutral`：按 (date, industry) 行业内去均值（08-26 起的训练目标）
+    - 其他（含旧模型的 `ret_fwd_excess`）：按当日全市场等权去均值（旧口径）
+    P1-3（2026-10-22）：旧实现恒用全市场超额收益，与行业中性训练目标不同源，
+    系统性低估约 12% → 假触发重训。
+    返回 {ic_mean, ic_std, icir, n_days, target_col}；样本不足返回 None。
+    """
+    if target_col is None:
+        target_col = model_target_col(store, model_version)
     nrow = store.query_one(
         "SELECT COUNT(*) AS n FROM prediction WHERE model_version=?", (model_version,))
     if not nrow or int(nrow["n"]) < 200:
@@ -102,6 +149,11 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
     from aiq.ml.labels import forward_returns
     bars_by_symbol = {sym: g for sym, g in bars.groupby("symbol", sort=False)}
     sym_bars = forward_returns(bars_by_symbol, label_h, cost_rate=0.0)
+    # P1-3：行业中性目标需要 symbol→行业（只读 instrument，不联网）
+    _ind_map = (_industry_by_symbol(store)
+                if target_col == "ret_fwd_ind_neutral" else {})
+    if target_col == "ret_fwd_ind_neutral" and not _ind_map:
+        logger.warning("行业映射为空，IC 监控回退全市场去均值（与训练口径不一致）")
     ics = []
     for d in dates:
         sub = p[p["dstr"] == d]
@@ -120,9 +172,13 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
         if len(realized) < 20:
             continue
         rr = pd.Series(realized)
-        # 超额收益：减当日全市场等权均值（与训练目标 ret_fwd_excess 语义一致，
-        # 避免市场 beta 污染 IC，P0-7）
-        rr = rr - rr.mean()
+        if target_col == "ret_fwd_ind_neutral" and _ind_map:
+            # 与标签生成一致：按 (当日, 行业) 组内去均值（残差=个股相对行业 alpha）
+            _ind = pd.Series([_ind_map.get(s, "未知") for s in rr.index], index=rr.index)
+            rr = rr - rr.groupby(_ind).transform("mean")
+        else:
+            # 旧口径：减当日全市场等权均值（ret_fwd_excess）
+            rr = rr - rr.mean()
         ss = sub.set_index("symbol")["score"].reindex(rr.index)
         mask = ss.notna() & rr.notna()
         if mask.sum() < 20:
@@ -136,7 +192,8 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
     ic_mean = float(np.mean(ics))
     ic_std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
     icir = ic_mean / ic_std if ic_std > 1e-12 else 0.0
-    return {"ic_mean": ic_mean, "ic_std": ic_std, "icir": icir, "n_days": len(ics)}
+    return {"ic_mean": ic_mean, "ic_std": ic_std, "icir": icir,
+            "n_days": len(ics), "target_col": target_col}
 
 
 def should_retrain(store: SqliteStore, cfg: dict) -> tuple[bool, str]:

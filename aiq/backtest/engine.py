@@ -29,6 +29,31 @@ class BacktestResult:
     positions_by_date: list[dict]
     metrics: dict
     benchmark_curve: list[float] | None = None
+    # P（审计 D P1-5）：曲线开头被剔除的 warmup 平盘点数（首个成交日之前）
+    warmup_days: int = 0
+
+
+def _detect_warmup(dates: list[str], equity: list[float],
+                   trades: list[dict]) -> int:
+    """warmup 点数 = 首个成交日之前的曲线点数（保留 1 个锚点）。
+
+    保留锚点是为了让**首笔成交当日的收益**（开盘买入 → 收盘）落在有效窗口内；
+    不保留则等于丢掉第一个交易日。无成交时退化为"首个净值变动点之前"的点数；
+    全程平盘（从未交易）返回 0，交由 metrics 的 min_annualize_days 兜底。
+    """
+    n = len(equity)
+    if not dates or n < 2:
+        return 0
+    i0 = None
+    if trades:
+        ts = str(trades[0].get("ts") or "")[:10]
+        if ts in dates:
+            i0 = dates.index(ts)
+    if i0 is None:
+        _d = np.abs(np.diff(np.asarray(equity, dtype=float)))
+        _nz = np.nonzero(_d > 1e-9)[0]
+        i0 = int(_nz[0]) + 1 if len(_nz) else 0
+    return max(0, min(i0 - 1, n - 2))
 
 
 def _top_k_weights(candidates: list[tuple[str, float]], k: int,
@@ -195,11 +220,31 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
     # 风控卖出不受频率限制（每日独立扫描，见主循环）。
     # P（2026-08-09 参照 qlib TopkDropoutStrategy）：max_drop = 每期最多替换
     # 持仓数（换手上限——D5 实证费用 11.15%/年，成本是最大敌人；0=不限制）。
-    _max_drop = int(_bt.get("max_drop", 0) or 0)
-    _rebal = int(_bt.get("rebalance_every", 0) or 0)
+    # P（审计 D P1-10 双键漂移）：实盘读 signals.rebalance_every_days /
+    # signals.max_drop，回测原来只读 backtest.rebalance_every / backtest.max_drop
+    # ——而 config.yaml 里**根本没有 backtest.\***，回测完全忽略实盘配置（只靠
+    # label_h=20 巧合对齐）。现统一：signals.* 优先，缺失回退 backtest.*，
+    # 并打印实际生效来源。改 signals.rebalance_every_days 时回测结果必须随之变化。
+    _sig_cfg = cfg.get("signals") if isinstance(cfg.get("signals"), dict) else {}
+    _bt_cfg = _bt if isinstance(_bt, dict) else {}
+
+    def _resolve(sig_key: str, bt_key: str, default=0) -> tuple[object, str]:
+        if _sig_cfg.get(sig_key) is not None:
+            return _sig_cfg.get(sig_key), f"signals.{sig_key}"
+        if _bt_cfg.get(bt_key) is not None:
+            return _bt_cfg.get(bt_key), f"backtest.{bt_key}"
+        return default, "default"
+
+    _max_drop, _max_drop_src = _resolve("max_drop", "max_drop", 0)
+    _max_drop = int(_max_drop or 0)
+    _rebal, _rebal_src = _resolve("rebalance_every_days", "rebalance_every", 0)
+    _rebal = int(_rebal or 0)
     if _rebal <= 0:
         _lh = (cfg.get("ml") or {}).get("label_h") or (_bt.get("ml") or {}).get("label_h")
         _rebal = int(_lh) if _lh else 1  # 仅显式配置 label_h 才低频；缺省每日
+        _rebal_src = f"{_rebal_src} → ml.label_h"
+    logger.info("回测换仓参数：rebalance_every=%d（来源 %s）、max_drop=%d（来源 %s）",
+                _rebal, _rebal_src, _max_drop, _max_drop_src)
     _sig_days = [d for d in trade_dates[:-1] if d in signals]
     _sig_pos = {d: k for k, d in enumerate(_sig_days)}
     signal_of_exec = {i + 1: d for i, d in enumerate(trade_dates[:-1])
@@ -233,11 +278,23 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             _pos_frac = None
             _max_frac_sig = None
             _max_pos_sig = None
+            _sell_recs: list[str] = []
             if isinstance(_sig, dict):
                 _recs = _sig["recs"]
                 _pos_frac = float(_sig.get("position_frac", 0.05))
                 _max_frac_sig = _sig.get("max_frac")
                 _max_pos_sig = _sig.get("max_positions")
+                # P（审计 D-5 回放卖出语义修复）：卖出信号与买入候选**分流**。
+                # 旧实现把 sell 混进 recs 且丢弃 action → 引擎把卖出标的当买入
+                # 候选处理，卖出建议被彻底忽略（回放卖出腿丢失）。
+                _sell_recs = [str(s).zfill(6) for s in (_sig.get("sells") or [])]
+                _buys_only: list[tuple[str, float]] = []
+                for _it in _recs:
+                    if len(_it) >= 3 and str(_it[2]) == "sell":
+                        _sell_recs.append(str(_it[0]).zfill(6))
+                    else:
+                        _buys_only.append((str(_it[0]).zfill(6), float(_it[1])))
+                _recs = _buys_only
             else:
                 _recs = _sig
             if target_provider is not None:
@@ -252,53 +309,84 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             else:
                 _wp = float(_bt.get("weight_power", 2.0))
                 target = _top_k_weights(_recs, top_k, min_score, weight_power=_wp)
+            # ---- 目标持仓集 / 名额 / 卖出集（审计 D P1-3 满仓换仓修复）----
+            # 旧实现先按"满仓"把 target 裁成"仅持仓交集"——候选全部为新标的时
+            # target 直接被裁成空集，随后"持仓 ∉ target"推出卖出集 = 全部持仓，
+            # 而买入腿已无候选 → **当日清仓且一笔不买（净持仓归零）**，下个周期
+            # 再全量重建，费用/换手被大幅虚增。现改为：先算新候选排名与名额，
+            # 用"卖出释放的名额"成对补回新候选（与实盘 free_slots 同构），
+            # 未让位的持仓本期不动。
+            # held_scores: {持仓 symbol: 当日分数}（回放传入原始/最终分，用于
+            # "不卖高买低"比较——候选分未覆盖持仓时旧实现按 0 处理=恒让位）。
+            _score_of: dict[str, float] = {}
+            if isinstance(_sig, dict) and isinstance(_sig.get("held_scores"), dict):
+                _score_of = {str(k).zfill(6): float(v)
+                             for k, v in _sig["held_scores"].items()}
+            _score_of.update(dict(_recs))
             # 持仓数上限：dict 路径用当日 regime 档（与实盘同源），list 路径用基础档
             _np_eff = int(_max_pos_sig) if _max_pos_sig else _max_positions
-            # P（2026-08-09 同构）：持仓数上限（实盘 enforce_portfolio_caps 语义）——
-            # 持仓已满时新候选不买；未满时按信号分保留剩余名额
-            if _np_eff > 0:
-                _n_hold = len(broker.positions)
-                _new = [s for s in target if s not in broker.positions]
-                if _n_hold >= _np_eff and _new:
-                    target = {s: w for s, w in target.items()
-                              if s in broker.positions}
-                elif _new and len(_new) > (_np_eff - _n_hold):
-                    _room = _np_eff - _n_hold
-                    _sc = dict(_recs)
-                    _keep = set(sorted(_new, key=lambda s: _sc.get(s, 0.0),
-                                       reverse=True)[:_room])
-                    target = {s: w for s, w in target.items()
-                              if s in broker.positions or s in _keep}
-            # P（2026-08-09 qlib TopkDropout）：换手上限——只保留信号分最高的
-            # max_drop 只新候选（其余保持持仓现状）；配合下方"只卖最低分"实现
-            # 每期最多替换 max_drop 只（qlib method_buy=top / method_sell=bottom）。
+            _held = list(broker.positions.keys())
+            _new = [s for s in target if s not in broker.positions
+                    and s not in _sell_recs]
+            _new.sort(key=lambda s: _score_of.get(s, 0.0), reverse=True)
+            # 换手上限：每期最多新开 max_drop 只（qlib method_buy=top）
             if _max_drop > 0:
-                _sc = dict(_recs)
-                _news = [s for s in target if s not in broker.positions]
-                if _news:
-                    _news.sort(key=lambda s: _sc.get(s, 0.0), reverse=True)
-                    _keep_new = set(_news[:_max_drop])
-                    target = {s: w for s, w in target.items()
-                              if s in broker.positions or s in _keep_new}
-            exec_date = date
-            closes = _closes_by_date(broker.positions, bars_lookup, exec_date)
-            total = broker.total_asset(closes)
-            threshold_v = rebalance_threshold * total
-            _sell_candidates = [s for s in broker.positions.keys()
-                                if s not in target]
+                _new = _new[:_max_drop]
+            _sell_set: set[str] = {s for s in _sell_recs if s in broker.positions}
+            _hold_as_is: set[str] = set()
+            # 只有"信号驱动"的目标集才允许"未让位的持仓本期不动"；target_provider
+            # （RL 等）给出的是**完整目标权重**，未在目标里的持仓该卖就卖。
+            _sig_driven = target_provider is None
+            if _np_eff > 0:
+                _room = max(0, _np_eff - len(_held))
+                if len(_new) > _room:
+                    # 名额不足 → 卖出释放名额（成对换仓）。只淘汰分数**低于新买
+                    # 最低分**的持仓（不卖高买低）；分数未知的持仓保守保留。
+                    _need = len(_new) - _room
+                    _min_new = min((_score_of.get(s, 0.0) for s in _new), default=None)
+                    _evictable = [s for s in _held
+                                  if s in _score_of and s not in target
+                                  and s not in _sell_set]
+                    if _min_new is not None:
+                        _evictable = [s for s in _evictable
+                                      if _score_of.get(s, 0.0) < _min_new]
+                    _evictable.sort(key=lambda s: _score_of.get(s, 0.0))
+                    _evict = _evictable[:_need]
+                    _sell_set.update(_evict)
+                    _room += len(_evict)
+                    # 未被淘汰的持仓本期不动——否则"清仓且一笔不买"照样发生
+                    if _sig_driven:
+                        _hold_as_is = set(_held) - _sell_set
+                _new = _new[:_room]
+            target = {s: w for s, w in target.items()
+                      if s in _new or (s in broker.positions and s not in _sell_set)}
+            _sell_candidates = [s for s in broker.positions
+                                if s not in target and s not in _hold_as_is]
+            # P（2026-08-10 参照 qlib TopkDropout comb）：不卖高买低——有
+            # 新买候选时，只允许卖出分数低于新买最低分的持仓（防无意义换手损耗）。
+            # 让位卖出（_sell_set）与显式卖出信号不受此限。
+            if _new:
+                _min_new = min(_score_of.get(s, 0.0) for s in _new)
+                _sell_candidates = [s for s in _sell_candidates
+                                    if s in _sell_set or s in _sell_recs
+                                    or _score_of.get(s, 0.0) < _min_new]
             if _max_drop > 0 and _sell_candidates:
                 # qlib method_sell=bottom：只卖信号分最低的 max_drop 只
-                _sc = dict(_recs)
-                _sell_candidates.sort(key=lambda s: _sc.get(s, 0.0))
+                _sell_candidates.sort(key=lambda s: _score_of.get(s, 0.0))
                 _sell_candidates = _sell_candidates[:_max_drop]
-            # P（2026-08-10 参照 qlib TopkDropout comb）：不卖高买低——有
-            # 新买候选时，只允许卖出分数低于新买最低分的持仓（防无意义换手损耗）
-            _new_buys = [s for s in target if s not in broker.positions]
-            if _new_buys:
-                _sc = dict(_recs)
-                _min_new = min(_sc.get(s, 0.0) for s in _new_buys)
-                _sell_candidates = [s for s in _sell_candidates
-                                    if _sc.get(s, 0.0) < _min_new]
+            exec_date = date
+            # P（审计 D P1-4 前视修复）：开盘决策的仓位基数改用**决策时刻可知**
+            # 的口径——T-1 收盘总资产（cash 已含今日开盘卖出回款；持仓按 T-1
+            # 收盘价估值）。旧实现用 exec_date 当日**收盘**总资产定仓位，收盘价
+            # 在开盘不可知 → 权重含未来信息（当日大涨/大跌的持仓系统性偏差），
+            # 且"当日先卖后买"的现金约束被高估。
+            _basis_date = trade_dates[i - 1] if i > 0 else None
+            if _basis_date is not None:
+                closes = _closes_by_date(broker.positions, bars_lookup, _basis_date)
+                total = broker.total_asset(closes)
+            else:
+                total = broker.cash  # 首个交易日无 T-1 → 以现金为基期（空仓）
+            threshold_v = rebalance_threshold * total
             for sym in _sell_candidates:
                 bar = _bar(sym, exec_date)
                 if bar.suspended or np.isnan(bar.open):
@@ -311,7 +399,14 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     t = broker.sell(exec_date, sym, pos.available_qty, bar)
                     if t:
                         all_trades.append(t.__dict__)
+            # 卖出腿成交后再核名额：停牌/一字跌停/换手上限都可能让卖出少成交，
+            # "没腾出来的名额"不得被买入腿占用（否则突破 max_positions）。
+            _free_new = (max(0, _np_eff - len(broker.positions))
+                         if _np_eff > 0 else None)
+            _opened = 0
             for sym, w in target.items():
+                if sym in _hold_as_is:
+                    continue
                 bar = _bar(sym, exec_date)
                 if bar.suspended or np.isnan(bar.open):
                     continue
@@ -322,13 +417,27 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                 if bar.limit_up is not None and price >= bar.limit_up * 0.999:
                     continue
                 cur = broker.positions.get(sym)
+                if cur is None and _free_new is not None and _opened >= _free_new:
+                    continue
                 cur_val = cur.qty * price if cur else 0.0
-                diff_val = total * min(w, max_position) - cur_val
-                if abs(diff_val) < threshold_v:
+                _tgt_val = total * min(w, max_position)
+                diff_val = _tgt_val - cur_val
+                # P（审计 D P0-3 熊市死区修复）：**建仓/加仓方向**的再平衡阈值
+                # 改为相对量 min(绝对阈值, 目标金额×0.5)——旧实现 abs(diff) <
+                # 0.05×total 直接 continue，而 bear position_frac=0.03（低宽度
+                # 减半 0.015）恒小于阈值 → **熊市一笔不建**（真实引擎复现 0 笔
+                # 成交，scan 的 bear_pfs 网格实际空转）。减仓方向仍用绝对阈值
+                # （价值型减仓不因目标金额小而变成高频噪声交易）。
+                if diff_val > 0:
+                    if diff_val < min(threshold_v, 0.5 * max(_tgt_val, 0.0)):
+                        continue
+                elif abs(diff_val) < threshold_v:
                     continue
                 if diff_val > 0:
                     t = broker.buy(exec_date, sym, diff_val / price, bar)
                     if t:
+                        if cur is None:
+                            _opened += 1
                         buy_dates[sym] = exec_date
                         days_held[sym] = 0
                 else:
@@ -400,8 +509,22 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             if dates_out:
                 bench_curve = bench_curve[:len(equity_curve)]
 
+    # ---- 指标口径（审计 D P1-5）：剔除 warmup 平盘段 ----
+    # 曲线仍保留完整序列（前端画图连续），但年化/波动/夏普/回撤只在**首个成交日
+    # 起**的有效窗口上计算；`backtest.warmup_days` 可显式覆盖（0/缺省 = 自动）。
+    _warmup = 0
+    if isinstance(_bt, dict):
+        _warmup = int(_bt.get("warmup_days", 0) or 0)
+    if _warmup <= 0:
+        _warmup = _detect_warmup(dates_out, equity_curve, all_trades)
+    _min_ann = 60
+    if isinstance(_bt, dict):
+        _min_ann = int(_bt.get("min_annualize_days", 60) or 60)
     metrics = compute_metrics(np.array(equity_curve), all_trades,
-                              np.array(bench_curve) if bench_curve else None)
+                              np.array(bench_curve) if bench_curve else None,
+                              warmup_days=_warmup, dates=dates_out,
+                              min_annualize_days=_min_ann)
     return BacktestResult(run_id=run_id, equity_curve=equity_curve, dates=dates_out,
                           trades=all_trades, positions_by_date=pos_snapshots,
-                          metrics=metrics, benchmark_curve=bench_curve)
+                          metrics=metrics, benchmark_curve=bench_curve,
+                          warmup_days=_warmup)

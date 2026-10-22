@@ -29,7 +29,9 @@ def scan_strategy(store, cfg, start="2025-08-01", end="2026-08-07",
                            prog=lambda *a, **k: None)
     features, index_bars, bars_by_symbol = (prep["features"], prep["index_bars"],
                                             prep["bars_by_symbol"])
-    models = store.models_timeline("lgb")
+    # P0-5（2026-10-22）：含退役模型——走前回放需要历史各代模型，
+    # 否则时间线只剩最新模型（用未来模型回放历史 = 前视偏差）。
+    models = store.models_timeline("lgb", include_retired=True)
     features, _timeline = predict_walk_forward(models, store, features,
                                                int(cfg["ml"]["label_h"]),
                                                cfg["paths"]["data_dir"],
@@ -60,14 +62,23 @@ def scan_strategy(store, cfg, start="2025-08-01", end="2026-08-07",
                     holdings = _holdings_evolve(result, result.dates)
                 m = result.metrics if isinstance(result.metrics, dict) \
                     else result.metrics.__dict__
+                # P（审计 D P1-6）：短窗口不出年化/夏普（键缺失）→ 用 0 兜底排序，
+                # 并把 effective_days 一并记录（含 warmup 的旧口径不可比）。
                 results.append({
                     "bull_pf": bull_pf, "bear_pf": bear_pf, "wp": wp,
-                    "ret": m.get("total_return", 0), "sharpe": m.get("sharpe", 0),
-                    "dd": m.get("max_drawdown", 0), "trades": len(result.trades)})
-                logger.info("牛%s 熊%s wp%s: 收益%+.2f%% 夏普%.2f 回撤%.1f%% %d笔",
+                    "ret": m.get("total_return", 0),
+                    "sharpe": float(m.get("sharpe") or 0.0),
+                    "dd": m.get("max_drawdown", 0), "trades": len(result.trades),
+                    "warmup_days": m.get("warmup_days"),
+                    "effective_days": m.get("effective_days"),
+                    "effective_start": m.get("effective_start")})
+                logger.info("牛%s 熊%s wp%s: 收益%+.2f%% 夏普%.2f 回撤%.1f%% %d笔"
+                            "（有效窗口 %s 起 %s 日，warmup %s 点）",
                             bull_pf, bear_pf, wp,
-                            m.get("total_return", 0) * 100,
-                            m.get("sharpe", 0), m.get("max_drawdown", 0) * 100,
-                            len(result.trades))
+                            (m.get("total_return") or 0) * 100,
+                            float(m.get("sharpe") or 0.0),
+                            (m.get("max_drawdown") or 0) * 100,
+                            len(result.trades), m.get("effective_start"),
+                            m.get("effective_days"), m.get("warmup_days"))
     results.sort(key=lambda r: -r["sharpe"])
     return results

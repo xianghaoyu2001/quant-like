@@ -95,9 +95,11 @@ def test_predict_walk_forward_segments(tmp_path):
             rows.append({"symbol": f"{600000 + i:06d}", "date": d,
                          **{f"f_a{j}": float(rng.normal()) for j in range(4)}})
     features = pd.DataFrame(rows)
-    out, timeline = predict_walk_forward(store.models_timeline("lgb"), store,
-                                         features, label_h=5,
-                                         data_dir=str(tmp_path))
+    # P0-5（2026-10-22）：走前回放需含退役模型——m2 注册时 m1 已被置 retired，
+    # 回放时间线必须仍能看见 m1（否则只剩最新模型，回放退化=前视偏差）。
+    out, timeline = predict_walk_forward(
+        store.models_timeline("lgb", include_retired=True), store,
+        features, label_h=5, data_dir=str(tmp_path))
     # 2025-12-01 无可用模型 → 整日剔除
     assert "2025-12-01" not in set(out["date"].astype(str))
     # 2026-01-10/20 用 m1，2026-03-15 用 m2

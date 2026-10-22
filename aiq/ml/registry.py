@@ -14,8 +14,15 @@ def gen_version(prefix: str) -> str:
     return f"{prefix}_{now().strftime('%Y%m%d_%H%M%S')}"
 
 
-def gen_model_version() -> str:
-    return gen_version("lgb")
+def gen_model_version(profile: str | None = None) -> str:
+    """模型版本号；profile 非空时追加 `_<profile>` 后缀（分轨模型，2026-10-22）。
+
+    例：lgb_20261023_014500（全市场）/ lgb_20261023_014500_star（科创板轨）。
+    后缀只表达"这条模型属于哪个轨道"；轨道过滤本身走 model_registry.profile
+    （见 SqliteStore.register_model/latest_model），版本号后缀便于人读与日志检索。
+    """
+    ver = gen_version("lgb")
+    return f"{ver}_{profile}" if profile else ver
 
 
 def gen_run_id() -> str:

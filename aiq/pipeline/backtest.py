@@ -72,7 +72,9 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
     timeline: list[dict] = []
     if walk_forward and model_path is None:
         # P0-1 走前回放：每个决策日用当时已训练完成的模型（防样本内偏差）
-        models = store.models_timeline("lgb")
+        # P0-5（2026-10-22）：含退役模型——回放需要历史各代模型，否则退化为
+        # "用最新一代模型回放全历史"（前视偏差）。
+        models = store.models_timeline("lgb", include_retired=True)
         if not models:
             raise RuntimeError("无可用模型，请先训练")
         from aiq.ml.walk_forward import predict_walk_forward
@@ -172,7 +174,12 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
                 logger.info("回测 regime 分段: %s", regime_split)
     except Exception as e:  # noqa: BLE001
         logger.warning("regime 分段统计失败（不影响回测）: %s", e)
-    meta = {"walk_forward": walk_forward, "timeline": timeline}
+    meta = {"walk_forward": walk_forward, "timeline": timeline,
+            # P（审计 D P1-5）：曲线含 200 日 warmup 平盘段——指标已按首个成交日
+            # 剔除，这里落库口径信息，便于事后区分"标称窗口"与"有效窗口"。
+            "warmup_days": getattr(result, "warmup_days", 0),
+            "effective_start": result.metrics.get("effective_start"),
+            "effective_days": result.metrics.get("effective_days")}
     store.insert_backtest_run({
         "run_id": run_id, "config_json": json.dumps(cfg, ensure_ascii=False),
         "data_version": dv, "feature_version": "bt",

@@ -265,6 +265,16 @@ class SqliteStore:
             if "regime" not in cols:
                 self._conn.execute(
                     "ALTER TABLE model_registry ADD COLUMN regime TEXT")
+            # 兼容旧库：model_registry 补 profile 列（分轨模型注册，2026-10-22：
+            # 普通 A 股 / 科创板等轨道各一套模型）。迁移脚本由另一任务负责，
+            # 此处按本仓库 status/regime 的既有惯例做幂等兜底（列已存在则跳过），
+            # 保证写入/读取代码在新旧库上都能工作。
+            if "profile" not in cols:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE model_registry ADD COLUMN profile TEXT")
+                except sqlite3.OperationalError:
+                    pass  # 并发已加列 / 表被重建
             # 兼容旧库：daily_valuation 补 market_cap 列（流通市值 = close ×
             # outstanding_share，新浪日线接口提供；fundamental.market_cap 全 NULL 的替代）
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(daily_valuation)")}
@@ -372,6 +382,14 @@ class SqliteStore:
         rows = self.query(sql, params)
         return rows[0] if rows else None
 
+    def columns(self, table: str) -> set[str]:
+        """表列名集合（用于兼容旧库缺列：status/regime/profile 等由迁移补齐）。"""
+        try:
+            with self._lock:
+                return {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.OperationalError:
+            return set()
+
     # ---------- 日线 ----------
     def upsert_bars(self, rows: list[dict], data_version: str,
                     source: str = "eastmoney") -> None:
@@ -476,15 +494,28 @@ class SqliteStore:
             for r in rows
         ])
 
-    def load_valuation_many(self, symbols: Sequence[str],
-                            data_version: str) -> dict[str, list[dict]]:
-        """批量加载逐日估值，返回 {symbol: rows}。"""
+    def load_valuation_many(self, symbols: Sequence[str], data_version: str,
+                            start: Any = None, end: Any = None) -> dict[str, list[dict]]:
+        """批量加载逐日估值，返回 {symbol: rows}。
+
+        P（2026-10-22）：新增可选时间窗口 start/end（trade_date 闭区间）。
+        旧签名无窗口时对全市场返回 656 万行（生产 OOM 的直接原因）；调用方按
+        训练/推理窗口传 start/end 即可把返回量压到窗口内。传 None 不加条件，
+        保持向后兼容（bt_data 等只取全量历史的调用方无需改动）。
+        """
         if not symbols:
             return {}
         placeholders = ",".join("?" * len(symbols))
         sql = f"SELECT * FROM daily_valuation WHERE symbol IN ({placeholders}) AND data_version=?"
+        params: list[Any] = list(symbols) + [data_version]
+        if start is not None:
+            sql += " AND trade_date>=?"
+            params.append(str(start)[:10])
+        if end is not None:
+            sql += " AND trade_date<=?"
+            params.append(str(end)[:10])
         out: dict[str, list[dict]] = {s: [] for s in symbols}
-        for r in self.query(sql, list(symbols) + [data_version]):
+        for r in self.query(sql, params):
             out.setdefault(r["symbol"], []).append(r)
         return out
 
@@ -618,45 +649,106 @@ class SqliteStore:
 
     # ---------- 模型注册 ----------
     def register_model(self, m: dict) -> None:
-        sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, trained_at, "
-               "params_json, metrics_json, train_end_date, regime) VALUES(?,?,?,?,?,?,?,?)")
-        self.execute(sql, (m["model_version"], m["kind"], m.get("path", ""),
-                           m.get("trained_at", ""), m.get("params_json", "{}"),
-                           m.get("metrics_json", "{}"), m.get("train_end_date", ""),
-                           m.get("regime")))
+        """注册模型（含分轨 profile 与退役机制）。
 
-    def latest_model(self, kind: str = "lgb", regime: str | None = None) -> dict | None:
+        P0-5（2026-10-22）：
+        - 可选 `profile`（分轨：普通 A 股 / 科创板…）写入 model_registry.profile；
+          列缺失的旧库自动降级（不写 profile，保持可用）。
+        - 注册新模型时把**同 kind + profile + regime** 的旧模型置 `retired`：
+          旧实现 status 从不置 retired（42 条 lgb 里 36 条 active），下游
+          latest_model 靠 trained_at 排序碰运气，历史退化模型永远"可被选中"。
+        """
+        profile = m.get("profile")
+        cols = self.columns("model_registry")
+        has_profile = "profile" in cols
+        kind = m.get("kind", "lgb")
+        regime = m.get("regime")
+        # ① 退役同轨道旧模型（只动同 kind+profile+regime，不误伤其它轨道/桶）
+        if has_profile and profile is not None:
+            self.execute(
+                "UPDATE model_registry SET status='retired' "
+                "WHERE kind=? AND regime IS ? AND profile=? AND model_version!=? "
+                "AND (status IS NULL OR status!='retired')",
+                (kind, regime, profile, m["model_version"]))
+        else:
+            self.execute(
+                "UPDATE model_registry SET status='retired' "
+                "WHERE kind=? AND regime IS ? AND profile IS NULL AND model_version!=? "
+                "AND (status IS NULL OR status!='retired')",
+                (kind, regime, m["model_version"]))
+        # ② 写入（新模型恒为 active；INSERT OR REPLACE 对同版本重注册会重置状态）
+        if has_profile:
+            sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, "
+                   "trained_at, params_json, metrics_json, train_end_date, regime, "
+                   "profile, status) VALUES(?,?,?,?,?,?,?,?,?,'active')")
+            self.execute(sql, (m["model_version"], kind, m.get("path", ""),
+                               m.get("trained_at", ""), m.get("params_json", "{}"),
+                               m.get("metrics_json", "{}"), m.get("train_end_date", ""),
+                               regime, profile))
+        else:
+            sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, "
+                   "trained_at, params_json, metrics_json, train_end_date, regime, "
+                   "status) VALUES(?,?,?,?,?,?,?,?,'active')")
+            self.execute(sql, (m["model_version"], kind, m.get("path", ""),
+                               m.get("trained_at", ""), m.get("params_json", "{}"),
+                               m.get("metrics_json", "{}"), m.get("train_end_date", ""),
+                               regime))
+
+    def latest_model(self, kind: str = "lgb", regime: str | None = None,
+                     profile: str | None = None) -> dict | None:
         # P（2026-08-04 H4）：过滤退役模型（退化校准器/质量门淘汰），
         # 旧库无 status 列时（status IS NULL）视为 active。
         # P（2026-08-13 分 regime）：regime 参数按牛/熊/震荡选对应子模型。
         # P（2026-08-13 修复）：regime=None 时**优先返回全量单模型（regime IS NULL）**
         # ——旧实现直接取最新模型，会误取 bull/bear 子模型当全市场用；全量单模型
         # 才是 neutral（震荡市）的保底选择。无全量单模型时回退最新任意模型（旧库兼容）。
+        # P0-5（2026-10-22）：profile 非空时按 `profile=?` 过滤（分轨模型互不串用）；
+        # 不传 profile（None）= 旧行为，不加 profile 条件（向后兼容）。
+        sql = "SELECT * FROM model_registry WHERE kind=?"
+        params: list[Any] = [kind]
+        if profile is not None:
+            if "profile" not in self.columns("model_registry"):
+                # 旧库尚未迁移 profile 列：分轨模型不可能存在
+                return None
+            sql += " AND profile=?"
+            params.append(profile)
+        sql += " AND (status IS NULL OR status!='retired')"
         if regime is not None:
-            rows = self.query(
-                "SELECT * FROM model_registry WHERE kind=? AND regime=? "
-                "AND (status IS NULL OR status!='retired') "
-                "ORDER BY trained_at DESC LIMIT 1", (kind, regime))
+            rows = self.query(sql + " AND regime=? ORDER BY trained_at DESC LIMIT 1",
+                              params + [regime])
         else:
-            rows = self.query(
-                "SELECT * FROM model_registry WHERE kind=? AND regime IS NULL "
-                "AND (status IS NULL OR status!='retired') "
-                "ORDER BY trained_at DESC LIMIT 1", (kind,))
+            rows = self.query(sql + " AND regime IS NULL "
+                              "ORDER BY trained_at DESC LIMIT 1", params)
             if not rows:
-                rows = self.query(
-                    "SELECT * FROM model_registry WHERE kind=? "
-                    "AND (status IS NULL OR status!='retired') "
-                    "ORDER BY trained_at DESC LIMIT 1", (kind,))
+                rows = self.query(sql + " ORDER BY trained_at DESC LIMIT 1", params)
         return rows[0] if rows else None
 
-    def models_timeline(self, kind: str = "lgb", regime: str | None = None) -> list[dict]:
-        """全部模型按训练时间升序（walk-forward 回测用）；regime 可选过滤。"""
+    def models_timeline(self, kind: str = "lgb", regime: str | None = None,
+                        profile: str | None = None,
+                        include_retired: bool = False) -> list[dict]:
+        """全部模型按训练时间升序（walk-forward 回测用）；regime 可选过滤。
+
+        P0-5（2026-10-22）：默认**过滤 retired**——退役模型不再作为"当前代模型"
+        进入模型时间线（旧实现 status 从未置 retired，靠 trained_at 排序碰运气）。
+        `include_retired=True` 时保留退役模型：walk-forward/回测回放需要**历史各代
+        模型**（否则回放会退化成"用最新一代模型回放全历史"，引入前视偏差）。
+        `profile` 可选过滤（不传=全轨道，向后兼容）。
+        """
+        where = ["kind=?"]
+        params: list[Any] = [kind]
+        if not include_retired:
+            where.append("(status IS NULL OR status!='retired')")
         if regime is not None:
-            return self.query(
-                "SELECT * FROM model_registry WHERE kind=? AND regime=? "
-                "ORDER BY trained_at ASC", (kind, regime))
-        return self.query(
-            "SELECT * FROM model_registry WHERE kind=? ORDER BY trained_at ASC", (kind,))
+            where.append("regime=?")
+            params.append(regime)
+        if profile is not None:
+            if "profile" not in self.columns("model_registry"):
+                return []
+            where.append("profile=?")
+            params.append(profile)
+        sql = ("SELECT * FROM model_registry WHERE " + " AND ".join(where)
+               + " ORDER BY trained_at ASC")
+        return self.query(sql, params)
 
     # ---------- 回测 ----------
     def insert_backtest_run(self, run: dict) -> None:

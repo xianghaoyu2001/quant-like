@@ -1,0 +1,149 @@
+{
+  "asof": "2026-10-22",
+  "val_total_rows": 6560728,
+  "val_distinct_symbols": 5917,
+  "val_distinct_dates": 1904,
+  "val_versions": [
+    [
+      "v1",
+      6560728
+    ]
+  ],
+  "instrument_rows": 5533,
+  "instrument_with_industry": 5533,
+  "data_version_used": "v1",
+  "path1": {
+    "name": "FeatureStage load_valuation_many",
+    "window_new": [
+      "2026-06-24",
+      "2026-10-22"
+    ],
+    "old_rows": 6551564,
+    "new_rows": 387613,
+    "ratio": 16.9,
+    "old_count_ms": 922.9,
+    "new_count_ms": 106.2,
+    "plan_old": [
+      "3 0 109 SEARCH daily_valuation USING INDEX sqlite_autoindex_daily_valuation_1 (symbol=?)",
+      "5 0 0 USING INDEX sqlite_autoindex_instrument_1 FOR IN-OPERATOR"
+    ],
+    "plan_new": [
+      "3 0 96 SEARCH daily_valuation USING INDEX sqlite_autoindex_daily_valuation_1 (symbol=? AND trade_date>? AND trade_date<?)",
+      "5 0 0 USING INDEX sqlite_autoindex_instrument_1 FOR IN-OPERATOR"
+    ],
+    "bytes_per_row_list": 280.9,
+    "bytes_per_row_df": 43.7,
+    "bytes_per_row_total": 324.6,
+    "bytes_per_row_sysgetsizeof_upper": 909.4,
+    "old_mb_rows": 1755.0,
+    "old_mb_df": 273.2,
+    "old_mb": 2028.2,
+    "new_mb_rows": 103.8,
+    "new_mb_df": 16.2,
+    "new_mb": 120.0,
+    "saved_mb": 1908.2
+  },
+  "path2": {
+    "name": "_build_ind_state pb 分位",
+    "window_new": [
+      "2023-10-23",
+      "2026-10-22"
+    ],
+    "old_rows": 2406396,
+    "new_rows": 1601560,
+    "ratio": 1.5,
+    "old_count_ms": 838.1,
+    "new_count_ms": 934.7,
+    "plan_old": [
+      "2 0 216 SCAN daily_valuation"
+    ],
+    "plan_new": [
+      "2 0 216 SCAN daily_valuation"
+    ],
+    "bytes_per_row_rows": 192.9,
+    "bytes_per_row": 8.2,
+    "old_mb": 461.5,
+    "new_mb": 307.2,
+    "saved_mb": 154.4
+  },
+  "both_paths_saved_mb": 2062.6,
+  "peak_old_mb": 2489.7,
+  "peak_new_mb": 427.2,
+  "path1_window_sensitivity": {
+    "30d": {
+      "rows": 12642,
+      "mb": 3.9
+    },
+    "60d": {
+      "rows": 130969,
+      "mb": 40.5
+    },
+    "120d": {
+      "rows": 387613,
+      "mb": 120.0
+    }
+  },
+  "incident_asof_20260930": {
+    "path1_old_rows": 6551564,
+    "path1_new_rows": 481965,
+    "path2_old_rows": 2406396,
+    "path2_new_rows": 1625426
+  },
+  "pb_window_sensitivity": {
+    "1y": {
+      "rows": 737117,
+      "mb": 141.4
+    },
+    "2y": {
+      "rows": 1207626,
+      "mb": 231.6
+    },
+    "3y": {
+      "rows": 1601560,
+      "mb": 307.2
+    },
+    "5y": {
+      "rows": 2320821,
+      "mb": 445.1
+    }
+  },
+  "pb_pct_parity": {
+    "industries": [
+      "基础化工",
+      "机械设备",
+      "汽车"
+    ],
+    "rows_full": 351027,
+    "rows_window_3y": 240576,
+    "tail_dates": [
+      "2026-09-08",
+      "2026-09-09",
+      "2026-09-10",
+      "2026-09-11",
+      "2026-09-12",
+      "2026-09-13",
+      "2026-09-14",
+      "2026-09-15",
+      "2026-09-16",
+      "2026-09-17",
+      "2026-09-18",
+      "2026-09-19",
+      "2026-09-20",
+      "2026-09-21",
+      "2026-09-22",
+      "2026-09-23",
+      "2026-09-24",
+      "2026-09-25",
+      "2026-09-26",
+      "2026-09-27"
+    ],
+    "compared_cells": 60,
+    "max_abs_diff": 0.0,
+    "na_mismatch": 0,
+    "picked_by_size": [
+      "机械设备",
+      "基础化工",
+      "汽车"
+    ]
+  }
+}

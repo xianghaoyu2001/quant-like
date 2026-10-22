@@ -1,0 +1,87 @@
+{
+ "mode": "before",
+ "note": "基线 commit 8b76f4f 的 engine.py（git show 加载）+ 旧指标公式",
+ "dataset": {
+  "days": 300,
+  "warmup_end": 200,
+  "signals_from": "2024-10-08",
+  "symbols": 24,
+  "top_k": 8
+ },
+ "A_bear_pf_0.03": {
+  "n_trades": 0,
+  "n_buy": 0,
+  "n_sell": 0,
+  "zero_position_days": 300,
+  "max_positions_seen": 0,
+  "flat_prefix_points": 0,
+  "curve_points": 300,
+  "first_trade": null,
+  "warmup_days": null,
+  "metrics": {
+   "benchmark_return": 0.09383136599584319,
+   "total_return": 0.0,
+   "annual_return": 0.0,
+   "annual_vol": 0.0,
+   "sharpe": 0.0,
+   "max_drawdown": 0.0,
+   "max_drawdown_date": 0,
+   "n_trades": 0,
+   "win_rate": 0.0,
+   "avg_pnl": 0.0,
+   "profit_factor": 0.0
+  },
+  "legacy_formula_on_new_curve": {
+   "benchmark_return": 0.09383136599584319,
+   "total_return": 0.0,
+   "annual_return": 0.0,
+   "annual_vol": 0.0,
+   "sharpe": 0.0,
+   "max_drawdown": 0.0,
+   "max_drawdown_date": 0,
+   "n_trades": 0,
+   "win_rate": 0.0,
+   "avg_pnl": 0.0,
+   "profit_factor": 0.0
+  },
+  "legacy_formula_effective": null
+ },
+ "B_full_new_candidates": {
+  "n_trades": 792,
+  "n_buy": 400,
+  "n_sell": 392,
+  "zero_position_days": 250,
+  "max_positions_seen": 8,
+  "flat_prefix_points": 201,
+  "curve_points": 300,
+  "first_trade": "2024-10-09",
+  "warmup_days": null,
+  "metrics": {
+   "benchmark_return": 0.09383136599584319,
+   "total_return": -0.09341012028398799,
+   "annual_return": -0.07932684613720709,
+   "annual_vol": 0.01973948059947512,
+   "sharpe": -5.0318875229092015,
+   "max_drawdown": -0.09632513572162826,
+   "max_drawdown_date": 293,
+   "n_trades": 792,
+   "win_rate": 0.42857142857142855,
+   "avg_pnl": -218.79869116957298,
+   "profit_factor": 0.537589143946689
+  },
+  "legacy_formula_on_new_curve": {
+   "benchmark_return": 0.09383136599584319,
+   "total_return": -0.09341012028398799,
+   "annual_return": -0.07932684613720709,
+   "annual_vol": 0.01973948059947512,
+   "sharpe": -5.0318875229092015,
+   "max_drawdown": -0.09632513572162826,
+   "max_drawdown_date": 293,
+   "n_trades": 792,
+   "win_rate": 0.42857142857142855,
+   "avg_pnl": -218.79869116957298,
+   "profit_factor": 0.537589143946689
+  },
+  "legacy_formula_effective": null
+ }
+}

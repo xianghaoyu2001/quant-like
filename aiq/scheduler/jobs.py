@@ -55,48 +55,75 @@ def close_summary() -> None:
         return
     cfg = load_config()
     store = _store(cfg)
-    try:
-        paper = PaperAccount(store, cfg)
-        prices = {}
-        snap = store.query("SELECT symbol, price FROM realtime_snapshot WHERE ts=(SELECT MAX(ts) FROM realtime_snapshot)")
-        for r in snap:
-            prices[r["symbol"]] = r["price"]
-        s = paper.mark_to_market(prices, now().isoformat())
-        init = float(cfg["paper"]["initial_capital"])
-        total = s.total_asset
-        # 今日盈亏 = 今日权益 - 上一收盘权益（P2-8；无历史时按初始资金）
+    # P（2026-10-22 板块双轨）：每个轨各推一条收盘总结（账户/持仓/权益都隔离）。
+    # 旧实现只读 id=1 的单一账户——分轨后会把两轨的持仓算进同一个组合。
+    from aiq.profiles import (LEGACY, has_column, profile_cfg, profile_names,
+                              profile_spec)
+    _names = profile_names(cfg)
+    for _pf in _names:
+        try:
+            _c = profile_cfg(cfg, _pf) if _pf != LEGACY else cfg
+            _close_summary_one(store, _c, _pf, profile_spec(cfg, _pf).get("label") or _pf)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("收盘总结失败（轨 %s）: %s", _pf, e)
+
+
+def _close_summary_one(store, cfg: dict, profile: str, label: str) -> None:
+    """单轨收盘总结（原 close_summary 主体，按轨参数化）。"""
+    from aiq.profiles import LEGACY, has_column, profile_names
+    _pc = has_column(store, "paper_position")
+    paper = PaperAccount(store, cfg, profile=profile)
+    prices = {}
+    snap = store.query("SELECT symbol, price FROM realtime_snapshot "
+                       "WHERE ts=(SELECT MAX(ts) FROM realtime_snapshot)")
+    for r in snap:
+        prices[r["symbol"]] = r["price"]
+    s = paper.mark_to_market(prices, now().isoformat())
+    init = float(cfg["paper"]["initial_capital"])
+    total = s.total_asset
+    # 今日盈亏 = 今日权益 - 上一收盘权益（P2-8；无历史时按初始资金）
+    if _pc and profile != LEGACY:
+        prev = store.query_one(
+            "SELECT total_asset FROM paper_equity WHERE profile=? AND ts<? "
+            "ORDER BY ts DESC LIMIT 1", (profile, now().strftime("%Y-%m-%d")))
+    else:
         prev = store.query_one(
             "SELECT total_asset FROM paper_equity WHERE ts<? ORDER BY ts DESC LIMIT 1",
             (now().strftime("%Y-%m-%d"),))
-        day_pnl = total - (float(prev["total_asset"]) if prev else init)
-        recs = store.query("SELECT COUNT(*) AS n FROM recommendation WHERE ts>=?", (now().strftime("%Y-%m-%d 00:00:00"),))
-        pos_lines = []
-        for p in s.positions[:5]:
-            pnl = (p["last_price"] - p["avg_cost"]) * p["qty"]
-            pos_lines.append(f"{p['symbol']} {pnl:+,.0f}")
-        title = f"AI量化收盘总结 {now().strftime('%Y-%m-%d')}"
-        # P（2026-08-05 用户要求）：收盘总结推**详细持仓报告**（含建议/打分/止盈
-        # 止损线）——原简版只有总资产/盈亏。
-        try:
-            from aiq.notify.report import build_holdings_report
-            detail = build_holdings_report(store, cfg)
-            text = (f"📊 AI量化收盘总结 {now().strftime('%Y-%m-%d')}\n"
-                    f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
-                    f"━━━━━━━━━━━━━━\n"
-                    + detail)
-        except Exception as _e:  # noqa: BLE001
-            logger.warning("详细收盘报告生成失败（回退简版）: %s", _e)
-            text = (f"AI量化收盘总结 {now().strftime('%Y-%m-%d')}\n"
-                    f"总资产 {total:,.0f} 元（现金 {s.cash:,.0f} + 市值 {s.market_value:,.0f}）\n"
-                    f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
-                    f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
-                    + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
-                    + f"持仓 {len(s.positions)} 只")
-        # P（2026-08-11 统一）：微信失败自动邮件兜底（push_with_fallback 复用 store）
-        from aiq.notify.notifier import push_with_fallback
-        push_with_fallback(store, title, text)
-    except Exception as e:  # noqa: BLE001
-        logger.exception("收盘总结失败: %s", e)
+    day_pnl = total - (float(prev["total_asset"]) if prev else init)
+    if _pc and profile != LEGACY:
+        recs = store.query(
+            "SELECT COUNT(*) AS n FROM recommendation WHERE profile=? AND ts>=?",
+            (profile, now().strftime("%Y-%m-%d 00:00:00")))
+    else:
+        recs = store.query("SELECT COUNT(*) AS n FROM recommendation WHERE ts>=?",
+                           (now().strftime("%Y-%m-%d 00:00:00"),))
+    pos_lines = []
+    for p in s.positions[:5]:
+        pnl = (p["last_price"] - p["avg_cost"]) * p["qty"]
+        pos_lines.append(f"{p['symbol']} {pnl:+,.0f}")
+    _tag = f"【{label}】" if len(profile_names(cfg)) > 1 else ""
+    title = f"AI量化收盘总结{_tag} {now().strftime('%Y-%m-%d')}"
+    # P（2026-08-05 用户要求）：收盘总结推**详细持仓报告**（含建议/打分/止盈
+    # 止损线）——原简版只有总资产/盈亏。
+    try:
+        from aiq.notify.report import build_holdings_report
+        detail = build_holdings_report(store, cfg, profile=profile)
+        text = (f"📊 AI量化收盘总结{_tag} {now().strftime('%Y-%m-%d')}\n"
+                f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
+                f"━━━━━━━━━━━━━━\n"
+                + detail)
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("详细收盘报告生成失败（回退简版）: %s", _e)
+        text = (f"AI量化收盘总结{_tag} {now().strftime('%Y-%m-%d')}\n"
+                f"总资产 {total:,.0f} 元（现金 {s.cash:,.0f} + 市值 {s.market_value:,.0f}）\n"
+                f"今日盈亏 {day_pnl:+,.0f} 元（累计 {(total / init - 1):+.2%}）\n"
+                f"今日推荐 {recs[0]['n'] if recs else 0} 条\n"
+                + (f"持仓盈亏：{'；'.join(pos_lines)}\n" if pos_lines else "")
+                + f"持仓 {len(s.positions)} 只")
+    # P（2026-08-11 统一）：微信失败自动邮件兜底（push_with_fallback 复用 store）
+    from aiq.notify.notifier import push_with_fallback
+    push_with_fallback(store, title, text)
 
 
 def daily_update() -> None:
@@ -222,14 +249,23 @@ def retrain_check() -> None:
     cfg = load_config()
     store = _store(cfg)
     from aiq.pipeline.auto import should_retrain
+    from aiq.profiles import profile_names, profile_spec
     try:
         need, reason = should_retrain(store, cfg)
         if not need:
             logger.info("自训练检查：%s", reason)
             return
         logger.info("自训练触发：%s", reason)
-        run_training(cfg)
-        logger.info("自训练完成")
+        # P（2026-10-22 板块双轨）：逐轨重训。每轨只用自己的 boards 训练，
+        # 特征在并集上只建一次（train.py 内部实现），第二轨命中缓存。
+        _names = profile_names(cfg)
+        for _pf in _names:
+            _boards = [str(b) for b in (profile_spec(cfg, _pf).get("boards") or [])]
+            try:
+                _v = run_training(cfg, profile=_pf, boards=_boards or None)
+                logger.info("自训练完成（轨 %s）: %s", _pf, _v)
+            except Exception as _e:  # noqa: BLE001
+                logger.exception("自训练失败（轨 %s）: %s", _pf, _e)
     except Exception as e:  # noqa: BLE001
         logger.exception("自训练失败: %s", e)
 

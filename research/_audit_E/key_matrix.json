@@ -1,0 +1,3580 @@
+[
+ {
+  "key": "paths.data_dir",
+  "value": "D:/ai-quant-data",
+  "n_hits": 73,
+  "hits": [
+   {
+    "file": "aiq\\cli.py",
+    "line": 36,
+    "code": "p = Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"logging\"].get(\"file\", \"logs/aiq.log\")"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 53,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 81,
+    "code": "data_dir = _Path(cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 142,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 159,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 198,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 212,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 227,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 244,
+    "code": "qr_path = Path(cfg[\"paths\"][\"data_dir\"]) / \"weixin_qrcode.png\""
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 256,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 270,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 285,
+    "code": "out_path = Path(cfg[\"paths\"][\"data_dir\"]) / \"orders\" / f\"orders_{d}.csv\""
+   },
+   {
+    "file": "aiq\\config.py",
+    "line": 113,
+    "code": "data_dir = cfg[\"paths\"].get(\"data_dir\", \"\")"
+   },
+   {
+    "file": "aiq\\config.py",
+    "line": 115,
+    "code": "cfg[\"paths\"][\"data_dir\"] = str((PROJECT_ROOT / data_dir).resolve())"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 35,
+    "code": "cfg[\"paths\"][\"data_dir\"],"
+   },
+   {
+    "file": "aiq\\common\\calendar.py",
+    "line": 25,
+    "code": "return Path(cfg[\"paths\"][\"data_dir\"]) / \"trade_calendar.json\""
+   },
+   {
+    "file": "aiq\\common\\selfcheck.py",
+    "line": 72,
+    "code": "dd = pathlib.Path(cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\common\\task_lock.py",
+    "line": 77,
+    "code": "if not acquire_task_lock(cfg[\"paths\"][\"data_dir\"], name):"
+   },
+   {
+    "file": "aiq\\common\\task_lock.py",
+    "line": 83,
+    "code": "release_task_lock(cfg[\"paths\"][\"data_dir\"], name)"
+   },
+   {
+    "file": "aiq\\ml\\tuning.py",
+    "line": 150,
+    "code": "storage_path=str(Path(cfg[\"paths\"][\"data_dir\"]) / \"ray_results\")),"
+   },
+   {
+    "file": "aiq\\notify\\weixin_channel.py",
+    "line": 57,
+    "code": "return Path(cfg[\"paths\"][\"data_dir\"]) / \"weixin_context.json\""
+   },
+   {
+    "file": "aiq\\notify\\weixin_login.py",
+    "line": 72,
+    "code": "_raw_path = Path(load_config()[\"paths\"][\"data_dir\"]) / \"weixin_login_raw.json\""
+   },
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 30,
+    "code": "return Path(cfg[\"paths\"][\"data_dir\"]) / \".aiq_paused\""
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 53,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 81,
+    "code": "cfg[\"paths\"][\"data_dir\"], allow_future_trained=allow_future_trained)"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 88,
+    "code": "model_path = registry.resolve_model_path(m[\"path\"], cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 29,
+    "code": "return SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 57,
+    "code": "lock_path = Path(cfg[\"paths\"][\"data_dir\"]) / \"cycle.lock\""
+   },
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 76,
+    "code": "lock_path = Path(cfg[\"paths\"][\"data_dir\"]) / \"cycle.lock\""
+   },
+   {
+    "file": "aiq\\pipeline\\progress.py",
+    "line": 22,
+    "code": "return Path(cfg[\"paths\"][\"data_dir\"]) / f\"{task}_progress.json\""
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 211,
+    "code": "store = store or SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 234,
+    "code": "models, store, features, int(cfg[\"ml\"][\"label_h\"]), cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 302,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 110,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 169,
+    "code": "cache_file = feature_cache_path(cfg[\"paths\"][\"data_dir\"], dv)"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 371,
+    "code": "model_dir = Path(cfg[\"paths\"][\"data_dir\"]) / \"models\""
+   },
+   {
+    "file": "aiq\\rl\\inference.py",
+    "line": 73,
+    "code": "model_dir = Path(cfg[\"paths\"][\"data_dir\"]) / \"models\""
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 27,
+    "code": "return SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 115,
+    "code": "if not acquire_task_lock(_cfg[\"paths\"][\"data_dir\"], \"daily_update\"):"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 121,
+    "code": "release_task_lock(_cfg[\"paths\"][\"data_dir\"], \"daily_update\")"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 241,
+    "code": "if not acquire_task_lock(_cfg[\"paths\"][\"data_dir\"], \"valuation_backfill\"):"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 252,
+    "code": "release_task_lock(_cfg[\"paths\"][\"data_dir\"], \"valuation_backfill\")"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 70,
+    "code": "ctx.cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 104,
+    "code": "_dd = _Path(ctx.cfg[\"paths\"][\"data_dir\"]) / \"models\""
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 112,
+    "code": "ctx.cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "scripts\\backfill_sentiment.py",
+    "line": 52,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\backfill_suspension.py",
+    "line": 31,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\backup_db.py",
+    "line": 23,
+    "code": "data_dir = pathlib.Path(cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 57,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 109,
+    "code": "tmp_dir = pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / \"models\""
+   },
+   {
+    "file": "scripts\\eval_model_quality.py",
+    "line": 61,
+    "code": "p = registry.resolve_model_path(r[\"path\"], cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "scripts\\eval_model_quality.py",
+    "line": 202,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 37,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\fetch_daily_baostock.py",
+    "line": 121,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\fetch_valuation.py",
+    "line": 70,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\migrate_schema.py",
+    "line": 68,
+    "code": "db = pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"]"
+   },
+   {
+    "file": "scripts\\portable_check.py",
+    "line": 25,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\reconcile.py",
+    "line": 92,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\vote_holdings.py",
+    "line": 30,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\vote_holdings.py",
+    "line": 37,
+    "code": "model_path = registry.resolve_model_path(model_row[\"path\"], cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "scripts\\vote_holdings.py",
+    "line": 72,
+    "code": "cache_file = feature_cache_path(cfg[\"paths\"][\"data_dir\"], dv)"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 35,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 823,
+    "code": "data_dir = cfg[\"paths\"][\"data_dir\"]"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 908,
+    "code": "model_dir = Path(cfg[\"paths\"][\"data_dir\"]) / \"models\""
+   },
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 36,
+    "code": "cfg={\"paths\": {\"data_dir\": str(tmp_path)},"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 14,
+    "code": "\"paths\": {\"data_dir\": str(tmp_path), \"db_file\": \"test.db\"},"
+   },
+   {
+    "file": "tests\\test_ic_weighted_ensemble.py",
+    "line": 141,
+    "code": "cfg={\"paths\": {\"data_dir\": str(tmp_path)},"
+   },
+   {
+    "file": "tests\\test_progress.py",
+    "line": 12,
+    "code": "cfg = {\"paths\": {\"data_dir\": str(tmp_path)}}"
+   },
+   {
+    "file": "tests\\test_progress.py",
+    "line": 34,
+    "code": "cfg = {\"paths\": {\"data_dir\": str(tmp_path)}}"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 180,
+    "code": "\"paths\": {\"data_dir\": \"nonexistent\"},  # RL 目录缺失 → 建议为空"
+   },
+   {
+    "file": "tests\\test_stage_fatal.py",
+    "line": 18,
+    "code": "cfg={\"paths\": {\"data_dir\": str(tmp_path)}},"
+   },
+   {
+    "file": "tests\\test_task_lock.py",
+    "line": 46,
+    "code": "lambda: {\"paths\": {\"data_dir\": d}})"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 68,
+    "code": "\"paths\": {\"data_dir\": str(tmp_path), \"db_file\": \"test.db\"},"
+   }
+  ]
+ },
+ {
+  "key": "paths.db_file",
+  "value": "aiq.db",
+  "n_hits": 29,
+  "hits": [
+   {
+    "file": "aiq\\cli.py",
+    "line": 53,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 142,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 159,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 198,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 212,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 227,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 256,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\cli.py",
+    "line": 270,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 53,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 29,
+    "code": "return SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 211,
+    "code": "store = store or SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 302,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 110,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 27,
+    "code": "return SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\backfill_sentiment.py",
+    "line": 52,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\backfill_suspension.py",
+    "line": 31,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\backup_db.py",
+    "line": 24,
+    "code": "db = data_dir / cfg[\"paths\"][\"db_file\"]"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 57,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\eval_model_quality.py",
+    "line": 202,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 37,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\fetch_daily_baostock.py",
+    "line": 121,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\fetch_valuation.py",
+    "line": 70,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\migrate_schema.py",
+    "line": 68,
+    "code": "db = pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"]"
+   },
+   {
+    "file": "scripts\\portable_check.py",
+    "line": 25,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\reconcile.py",
+    "line": 92,
+    "code": "store = SqliteStore(pathlib.Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "scripts\\vote_holdings.py",
+    "line": 30,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 35,
+    "code": "store = SqliteStore(Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"paths\"][\"db_file\"])"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 14,
+    "code": "\"paths\": {\"data_dir\": str(tmp_path), \"db_file\": \"test.db\"},"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 68,
+    "code": "\"paths\": {\"data_dir\": str(tmp_path), \"db_file\": \"test.db\"},"
+   }
+  ]
+ },
+ {
+  "key": "universe.boards",
+  "value": [
+   "688",
+   "689",
+   "300",
+   "301",
+   "600",
+   "601",
+   "603",
+   "605",
+   "000",
+   "001",
+   "002",
+   "003"
+  ],
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 10,
+    "code": "boards = [str(b) for b in cfg[\"universe\"][\"boards\"]]"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 16,
+    "code": "CFG = {\"universe\": {\"boards\": [\"300\", \"688\"], \"include_main_board\": False,"
+   }
+  ]
+ },
+ {
+  "key": "universe.include_main_board",
+  "value": false,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 11,
+    "code": "include_main = cfg[\"universe\"][\"include_main_board\"]"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 16,
+    "code": "CFG = {\"universe\": {\"boards\": [\"300\", \"688\"], \"include_main_board\": False,"
+   }
+  ]
+ },
+ {
+  "key": "universe.exclude_st",
+  "value": true,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 12,
+    "code": "exclude_st = cfg[\"universe\"][\"exclude_st\"]"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 17,
+    "code": "\"exclude_st\": True, \"min_market_cap\": 0.0,"
+   }
+  ]
+ },
+ {
+  "key": "universe.min_market_cap",
+  "value": 2000000000.0,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 13,
+    "code": "min_cap = float(cfg[\"universe\"].get(\"min_market_cap\", 0) or 0)"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 17,
+    "code": "\"exclude_st\": True, \"min_market_cap\": 0.0,"
+   }
+  ]
+ },
+ {
+  "key": "universe.min_price",
+  "value": 5.0,
+  "n_hits": 6,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 14,
+    "code": "min_price = float(cfg[\"universe\"].get(\"min_price\", 0) or 0)"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 21,
+    "code": "assert cfg1[\"universe\"][\"min_price\"] == 1.0"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 23,
+    "code": "cfg1[\"universe\"][\"min_price\"] = 999.0"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 24,
+    "code": "assert c.load_config()[\"universe\"][\"min_price\"] == 1.0"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 28,
+    "code": "assert c.load_config()[\"universe\"][\"min_price\"] == 2.0"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 18,
+    "code": "\"min_price\": 5.0, \"max_price\": 500.0}}"
+   }
+  ]
+ },
+ {
+  "key": "universe.max_price",
+  "value": 500.0,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\data\\universe.py",
+    "line": 15,
+    "code": "max_price = float(cfg[\"universe\"].get(\"max_price\", 1e9) or 1e9)"
+   },
+   {
+    "file": "tests\\test_universe_holdings.py",
+    "line": 18,
+    "code": "\"min_price\": 5.0, \"max_price\": 500.0}}"
+   }
+  ]
+ },
+ {
+  "key": "universe.top_n_candidates",
+  "value": 20,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 48,
+    "code": "cap = ctx.cfg[\"universe\"][\"top_n_candidates\"] + len(holdings)"
+   }
+  ]
+ },
+ {
+  "key": "ml.label_h",
+  "value": 20,
+  "n_hits": 16,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 201,
+    "code": "_lh = (cfg.get(\"ml\") or {}).get(\"label_h\") or (_bt.get(\"ml\") or {}).get(\"label_h\")"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 34,
+    "code": "int(cfg[\"ml\"][\"label_h\"]),"
+   },
+   {
+    "file": "aiq\\ml\\tuning.py",
+    "line": 34,
+    "code": "h = int(cfg[\"ml\"][\"label_h\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 153,
+    "code": "ic = compute_ic(store, m[\"model_version\"], cfg[\"ml\"][\"label_h\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 161,
+    "code": "_ic = compute_ic(store, _rm[\"model_version\"], cfg[\"ml\"][\"label_h\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 80,
+    "code": "models, store, features, int(cfg[\"ml\"][\"label_h\"]),"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 234,
+    "code": "models, store, features, int(cfg[\"ml\"][\"label_h\"]), cfg[\"paths\"][\"data_dir\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 233,
+    "code": "labeled = make_labels(features, bars_by_symbol, cfg[\"ml\"][\"label_h\"],"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 337,
+    "code": "h = cfg[\"ml\"][\"label_h\"]"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 91,
+    "code": "_every = int(ctx.cfg.get(\"ml\", {}).get(\"label_h\", 1) or 1)"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 59,
+    "code": "h = cfg[\"ml\"][\"label_h\"]"
+   },
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 39,
+    "code": "h = cfg[\"ml\"][\"label_h\"]"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 900,
+    "code": "ic_info = _cached_ic(m[\"model_version\"], cfg[\"ml\"][\"label_h\"])"
+   },
+   {
+    "file": "tests\\test_auto_ic.py",
+    "line": 67,
+    "code": "cfg = {\"ml\": {\"label_h\": 5, \"ic_retrain_threshold\": 0.02,"
+   },
+   {
+    "file": "tests\\test_auto_ic.py",
+    "line": 77,
+    "code": "cfg = {\"ml\": {\"label_h\": 5, \"ic_retrain_threshold\": 0.02,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 70,
+    "code": "\"label_h\": 5, \"label_threshold\": 0.03,"
+   }
+  ]
+ },
+ {
+  "key": "ml.residual_neutral_size",
+  "value": false,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 256,
+    "code": "if bool(cfg.get(\"ml\", {}).get(\"residual_neutral_size\", False)) \\"
+   }
+  ]
+ },
+ {
+  "key": "ml.label_industry_neutral",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 289,
+    "code": "if bool(cfg.get(\"ml\", {}).get(\"label_industry_neutral\", False)) \\"
+   }
+  ]
+ },
+ {
+  "key": "ml.label_threshold",
+  "value": 0.03,
+  "n_hits": 6,
+  "hits": [
+   {
+    "file": "aiq\\ml\\tuning.py",
+    "line": 61,
+    "code": "labeled = make_labels(features, bars_by_symbol, h, cfg[\"ml\"][\"label_threshold\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 234,
+    "code": "cfg[\"ml\"][\"label_threshold\"], cost_rate=cost_rate)"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 91,
+    "code": "labeled = make_labels(features, bars_by_symbol, h, cfg[\"ml\"][\"label_threshold\"])"
+   },
+   {
+    "file": "scripts\\eval_model_quality.py",
+    "line": 275,
+    "code": "labeled = make_labels(features, bars_by_symbol, H, cfg[\"ml\"][\"label_threshold\"])"
+   },
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 80,
+    "code": "labeled = make_labels(features, bars_by_symbol, h, cfg[\"ml\"][\"label_threshold\"])"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 70,
+    "code": "\"label_h\": 5, \"label_threshold\": 0.03,"
+   }
+  ]
+ },
+ {
+  "key": "ml.fit_labels",
+  "value": "binary_median",
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 376,
+    "code": "fit_labels = str(cfg[\"ml\"].get(\"fit_labels\", \"continuous\"))"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 406,
+    "code": "fit_labels_final = str(cfg[\"ml\"].get(\"fit_labels\", \"continuous\"))"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 456,
+    "code": "\"fit_labels\": fit_labels_final,"
+   }
+  ]
+ },
+ {
+  "key": "ml.drop_features",
+  "value": [],
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 246,
+    "code": "_drop = [c for c in (cfg.get(\"ml\", {}).get(\"drop_features\") or [])"
+   }
+  ]
+ },
+ {
+  "key": "ml.train_min_bars",
+  "value": 1200,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 316,
+    "code": "_min_rows = int(cfg.get(\"ml\", {}).get(\"train_min_bars\", 1500))"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 71,
+    "code": "\"train_years\": 5, \"train_min_bars\": 100, \"min_bars\": 50,"
+   }
+  ]
+ },
+ {
+  "key": "ml.train_years",
+  "value": 5,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 123,
+    "code": "years = cfg[\"ml\"][\"train_years\"]"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 71,
+    "code": "\"train_years\": 5, \"train_min_bars\": 100, \"min_bars\": 50,"
+   }
+  ]
+ },
+ {
+  "key": "ml.retrain_weekly",
+  "value": true,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "ml.use_ranker",
+  "value": false,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 375,
+    "code": "use_ranker = bool(cfg[\"ml\"].get(\"use_ranker\", False))"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 405,
+    "code": "use_ranker = cfg[\"ml\"].get(\"use_ranker\", False)"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 453,
+    "code": "\"use_ranker\": use_ranker, \"rank_group_cols\": group_cols,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 75,
+    "code": "\"engine\": \"lightgbm\", \"use_ranker\": False, \"cv_folds\": 2,"
+   }
+  ]
+ },
+ {
+  "key": "ml.ic_retrain_threshold",
+  "value": 0.02,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 167,
+    "code": "thr = cfg[\"ml\"].get(\"ic_retrain_threshold\", 0.02)"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 897,
+    "code": "f\"触发条件：IC < {cfg['ml'].get('ic_retrain_threshold', 0.02)} 或模型超 7 天或每周日；\""
+   },
+   {
+    "file": "tests\\test_auto_ic.py",
+    "line": 67,
+    "code": "cfg = {\"ml\": {\"label_h\": 5, \"ic_retrain_threshold\": 0.02,"
+   },
+   {
+    "file": "tests\\test_auto_ic.py",
+    "line": 77,
+    "code": "cfg = {\"ml\": {\"label_h\": 5, \"ic_retrain_threshold\": 0.02,"
+   }
+  ]
+ },
+ {
+  "key": "ml.min_auc",
+  "value": 0.45,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "ml.min_best_iteration",
+  "value": 1,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "ml.min_bars",
+  "value": 100,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 71,
+    "code": "\"train_years\": 5, \"train_min_bars\": 100, \"min_bars\": 50,"
+   }
+  ]
+ },
+ {
+  "key": "ml.history_min_bars",
+  "value": 800,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 72,
+    "code": "\"history_min_bars\": 50, \"n_seeds\": 1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.feature_workers",
+  "value": 0,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 186,
+    "code": "_fw = int(cfg[\"ml\"].get(\"feature_workers\", 0) or 0)"
+   }
+  ]
+ },
+ {
+  "key": "ml.cv_folds",
+  "value": 4,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 383,
+    "code": "labeled, params, h, model_dir, int(cfg[\"ml\"].get(\"cv_folds\", 4)),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 75,
+    "code": "\"engine\": \"lightgbm\", \"use_ranker\": False, \"cv_folds\": 2,"
+   }
+  ]
+ },
+ {
+  "key": "ml.tree_count_selection",
+  "value": "walk_forward_median",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 396,
+    "code": "cfg[\"ml\"].get(\"tree_count_selection\", \"walk_forward_median\"))"
+   }
+  ]
+ },
+ {
+  "key": "ml.n_seeds",
+  "value": 3,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 457,
+    "code": "\"n_seeds\": int(cfg[\"ml\"].get(\"n_seeds\", 1)),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 72,
+    "code": "\"history_min_bars\": 50, \"n_seeds\": 1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.sample_decay_halflife_days",
+  "value": 365,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 458,
+    "code": "\"sample_halflife_days\": int(cfg[\"ml\"].get(\"sample_decay_halflife_days\", 0)),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 73,
+    "code": "\"sample_decay_halflife_days\": 0,"
+   }
+  ]
+ },
+ {
+  "key": "ml.refit_full",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 451,
+    "code": "refit_full = bool(cfg[\"ml\"].get(\"refit_full\", True))"
+   }
+  ]
+ },
+ {
+  "key": "ml.auto_ensemble_k",
+  "value": 3,
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 88,
+    "code": "_k_auto = int(ctx.cfg.get(\"ml\", {}).get(\"auto_ensemble_k\", 1) or 1)"
+   },
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 37,
+    "code": "\"ml\": {\"ensemble\": [], \"auto_ensemble_k\": k},"
+   },
+   {
+    "file": "tests\\test_ic_weighted_ensemble.py",
+    "line": 142,
+    "code": "\"ml\": {\"ensemble\": [], \"auto_ensemble_k\": 2,"
+   }
+  ]
+ },
+ {
+  "key": "ml.monotone_caps",
+  "value": false,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 460,
+    "code": "\"monotone_caps\": bool(cfg[\"ml\"].get(\"monotone_caps\", False)),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 74,
+    "code": "\"calibrate_prob\": False, \"monotone_caps\": False,"
+   }
+  ]
+ },
+ {
+  "key": "ml.calibrate_prob",
+  "value": false,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 459,
+    "code": "\"calibrate\": bool(cfg[\"ml\"].get(\"calibrate_prob\", False)),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 74,
+    "code": "\"calibrate_prob\": False, \"monotone_caps\": False,"
+   }
+  ]
+ },
+ {
+  "key": "ml.engine",
+  "value": "lightgbm",
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 387,
+    "code": "engine=str(cfg[\"ml\"].get(\"engine\", \"auto\")),"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 461,
+    "code": "\"engine\": str(cfg[\"ml\"].get(\"engine\", \"auto\")),"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 75,
+    "code": "\"engine\": \"lightgbm\", \"use_ranker\": False, \"cv_folds\": 2,"
+   }
+  ]
+ },
+ {
+  "key": "ml.ensemble",
+  "value": [],
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 84,
+    "code": "ens = [str(v) for v in (ctx.cfg.get(\"ml\", {}).get(\"ensemble\") or []) if v]"
+   },
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 37,
+    "code": "\"ml\": {\"ensemble\": [], \"auto_ensemble_k\": k},"
+   },
+   {
+    "file": "tests\\test_ic_weighted_ensemble.py",
+    "line": 142,
+    "code": "\"ml\": {\"ensemble\": [], \"auto_ensemble_k\": 2,"
+   }
+  ]
+ },
+ {
+  "key": "ml.tune.enabled",
+  "value": false,
+  "n_hits": 5,
+  "hits": [
+   {
+    "file": "aiq\\config_schema.py",
+    "line": 111,
+    "code": "tune: dict[str, Any] = Field(default_factory=lambda: {\"enabled\": False, \"n_trials\": 20})"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 352,
+    "code": "if tune_cfg.get(\"enabled\", False):"
+   },
+   {
+    "file": "aiq\\rl\\inference.py",
+    "line": 74,
+    "code": "if not cfg[\"rl\"].get(\"enabled\", True):"
+   },
+   {
+    "file": "aiq\\signals\\risk_rules.py",
+    "line": 87,
+    "code": "if not rules.get(\"enabled\", True):"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 78,
+    "code": "\"tune\": {\"enabled\": False},"
+   }
+  ]
+ },
+ {
+  "key": "ml.tune.n_trials",
+  "value": 40,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\config_schema.py",
+    "line": 111,
+    "code": "tune: dict[str, Any] = Field(default_factory=lambda: {\"enabled\": False, \"n_trials\": 20})"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 360,
+    "code": "best = _tune(cfg, store, n_trials=int(tune_cfg.get(\"n_trials\", 20)),"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.n_estimators",
+  "value": 3000,
+  "n_hits": 6,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 359,
+    "code": "_prod_n_est = int(params.get(\"n_estimators\", 1000))"
+   },
+   {
+    "file": "scripts\\eval_model_knobs.py",
+    "line": 97,
+    "code": "params[\"n_estimators\"] = args.n_estimators"
+   },
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 86,
+    "code": "params[\"n_estimators\"] = 400"
+   },
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 15,
+    "code": "_PARAMS = {\"n_estimators\": 12, \"learning_rate\": 0.1, \"num_leaves\": 4,"
+   },
+   {
+    "file": "tests\\test_binary_mode.py",
+    "line": 18,
+    "code": "_PARAMS = {\"n_estimators\": 40, \"learning_rate\": 0.05, \"num_leaves\": 8,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 80,
+    "code": "\"n_estimators\": 200, \"learning_rate\": 0.1, \"num_leaves\": 15,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.learning_rate",
+  "value": 0.02,
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 15,
+    "code": "_PARAMS = {\"n_estimators\": 12, \"learning_rate\": 0.1, \"num_leaves\": 4,"
+   },
+   {
+    "file": "tests\\test_binary_mode.py",
+    "line": 18,
+    "code": "_PARAMS = {\"n_estimators\": 40, \"learning_rate\": 0.05, \"num_leaves\": 8,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 80,
+    "code": "\"n_estimators\": 200, \"learning_rate\": 0.1, \"num_leaves\": 15,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.max_depth",
+  "value": 6,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "ml.lgb_params.num_leaves",
+  "value": 63,
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 15,
+    "code": "_PARAMS = {\"n_estimators\": 12, \"learning_rate\": 0.1, \"num_leaves\": 4,"
+   },
+   {
+    "file": "tests\\test_binary_mode.py",
+    "line": 18,
+    "code": "_PARAMS = {\"n_estimators\": 40, \"learning_rate\": 0.05, \"num_leaves\": 8,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 80,
+    "code": "\"n_estimators\": 200, \"learning_rate\": 0.1, \"num_leaves\": 15,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.min_child_samples",
+  "value": 100,
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 16,
+    "code": "\"min_child_samples\": 5, \"seed\": 42}"
+   },
+   {
+    "file": "tests\\test_binary_mode.py",
+    "line": 19,
+    "code": "\"min_child_samples\": 5, \"seed\": 7}"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 81,
+    "code": "\"min_child_samples\": 10, \"feature_fraction\": 0.9,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.feature_fraction",
+  "value": 0.8,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 81,
+    "code": "\"min_child_samples\": 10, \"feature_fraction\": 0.9,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.bagging_fraction",
+  "value": 0.8,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 82,
+    "code": "\"bagging_fraction\": 0.9, \"bagging_freq\": 1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.bagging_freq",
+  "value": 1,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 82,
+    "code": "\"bagging_fraction\": 0.9, \"bagging_freq\": 1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.lambda_l1",
+  "value": 10.0,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 83,
+    "code": "\"lambda_l1\": 0.1, \"lambda_l2\": 0.1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.lambda_l2",
+  "value": 10.0,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 83,
+    "code": "\"lambda_l1\": 0.1, \"lambda_l2\": 0.1,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.early_stopping_rounds",
+  "value": 300,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "scripts\\eval_oos.py",
+    "line": 87,
+    "code": "params.pop(\"early_stopping_rounds\", None)"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 84,
+    "code": "\"early_stopping_rounds\": 50, \"seed\": 42,"
+   }
+  ]
+ },
+ {
+  "key": "ml.lgb_params.n_jobs",
+  "value": 8,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "ml.lgb_params.seed",
+  "value": 42,
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 16,
+    "code": "\"min_child_samples\": 5, \"seed\": 42}"
+   },
+   {
+    "file": "tests\\test_binary_mode.py",
+    "line": 19,
+    "code": "\"min_child_samples\": 5, \"seed\": 7}"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 84,
+    "code": "\"early_stopping_rounds\": 50, \"seed\": 42,"
+   }
+  ]
+ },
+ {
+  "key": "llm.agent_chain_enabled",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\agent.py",
+    "line": 44,
+    "code": "if not ctx.cfg.get(\"llm\", {}).get(\"agent_chain_enabled\", True):"
+   }
+  ]
+ },
+ {
+  "key": "llm.enabled",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 53,
+    "code": "if not ctx.cfg[\"llm\"].get(\"enabled\", True):"
+   }
+  ]
+ },
+ {
+  "key": "llm.base_url",
+  "value": "https://api.deepseek.com",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 64,
+    "code": "client = DeepSeekClient(ctx.cfg[\"llm\"][\"base_url\"], ctx.cfg[\"llm\"][\"model\"],"
+   }
+  ]
+ },
+ {
+  "key": "llm.model",
+  "value": "deepseek-v4-flash",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 64,
+    "code": "client = DeepSeekClient(ctx.cfg[\"llm\"][\"base_url\"], ctx.cfg[\"llm\"][\"model\"],"
+   }
+  ]
+ },
+ {
+  "key": "llm.thinking_mode",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 65,
+    "code": "thinking_mode=ctx.cfg[\"llm\"][\"thinking_mode\"],"
+   }
+  ]
+ },
+ {
+  "key": "llm.timeout_s",
+  "value": 60,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 66,
+    "code": "timeout_s=ctx.cfg[\"llm\"][\"timeout_s\"],"
+   }
+  ]
+ },
+ {
+  "key": "llm.max_retries",
+  "value": 3,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 67,
+    "code": "max_retries=ctx.cfg[\"llm\"][\"max_retries\"])"
+   }
+  ]
+ },
+ {
+  "key": "llm.json_mode",
+  "value": true,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "llm.tokens_per_cjk_char",
+  "value": 0.6,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "llm.analysis_top_n",
+  "value": 20,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 42,
+    "code": "top_n = int(ctx.cfg[\"llm\"][\"analysis_top_n\"])"
+   }
+  ]
+ },
+ {
+  "key": "llm.deep_dive_top_n",
+  "value": 5,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\agent.py",
+    "line": 67,
+    "code": "deep_n = int(ctx.cfg[\"llm\"].get(\"deep_dive_top_n\", 5))"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\ml.py",
+    "line": 173,
+    "code": "deep_n = int(ctx.cfg.get(\"llm\", {}).get(\"deep_dive_top_n\", 5))"
+   },
+   {
+    "file": "tests\\test_auto_ensemble.py",
+    "line": 38,
+    "code": "\"llm\": {\"deep_dive_top_n\": 5}},"
+   },
+   {
+    "file": "tests\\test_ic_weighted_ensemble.py",
+    "line": 144,
+    "code": "\"llm\": {\"deep_dive_top_n\": 5}},"
+   }
+  ]
+ },
+ {
+  "key": "llm.analyze_holdings",
+  "value": true,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "llm.agent_concurrency",
+  "value": 4,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\agent.py",
+    "line": 51,
+    "code": "concurrency = int(ctx.cfg[\"llm\"].get(\"agent_concurrency\", 3))"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\news.py",
+    "line": 72,
+    "code": "concurrency = int(ctx.cfg[\"llm\"].get(\"agent_concurrency\", 3))"
+   }
+  ]
+ },
+ {
+  "key": "llm.daily_budget_rmb",
+  "value": 20.0,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\llm\\cost.py",
+    "line": 83,
+    "code": "budget = float(cfg.get(\"llm\", {}).get(\"daily_budget_rmb\", 0.0))"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1438,
+    "code": "budget = float(cfg.get(\"llm\", {}).get(\"daily_budget_rmb\", 0.0))"
+   }
+  ]
+ },
+ {
+  "key": "rl.enabled",
+  "value": false,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\rl\\inference.py",
+    "line": 74,
+    "code": "if not cfg[\"rl\"].get(\"enabled\", True):"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 177,
+    "code": "\"risk_rules\": {\"enabled\": True, \"max_positions\": 8,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 181,
+    "code": "\"rl\": {\"enabled\": False},"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 78,
+    "code": "\"tune\": {\"enabled\": False},"
+   }
+  ]
+ },
+ {
+  "key": "signals.position_frac",
+  "value": 0.05,
+  "n_hits": 17,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 238,
+    "code": "_pos_frac = float(_sig.get(\"position_frac\", 0.05))"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 47,
+    "code": "c[\"signals\"][\"regime\"][\"bull\"][\"position_frac\"] = bull_pf"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 48,
+    "code": "c[\"signals\"][\"regime\"][\"bear\"][\"position_frac\"] = bear_pf"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 179,
+    "code": "\"position_frac\": _sz[\"position_frac\"],"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 65,
+    "code": "\"position_frac\": float(cfg[\"signals\"].get(\"position_frac\", 0.05)),"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 23,
+    "code": "pf = float(rp[\"position_frac\"])"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 27,
+    "code": "return {\"position_frac\": pf,"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 39,
+    "code": "assert sig[\"position_frac\"] == 0.05"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 99,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 101,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 105,
+    "code": "\"bear\": {\"position_frac\": 0.03}}},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 172,
+    "code": "\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 174,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 175,
+    "code": "\"bear\": {\"position_frac\": 0.03}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 17,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   }
+  ]
+ },
+ {
+  "key": "signals.max_frac",
+  "value": 0.15,
+  "n_hits": 7,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 181,
+    "code": "\"max_frac\": _sz[\"max_frac\"]}"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 66,
+    "code": "\"max_frac\": float(cfg[\"signals\"].get(\"max_frac\", 0.15)),"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 29,
+    "code": "\"max_frac\": float(rp[\"max_frac\"])}"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 40,
+    "code": "assert sig[\"max_frac\"] == 0.15"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 99,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 172,
+    "code": "\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 17,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bull.position_frac",
+  "value": 0.08,
+  "n_hits": 30,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 238,
+    "code": "_pos_frac = float(_sig.get(\"position_frac\", 0.05))"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 47,
+    "code": "c[\"signals\"][\"regime\"][\"bull\"][\"position_frac\"] = bull_pf"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 48,
+    "code": "c[\"signals\"][\"regime\"][\"bear\"][\"position_frac\"] = bear_pf"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 179,
+    "code": "\"position_frac\": _sz[\"position_frac\"],"
+   },
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 65,
+    "code": "\"position_frac\": float(cfg[\"signals\"].get(\"position_frac\", 0.05)),"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 23,
+    "code": "pf = float(rp[\"position_frac\"])"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 27,
+    "code": "return {\"position_frac\": pf,"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 145,
+    "code": "position_frac = _sizing[\"position_frac\"]"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 39,
+    "code": "assert sig[\"position_frac\"] == 0.05"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 99,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 101,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 105,
+    "code": "\"bear\": {\"position_frac\": 0.03}}},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 109,
+    "code": "assert bull[\"position_frac\"] == pytest.approx(0.08)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 114,
+    "code": "assert bear[\"position_frac\"] == pytest.approx(0.03)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 117,
+    "code": "assert neu[\"position_frac\"] == pytest.approx(0.05)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 172,
+    "code": "\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 174,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 175,
+    "code": "\"bear\": {\"position_frac\": 0.03}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 17,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 27,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 8, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 29,
+    "code": "assert b[\"position_frac\"] == 0.08 and b[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 34,
+    "code": "assert effective_sizing(CFG, \"bear\", 0.30)[\"position_frac\"] == 0.015"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 35,
+    "code": "assert effective_sizing(CFG, \"bear\", 0.45)[\"position_frac\"] == 0.03"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 36,
+    "code": "assert effective_sizing(CFG, \"bull\", 0.10)[\"position_frac\"] == 0.08"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 38,
+    "code": "assert effective_sizing(CFG, \"bear\", None)[\"position_frac\"] == 0.03"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 86,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 89,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bull.max_positions",
+  "value": 10,
+  "n_hits": 19,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 180,
+    "code": "\"max_positions\": _sz[\"max_positions\"],"
+   },
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 67,
+    "code": "\"max_positions\": int(cfg.get(\"risk_rules\", {}).get(\"max_positions\", 8)),"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 74,
+    "code": "base[k] = float(over[k]) if k != \"max_positions\" else int(over[k])"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 28,
+    "code": "\"max_positions\": int(rp[\"max_positions\"]),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 60,
+    "code": "rules_cfg[\"max_positions\"] = rp[\"max_positions\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 102,
+    "code": "\"max_positions\": 10,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 110,
+    "code": "assert bull[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 115,
+    "code": "assert bear[\"max_positions\"] == 8          # 未覆盖 → 回退基础值"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 177,
+    "code": "\"risk_rules\": {\"enabled\": True, \"max_positions\": 8,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 21,
+    "code": "\"risk_rules\": {\"max_positions\": 8},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 27,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 8, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 29,
+    "code": "assert b[\"position_frac\"] == 0.08 and b[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 62,
+    "code": "\"max_positions\": max_positions}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 86,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 89,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bull.trailing_stop_pct",
+  "value": 0.15,
+  "n_hits": 7,
+  "hits": [
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 68,
+    "code": "\"trailing_stop_pct\": float(cfg.get(\"risk_rules\", {}).get(\"trailing_stop_pct\", 0.10)),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 59,
+    "code": "rules_cfg[\"trailing_stop_pct\"] = rp[\"trailing_stop_pct\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 103,
+    "code": "\"trailing_stop_pct\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 111,
+    "code": "assert bull[\"trailing_stop_pct\"] == pytest.approx(0.15)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 178,
+    "code": "\"trailing_stop_pct\": 0.10},"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bear.position_frac",
+  "value": 0.03,
+  "n_hits": 30,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 238,
+    "code": "_pos_frac = float(_sig.get(\"position_frac\", 0.05))"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 47,
+    "code": "c[\"signals\"][\"regime\"][\"bull\"][\"position_frac\"] = bull_pf"
+   },
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 48,
+    "code": "c[\"signals\"][\"regime\"][\"bear\"][\"position_frac\"] = bear_pf"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 179,
+    "code": "\"position_frac\": _sz[\"position_frac\"],"
+   },
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 65,
+    "code": "\"position_frac\": float(cfg[\"signals\"].get(\"position_frac\", 0.05)),"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 23,
+    "code": "pf = float(rp[\"position_frac\"])"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 27,
+    "code": "return {\"position_frac\": pf,"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 145,
+    "code": "position_frac = _sizing[\"position_frac\"]"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 39,
+    "code": "assert sig[\"position_frac\"] == 0.05"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 99,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 101,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 105,
+    "code": "\"bear\": {\"position_frac\": 0.03}}},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 109,
+    "code": "assert bull[\"position_frac\"] == pytest.approx(0.08)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 114,
+    "code": "assert bear[\"position_frac\"] == pytest.approx(0.03)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 117,
+    "code": "assert neu[\"position_frac\"] == pytest.approx(0.05)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 172,
+    "code": "\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 174,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 175,
+    "code": "\"bear\": {\"position_frac\": 0.03}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 17,
+    "code": "\"signals\": {\"position_frac\": 0.05, \"max_frac\": 0.15,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 27,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 8, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 29,
+    "code": "assert b[\"position_frac\"] == 0.08 and b[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 34,
+    "code": "assert effective_sizing(CFG, \"bear\", 0.30)[\"position_frac\"] == 0.015"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 35,
+    "code": "assert effective_sizing(CFG, \"bear\", 0.45)[\"position_frac\"] == 0.03"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 36,
+    "code": "assert effective_sizing(CFG, \"bull\", 0.10)[\"position_frac\"] == 0.08"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 38,
+    "code": "assert effective_sizing(CFG, \"bear\", None)[\"position_frac\"] == 0.03"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 86,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 89,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bear.max_positions",
+  "value": 6,
+  "n_hits": 19,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 180,
+    "code": "\"max_positions\": _sz[\"max_positions\"],"
+   },
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 67,
+    "code": "\"max_positions\": int(cfg.get(\"risk_rules\", {}).get(\"max_positions\", 8)),"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 74,
+    "code": "base[k] = float(over[k]) if k != \"max_positions\" else int(over[k])"
+   },
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 28,
+    "code": "\"max_positions\": int(rp[\"max_positions\"]),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 60,
+    "code": "rules_cfg[\"max_positions\"] = rp[\"max_positions\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 102,
+    "code": "\"max_positions\": 10,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 110,
+    "code": "assert bull[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 115,
+    "code": "assert bear[\"max_positions\"] == 8          # 未覆盖 → 回退基础值"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 177,
+    "code": "\"risk_rules\": {\"enabled\": True, \"max_positions\": 8,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 21,
+    "code": "\"risk_rules\": {\"max_positions\": 8},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 27,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 8, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 29,
+    "code": "assert b[\"position_frac\"] == 0.08 and b[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 62,
+    "code": "\"max_positions\": max_positions}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 86,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 89,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 6, \"max_frac\": 0.15}"
+   }
+  ]
+ },
+ {
+  "key": "signals.regime.bear.trailing_stop_pct",
+  "value": 0.08,
+  "n_hits": 7,
+  "hits": [
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 183,
+    "code": "rp[\"position_frac\"], rp[\"max_positions\"], rp[\"trailing_stop_pct\"])"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 68,
+    "code": "\"trailing_stop_pct\": float(cfg.get(\"risk_rules\", {}).get(\"trailing_stop_pct\", 0.10)),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 59,
+    "code": "rules_cfg[\"trailing_stop_pct\"] = rp[\"trailing_stop_pct\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 103,
+    "code": "\"trailing_stop_pct\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 111,
+    "code": "assert bull[\"trailing_stop_pct\"] == pytest.approx(0.15)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 178,
+    "code": "\"trailing_stop_pct\": 0.10},"
+   }
+  ]
+ },
+ {
+  "key": "signals.sell_buy_cooldown_hours",
+  "value": 24,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.max_buys_low_breadth",
+  "value": 3,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.trend_filter",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "tests\\test_decision_asof.py",
+    "line": 14,
+    "code": "\"signals\": {\"top_k_recommend\": 3, \"trend_filter\": False},"
+   }
+  ]
+ },
+ {
+  "key": "signals.momentum_blend_weight",
+  "value": 0.0,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.bear_momentum_blend_weight",
+  "value": 0.0,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.bear_empty_gate",
+  "value": false,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.top_k_recommend",
+  "value": 5,
+  "n_hits": 7,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 58,
+    "code": "top_k=int((c.get(\"signals\") or {}).get(\"top_k_recommend\", 5)),"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 259,
+    "code": "(cfg.get(\"signals\") or {}).get(\"top_k_recommend\", 5))"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 95,
+    "code": "top_k=int(_sig.get(\"top_k_recommend\", 5)),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 105,
+    "code": "top_k=int(_sig_k.get(\"top_k_recommend\", 5)))"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 110,
+    "code": "top_k=int(_sig_k.get(\"top_k_recommend\", 5)))"
+   },
+   {
+    "file": "tests\\test_config_cache.py",
+    "line": 41,
+    "code": "assert sig[\"top_k_recommend\"] == 5"
+   },
+   {
+    "file": "tests\\test_decision_asof.py",
+    "line": 14,
+    "code": "\"signals\": {\"top_k_recommend\": 3, \"trend_filter\": False},"
+   }
+  ]
+ },
+ {
+  "key": "signals.neutral_momentum_blend_weight",
+  "value": 0.0,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.max_star_frac",
+  "value": 0.3,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "signals.bear_width_halving",
+  "value": true,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\signals\\sizing.py",
+    "line": 24,
+    "code": "if (bool(cfg.get(\"signals\", {}).get(\"bear_width_halving\", True))"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 18,
+    "code": "\"bear_width_halving\": True,"
+   }
+  ]
+ },
+ {
+  "key": "signals.rebalance_every_days",
+  "value": 0,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 89,
+    "code": "_every = int(_sig.get(\"rebalance_every_days\", 0) or 0)"
+   }
+  ]
+ },
+ {
+  "key": "signals.max_drop",
+  "value": 0,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 198,
+    "code": "_max_drop = int(_bt.get(\"max_drop\", 0) or 0)"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 96,
+    "code": "max_drop=int(_sig.get(\"max_drop\", 0) or 0))"
+   }
+  ]
+ },
+ {
+  "key": "backtest.walk_forward",
+  "value": true,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 71,
+    "code": "walk_forward = bool(cfg.get(\"backtest\", {}).get(\"walk_forward\", True))"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 175,
+    "code": "meta = {\"walk_forward\": walk_forward, \"timeline\": timeline}"
+   }
+  ]
+ },
+ {
+  "key": "backtest.initial_capital",
+  "value": 1000000.0,
+  "n_hits": 9,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 91,
+    "code": "(\"initial_capital\", \"commission_rate\", \"min_commission\","
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 28,
+    "code": "initial_capital=cfg[\"paper\"][\"initial_capital\"]))"
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 73,
+    "code": "result = engine.run_backtest(cfg={\"initial_capital\": 1e6, \"commission_rate\": 0.00025,"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 9,
+    "code": "CFG = {\"initial_capital\": 1_000_000.0, \"commission_rate\": 0.00025,"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 75,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000},"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 15,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1000000.0},"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000.0},"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": capital},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 57,
+    "code": "return run_backtest({\"backtest\": {\"initial_capital\": 1_000_000,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.commission_rate",
+  "value": 0.00025,
+  "n_hits": 11,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 91,
+    "code": "(\"initial_capital\", \"commission_rate\", \"min_commission\","
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 25,
+    "code": "(\"commission_rate\", \"min_commission\","
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 232,
+    "code": "cost_rate = 2 * bt[\"commission_rate\"] + bt[\"stamp_tax_rate\"] + 2 * bt[\"slippage\"]"
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 73,
+    "code": "result = engine.run_backtest(cfg={\"initial_capital\": 1e6, \"commission_rate\": 0.00025,"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 9,
+    "code": "CFG = {\"initial_capital\": 1_000_000.0, \"commission_rate\": 0.00025,"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 76,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 16,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 15,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 15,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 58,
+    "code": "\"commission_rate\": 0.0, \"min_commission\": 0.0,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 88,
+    "code": "\"commission_rate\": 0.00025, \"stamp_tax_rate\": 0.0005,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.min_commission",
+  "value": 5.0,
+  "n_hits": 9,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 91,
+    "code": "(\"initial_capital\", \"commission_rate\", \"min_commission\","
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 25,
+    "code": "(\"commission_rate\", \"min_commission\","
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 74,
+    "code": "\"min_commission\": 5.0, \"stamp_tax_rate\": 0.0005,"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 10,
+    "code": "\"min_commission\": 5.0, \"stamp_tax_rate\": 0.0005,"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 76,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 16,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 15,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 15,
+    "code": "\"backtest\": {\"commission_rate\": 0.00025, \"min_commission\": 5.0,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 58,
+    "code": "\"commission_rate\": 0.0, \"min_commission\": 0.0,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.stamp_tax_rate",
+  "value": 0.0005,
+  "n_hits": 11,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 92,
+    "code": "\"stamp_tax_rate\", \"transfer_fee_rate\", \"slippage\")}))"
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 26,
+    "code": "\"stamp_tax_rate\", \"transfer_fee_rate\","
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 232,
+    "code": "cost_rate = 2 * bt[\"commission_rate\"] + bt[\"stamp_tax_rate\"] + 2 * bt[\"slippage\"]"
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 74,
+    "code": "\"min_commission\": 5.0, \"stamp_tax_rate\": 0.0005,"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 10,
+    "code": "\"min_commission\": 5.0, \"stamp_tax_rate\": 0.0005,"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 77,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 17,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 16,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 16,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 59,
+    "code": "\"stamp_tax_rate\": 0.0, \"transfer_fee_rate\": 0.0,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 88,
+    "code": "\"commission_rate\": 0.00025, \"stamp_tax_rate\": 0.0005,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.transfer_fee_rate",
+  "value": 1e-05,
+  "n_hits": 9,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 92,
+    "code": "\"stamp_tax_rate\", \"transfer_fee_rate\", \"slippage\")}))"
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 26,
+    "code": "\"stamp_tax_rate\", \"transfer_fee_rate\","
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 75,
+    "code": "\"transfer_fee_rate\": 0.00001, \"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 11,
+    "code": "\"transfer_fee_rate\": 0.00001, \"slippage\": 0.001}"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 77,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 17,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 16,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 16,
+    "code": "\"stamp_tax_rate\": 0.0005, \"transfer_fee_rate\": 0.00001,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 59,
+    "code": "\"stamp_tax_rate\": 0.0, \"transfer_fee_rate\": 0.0,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.slippage",
+  "value": 0.001,
+  "n_hits": 11,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 92,
+    "code": "\"stamp_tax_rate\", \"transfer_fee_rate\", \"slippage\")}))"
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 27,
+    "code": "\"slippage\")},"
+   },
+   {
+    "file": "aiq\\pipeline\\train.py",
+    "line": 232,
+    "code": "cost_rate = 2 * bt[\"commission_rate\"] + bt[\"stamp_tax_rate\"] + 2 * bt[\"slippage\"]"
+   },
+   {
+    "file": "scripts\\smoke_test.py",
+    "line": 75,
+    "code": "\"transfer_fee_rate\": 0.00001, \"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_backtest_engine.py",
+    "line": 11,
+    "code": "\"transfer_fee_rate\": 0.00001, \"slippage\": 0.001}"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 78,
+    "code": "\"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 18,
+    "code": "\"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 17,
+    "code": "\"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 17,
+    "code": "\"slippage\": 0.001},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 60,
+    "code": "\"slippage\": 0.0,"
+   },
+   {
+    "file": "tests\\test_train_refit.py",
+    "line": 89,
+    "code": "\"slippage\": 0.001,"
+   }
+  ]
+ },
+ {
+  "key": "backtest.fill_on",
+  "value": "next_open",
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "backtest.benchmark",
+  "value": "000300",
+  "n_hits": 5,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\scan.py",
+    "line": 57,
+    "code": "benchmark=bars_by_symbol.get(c[\"backtest\"][\"benchmark\"]),"
+   },
+   {
+    "file": "aiq\\pipeline\\backtest.py",
+    "line": 102,
+    "code": "benchmark=bars_by_symbol.get(cfg[\"backtest\"][\"benchmark\"]),"
+   },
+   {
+    "file": "aiq\\pipeline\\bt_data.py",
+    "line": 35,
+    "code": "bench = str(cfg.get(\"backtest\", {}).get(\"benchmark\", \"000300\"))"
+   },
+   {
+    "file": "aiq\\pipeline\\replay.py",
+    "line": 263,
+    "code": "benchmark=bars_by_symbol.get(cfg[\"backtest\"][\"benchmark\"]),"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 137,
+    "code": "str(cfg[\"backtest\"].get(\"benchmark\", \"000300\"))]))"
+   }
+  ]
+ },
+ {
+  "key": "paper.initial_capital",
+  "value": 1000000.0,
+  "n_hits": 13,
+  "hits": [
+   {
+    "file": "aiq\\cli.py",
+    "line": 218,
+    "code": "f\"{float(cfg['paper']['initial_capital']):,.0f} 元），下个交易日正式启动\")"
+   },
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 28,
+    "code": "initial_capital=cfg[\"paper\"][\"initial_capital\"]))"
+   },
+   {
+    "file": "aiq\\rl\\inference.py",
+    "line": 82,
+    "code": "total = float(cfg[\"paper\"][\"initial_capital\"])"
+   },
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 65,
+    "code": "init = float(cfg[\"paper\"][\"initial_capital\"])"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 135,
+    "code": "paper_capital = float(ctx.cfg[\"paper\"][\"initial_capital\"])"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 429,
+    "code": "_init = float(cfg[\"paper\"][\"initial_capital\"])"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1322,
+    "code": "init = cfg.get(\"paper\", {}).get(\"initial_capital\", 1000000.0)"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1344,
+    "code": "init_capital = cfg.get(\"paper\", {}).get(\"initial_capital\", 1000000.0)"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 75,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000},"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 15,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1000000.0},"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000.0},"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": capital},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 179,
+    "code": "\"paper\": {\"initial_capital\": 1_000_000},"
+   }
+  ]
+ },
+ {
+  "key": "paper.account_name",
+  "value": "模拟盘",
+  "n_hits": 5,
+  "hits": [
+   {
+    "file": "aiq\\paper\\account.py",
+    "line": 23,
+    "code": "self.name = cfg[\"paper\"][\"account_name\"]"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 75,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000},"
+   },
+   {
+    "file": "tests\\test_close_summary.py",
+    "line": 15,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1000000.0},"
+   },
+   {
+    "file": "tests\\test_live.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": 1_000_000.0},"
+   },
+   {
+    "file": "tests\\test_paper.py",
+    "line": 14,
+    "code": "\"paper\": {\"account_name\": \"模拟盘\", \"initial_capital\": capital},"
+   }
+  ]
+ },
+ {
+  "key": "push.mode",
+  "value": "only_on_signal",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 160,
+    "code": "if cfg[\"push\"][\"mode\"] != \"only_on_signal\":"
+   }
+  ]
+ },
+ {
+  "key": "push.close_summary_time",
+  "value": "15:05",
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 27,
+    "code": "str(cfg[\"push\"].get(\"close_summary_time\", \"15:05\"))))"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 14,
+    "code": "\"push\": {\"close_summary_time\": \"15:05\"},"
+   }
+  ]
+ },
+ {
+  "key": "push.max_daily_pushes",
+  "value": 5,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 165,
+    "code": "if store.push_count_since(since) >= cfg[\"push\"][\"max_daily_pushes\"]:"
+   }
+  ]
+ },
+ {
+  "key": "push.min_new_signals_to_push",
+  "value": 1,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\cycle.py",
+    "line": 174,
+    "code": "if len(new_signals) < cfg[\"push\"][\"min_new_signals_to_push\"]:"
+   }
+  ]
+ },
+ {
+  "key": "push.include_reasons",
+  "value": true,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "push.alert_drop_pct",
+  "value": 3.0,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\stages\\alert.py",
+    "line": 28,
+    "code": "thr = float(ctx.cfg[\"push\"].get(\"alert_drop_pct\", 3.0))"
+   }
+  ]
+ },
+ {
+  "key": "push.webhook_url",
+  "value": "",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\notify\\webhook.py",
+    "line": 52,
+    "code": "url = (cfg.get(\"push\", {}) or {}).get(\"webhook_url\") or \"\""
+   }
+  ]
+ },
+ {
+  "key": "schedule.timezone",
+  "value": "Asia/Shanghai",
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 262,
+    "code": "timezone=cfg[\"schedule\"][\"timezone\"],"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 11,
+    "code": "\"schedule\": {\"timezone\": \"Asia/Shanghai\","
+   }
+  ]
+ },
+ {
+  "key": "schedule.intraday_interval_minutes",
+  "value": 30,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 182,
+    "code": "interval = int(cfg[\"schedule\"].get(\"intraday_interval_minutes\", 30))"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1018,
+    "code": "cur_interval = int(cfg[\"schedule\"].get(\"intraday_interval_minutes\", 30))"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1027,
+    "code": "y.setdefault(\"schedule\", {})[\"intraday_interval_minutes\"] = new_interval"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 12,
+    "code": "\"intraday_interval_minutes\": 30, \"intraday_times\": [],"
+   }
+  ]
+ },
+ {
+  "key": "schedule.intraday_times",
+  "value": [],
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\pipeline\\auto.py",
+    "line": 179,
+    "code": "times = cfg[\"schedule\"].get(\"intraday_times\")"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 1028,
+    "code": "y[\"schedule\"].pop(\"intraday_times\", None)"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 12,
+    "code": "\"intraday_interval_minutes\": 30, \"intraday_times\": [],"
+   }
+  ]
+ },
+ {
+  "key": "schedule.daily_update",
+  "value": "15:30",
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 28,
+    "code": "specs.append(JobSpec(\"daily_update\","
+   },
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 29,
+    "code": "str(cfg[\"schedule\"].get(\"daily_update\", \"15:30\"))))"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 13,
+    "code": "\"daily_update\": \"15:30\", \"retrain_check\": \"sun 20:00\"},"
+   }
+  ]
+ },
+ {
+  "key": "schedule.retrain_check",
+  "value": "sun 20:00",
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 30,
+    "code": "specs.append(JobSpec(\"retrain_check\","
+   },
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 31,
+    "code": "str(cfg[\"schedule\"].get(\"retrain_check\", \"sun 20:00\")),"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 13,
+    "code": "\"daily_update\": \"15:30\", \"retrain_check\": \"sun 20:00\"},"
+   },
+   {
+    "file": "tests\\test_scheduler.py",
+    "line": 19,
+    "code": "job = sched.get_job(\"retrain_check\")"
+   }
+  ]
+ },
+ {
+  "key": "schedule.valuation_backfill",
+  "value": "sun 22:30",
+  "n_hits": 3,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 252,
+    "code": "release_task_lock(_cfg[\"paths\"][\"data_dir\"], \"valuation_backfill\")"
+   },
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 35,
+    "code": "specs.append(JobSpec(\"valuation_backfill\","
+   },
+   {
+    "file": "aiq\\scheduler\\specs.py",
+    "line": 36,
+    "code": "str(cfg[\"schedule\"].get(\"valuation_backfill\", \"sun 22:30\")),"
+   }
+  ]
+ },
+ {
+  "key": "schedule.snapshot_retention_days",
+  "value": 5,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\scheduler\\jobs.py",
+    "line": 198,
+    "code": "n_pruned = prune_snapshots(store, int(cfg[\"schedule\"].get(\"snapshot_retention_days\", 5)))"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.trend_filter_loose",
+  "value": true,
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 270,
+    "code": ".get(\"trend_filter_loose\", False))"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.enabled",
+  "value": true,
+  "n_hits": 5,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 125,
+    "code": "rr_enabled = bool(rr.get(\"enabled\", True))"
+   },
+   {
+    "file": "aiq\\signals\\risk_rules.py",
+    "line": 87,
+    "code": "if not rules.get(\"enabled\", True):"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 177,
+    "code": "\"risk_rules\": {\"enabled\": True, \"max_positions\": 8,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 181,
+    "code": "\"rl\": {\"enabled\": False},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 61,
+    "code": "\"risk_rules\": {\"enabled\": False,"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.time_stop_days",
+  "value": 30,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 126,
+    "code": "_time_stop = int(rr.get(\"time_stop_days\", 15))"
+   },
+   {
+    "file": "aiq\\portfolio\\rules.py",
+    "line": 32,
+    "code": "time_stop = int(rules.get(\"time_stop_days\", 15))"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.stop_loss_pct",
+  "value": 0.08,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 127,
+    "code": "_stop_loss = float(rr.get(\"stop_loss_pct\", 0.08))"
+   },
+   {
+    "file": "aiq\\portfolio\\rules.py",
+    "line": 33,
+    "code": "stop_loss = float(rules.get(\"stop_loss_pct\", 0.08))"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.trailing_stop_pct",
+  "value": 0.1,
+  "n_hits": 8,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 128,
+    "code": "_trail = float(rr.get(\"trailing_stop_pct\", 0.10))"
+   },
+   {
+    "file": "aiq\\portfolio\\rules.py",
+    "line": 34,
+    "code": "trailing = float(rules.get(\"trailing_stop_pct\", 0.10))"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 68,
+    "code": "\"trailing_stop_pct\": float(cfg.get(\"risk_rules\", {}).get(\"trailing_stop_pct\", 0.10)),"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 59,
+    "code": "rules_cfg[\"trailing_stop_pct\"] = rp[\"trailing_stop_pct\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 103,
+    "code": "\"trailing_stop_pct\": 0.15,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 111,
+    "code": "assert bull[\"trailing_stop_pct\"] == pytest.approx(0.15)"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 178,
+    "code": "\"trailing_stop_pct\": 0.10},"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.ma_stop_period",
+  "value": 20,
+  "n_hits": 2,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 129,
+    "code": "_ma_period = int(rr.get(\"ma_stop_period\", 20))"
+   },
+   {
+    "file": "aiq\\signals\\risk_rules.py",
+    "line": 89,
+    "code": "ma_period = int(rules.get(\"ma_stop_period\", 20))"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.event_sell_threshold",
+  "value": -0.4,
+  "n_hits": 4,
+  "hits": [
+   {
+    "file": "aiq\\backtest\\engine.py",
+    "line": 130,
+    "code": "_event_thr = float(rr.get(\"event_sell_threshold\", -0.4))"
+   },
+   {
+    "file": "aiq\\portfolio\\rules.py",
+    "line": 35,
+    "code": "event_thr = float(rules.get(\"event_sell_threshold\", -0.4))"
+   },
+   {
+    "file": "aiq\\signals\\decision.py",
+    "line": 279,
+    "code": "_event_thr = float(cfg.get(\"risk_rules\", {}).get(\"event_sell_threshold\", -0.4))"
+   },
+   {
+    "file": "tests\\test_decision_asof.py",
+    "line": 15,
+    "code": "\"risk_rules\": {\"event_sell_threshold\": -0.4},"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.max_industry_frac",
+  "value": 0.25,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "risk_rules.max_positions",
+  "value": 8,
+  "n_hits": 12,
+  "hits": [
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 67,
+    "code": "\"max_positions\": int(cfg.get(\"risk_rules\", {}).get(\"max_positions\", 8)),"
+   },
+   {
+    "file": "aiq\\signals\\regime.py",
+    "line": 74,
+    "code": "base[k] = float(over[k]) if k != \"max_positions\" else int(over[k])"
+   },
+   {
+    "file": "aiq\\pipeline\\stages\\aggregate.py",
+    "line": 60,
+    "code": "rules_cfg[\"max_positions\"] = rp[\"max_positions\"]"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 102,
+    "code": "\"max_positions\": 10,"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 106,
+    "code": "\"risk_rules\": {\"max_positions\": 8, \"trailing_stop_pct\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 110,
+    "code": "assert bull[\"max_positions\"] == 10"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 177,
+    "code": "\"risk_rules\": {\"enabled\": True, \"max_positions\": 8,"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 19,
+    "code": "\"regime\": {\"bull\": {\"position_frac\": 0.08, \"max_positions\": 10},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 20,
+    "code": "\"bear\": {\"position_frac\": 0.03, \"max_positions\": 6}}},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 21,
+    "code": "\"risk_rules\": {\"max_positions\": 8},"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 27,
+    "code": "\"position_frac\": 0.05, \"max_positions\": 8, \"max_frac\": 0.15}"
+   },
+   {
+    "file": "tests\\test_sizing_parity.py",
+    "line": 62,
+    "code": "\"max_positions\": max_positions}}},"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.circuit_breaker_drawdown",
+  "value": 0.0,
+  "n_hits": 7,
+  "hits": [
+   {
+    "file": "aiq\\signals\\risk_rules.py",
+    "line": 422,
+    "code": "阈值取 cfg[\"risk_rules\"][\"circuit_breaker_drawdown\"]，≤0 关闭。"
+   },
+   {
+    "file": "aiq\\signals\\risk_rules.py",
+    "line": 427,
+    "code": "thr = float((cfg.get(\"risk_rules\") or {}).get(\"circuit_breaker_drawdown\", 0.0))"
+   },
+   {
+    "file": "dashboard\\app.py",
+    "line": 859,
+    "code": "f\"{float((cfg.get('risk_rules') or {}).get('circuit_breaker_drawdown', 0.10)):.0%}\")"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 14,
+    "code": "return {\"risk_rules\": {\"circuit_breaker_drawdown\": thr}}"
+   },
+   {
+    "file": "tests\\test_circuit_breaker.py",
+    "line": 79,
+    "code": "\"risk_rules\": {\"circuit_breaker_drawdown\": 0.10},"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 228,
+    "code": "cfg = {\"risk_rules\": {\"circuit_breaker_drawdown\": 0.10}}"
+   },
+   {
+    "file": "tests\\test_regime_controls.py",
+    "line": 244,
+    "code": "assert cbd(store, {\"risk_rules\": {\"circuit_breaker_drawdown\": 0}},"
+   }
+  ]
+ },
+ {
+  "key": "risk_rules.sell_high_rsi",
+  "value": false,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "risk_rules.sell_high_rsi_threshold",
+  "value": 75,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "risk_rules.sell_high_bias",
+  "value": 0.0,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "risk_rules.sell_high_mom",
+  "value": false,
+  "n_hits": 0,
+  "hits": []
+ },
+ {
+  "key": "logging.level",
+  "value": "INFO",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\cli.py",
+    "line": 32,
+    "code": "level = getattr(logging, cfg[\"logging\"].get(\"level\", \"INFO\"))"
+   }
+  ]
+ },
+ {
+  "key": "logging.file",
+  "value": "logs/aiq.log",
+  "n_hits": 1,
+  "hits": [
+   {
+    "file": "aiq\\cli.py",
+    "line": 36,
+    "code": "p = Path(cfg[\"paths\"][\"data_dir\"]) / cfg[\"logging\"].get(\"file\", \"logs/aiq.log\")"
+   }
+  ]
+ }
+]

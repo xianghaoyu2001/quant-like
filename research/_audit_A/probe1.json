@@ -1,0 +1,2589 @@
+{
+ "tables": [
+  "agent_verdict",
+  "alert_log",
+  "app_state",
+  "backtest_position",
+  "backtest_run",
+  "backtest_trade",
+  "commodity_daily",
+  "cycle_log",
+  "daily_bar",
+  "daily_valuation",
+  "feature_table",
+  "forecast_event",
+  "fund_flow_daily",
+  "fundamental",
+  "fundamental_old",
+  "instrument",
+  "lhb_record",
+  "limit_up_pool",
+  "llm_cost_daily",
+  "model_registry",
+  "news",
+  "news_sentiment",
+  "paper_account",
+  "paper_equity",
+  "paper_position",
+  "paper_trade",
+  "position_archive",
+  "prediction",
+  "push_log",
+  "realtime_snapshot",
+  "recommendation",
+  "reduce_event",
+  "signal",
+  "snapshot_daily_agg",
+  "unlock_event"
+ ],
+ "views": [],
+ "indexes": [
+  {
+   "name": "idx_agent_verdict_ts",
+   "tbl_name": "agent_verdict",
+   "sql": "CREATE INDEX idx_agent_verdict_ts ON agent_verdict(ts)"
+  },
+  {
+   "name": "idx_bt_pos_run",
+   "tbl_name": "backtest_position",
+   "sql": "CREATE INDEX idx_bt_pos_run ON backtest_position(run_id)"
+  },
+  {
+   "name": "idx_bt_trade_run",
+   "tbl_name": "backtest_trade",
+   "sql": "CREATE INDEX idx_bt_trade_run ON backtest_trade(run_id)"
+  },
+  {
+   "name": "idx_daily_bar_sym_date",
+   "tbl_name": "daily_bar",
+   "sql": "CREATE INDEX idx_daily_bar_sym_date ON daily_bar(symbol, trade_date)"
+  },
+  {
+   "name": "idx_news_pubtime",
+   "tbl_name": "news",
+   "sql": "CREATE INDEX idx_news_pubtime ON news(publish_time)"
+  },
+  {
+   "name": "idx_paper_trade_ts",
+   "tbl_name": "paper_trade",
+   "sql": "CREATE INDEX idx_paper_trade_ts ON paper_trade(ts)"
+  },
+  {
+   "name": "idx_prediction_model_date",
+   "tbl_name": "prediction",
+   "sql": "CREATE INDEX idx_prediction_model_date ON prediction(model_version, date)"
+  },
+  {
+   "name": "idx_snapshot_ts",
+   "tbl_name": "realtime_snapshot",
+   "sql": "CREATE INDEX idx_snapshot_ts ON realtime_snapshot(ts)"
+  },
+  {
+   "name": "idx_signal_cycle",
+   "tbl_name": "signal",
+   "sql": "CREATE INDEX idx_signal_cycle ON signal(cycle_id)"
+  },
+  {
+   "name": "idx_signal_sym_cycle",
+   "tbl_name": "signal",
+   "sql": "CREATE INDEX idx_signal_sym_cycle ON signal(symbol, cycle_id)"
+  }
+ ],
+ "auto_indexes": [
+  {
+   "name": "sqlite_autoindex_agent_verdict_1",
+   "tbl_name": "agent_verdict"
+  },
+  {
+   "name": "sqlite_autoindex_app_state_1",
+   "tbl_name": "app_state"
+  },
+  {
+   "name": "sqlite_autoindex_backtest_run_1",
+   "tbl_name": "backtest_run"
+  },
+  {
+   "name": "sqlite_autoindex_commodity_daily_1",
+   "tbl_name": "commodity_daily"
+  },
+  {
+   "name": "sqlite_autoindex_cycle_log_1",
+   "tbl_name": "cycle_log"
+  },
+  {
+   "name": "sqlite_autoindex_daily_bar_1",
+   "tbl_name": "daily_bar"
+  },
+  {
+   "name": "sqlite_autoindex_daily_valuation_1",
+   "tbl_name": "daily_valuation"
+  },
+  {
+   "name": "sqlite_autoindex_feature_table_1",
+   "tbl_name": "feature_table"
+  },
+  {
+   "name": "sqlite_autoindex_forecast_event_1",
+   "tbl_name": "forecast_event"
+  },
+  {
+   "name": "sqlite_autoindex_fund_flow_daily_1",
+   "tbl_name": "fund_flow_daily"
+  },
+  {
+   "name": "sqlite_autoindex_fundamental_1",
+   "tbl_name": "fundamental"
+  },
+  {
+   "name": "sqlite_autoindex_fundamental_old_1",
+   "tbl_name": "fundamental_old"
+  },
+  {
+   "name": "sqlite_autoindex_instrument_1",
+   "tbl_name": "instrument"
+  },
+  {
+   "name": "sqlite_autoindex_lhb_record_1",
+   "tbl_name": "lhb_record"
+  },
+  {
+   "name": "sqlite_autoindex_limit_up_pool_1",
+   "tbl_name": "limit_up_pool"
+  },
+  {
+   "name": "sqlite_autoindex_llm_cost_daily_1",
+   "tbl_name": "llm_cost_daily"
+  },
+  {
+   "name": "sqlite_autoindex_model_registry_1",
+   "tbl_name": "model_registry"
+  },
+  {
+   "name": "sqlite_autoindex_news_1",
+   "tbl_name": "news"
+  },
+  {
+   "name": "sqlite_autoindex_news_sentiment_1",
+   "tbl_name": "news_sentiment"
+  },
+  {
+   "name": "sqlite_autoindex_paper_equity_1",
+   "tbl_name": "paper_equity"
+  },
+  {
+   "name": "sqlite_autoindex_paper_position_1",
+   "tbl_name": "paper_position"
+  },
+  {
+   "name": "sqlite_autoindex_position_archive_1",
+   "tbl_name": "position_archive"
+  },
+  {
+   "name": "sqlite_autoindex_prediction_1",
+   "tbl_name": "prediction"
+  },
+  {
+   "name": "sqlite_autoindex_realtime_snapshot_1",
+   "tbl_name": "realtime_snapshot"
+  },
+  {
+   "name": "sqlite_autoindex_reduce_event_1",
+   "tbl_name": "reduce_event"
+  },
+  {
+   "name": "sqlite_autoindex_snapshot_daily_agg_1",
+   "tbl_name": "snapshot_daily_agg"
+  },
+  {
+   "name": "sqlite_autoindex_unlock_event_1",
+   "tbl_name": "unlock_event"
+  }
+ ],
+ "schema": {
+  "agent_verdict": [
+   {
+    "cid": 0,
+    "name": "cycle_id",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 3,
+    "name": "action",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "conviction",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "reasoning",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "analyst_note",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "researcher_note",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "trader_note",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "risk_note",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "context",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "alert_log": [
+   {
+    "cid": 0,
+    "name": "id",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "kind",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "title",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "text",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "app_state": [
+   {
+    "cid": 0,
+    "name": "k",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "v",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "backtest_position": [
+   {
+    "cid": 0,
+    "name": "run_id",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "qty",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "market_value",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "backtest_run": [
+   {
+    "cid": 0,
+    "name": "run_id",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "config_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "data_version",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "feature_version",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "model_version",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "start",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "end",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "metrics_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "curve_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "note",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "backtest_trade": [
+   {
+    "cid": 0,
+    "name": "run_id",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "side",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "qty",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "fee",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "pnl",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "commodity_daily": [
+   {
+    "cid": 0,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "close",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "amount",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "cycle_log": [
+   {
+    "cid": 0,
+    "name": "cycle_id",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "duration_ms",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "n_universe",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "n_recs",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "error",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "daily_bar": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "open",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "high",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "low",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "close",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "volume",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "amount",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "limit_up",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "limit_down",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "suspended",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 11,
+    "name": "data_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   },
+   {
+    "cid": 12,
+    "name": "source",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": "'eastmoney'",
+    "pk": 0
+   }
+  ],
+  "daily_valuation": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "pe_ttm",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "pb_mrq",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "ps_ttm",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "market_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "data_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   }
+  ],
+  "feature_table": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "feature_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   },
+   {
+    "cid": 3,
+    "name": "features_json",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "forecast_event": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "announce_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "report_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 3
+   },
+   {
+    "cid": 3,
+    "name": "forecast_type",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "net_profit_min",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "net_profit_max",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "change_pct_min",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "change_pct_max",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "summary",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "fund_flow_daily": [
+   {
+    "cid": 0,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "main_net",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "super_large_net",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "large_net",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "change_pct",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "amount",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "fundamental": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "announce_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "report_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 3,
+    "name": "pe",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "pb",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "roe",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "net_profit_yoy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "revenue_yoy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "dividend_yield",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "market_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "total_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 11,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 12,
+    "name": "data_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   }
+  ],
+  "fundamental_old": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "announce_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "report_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "pe",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "pb",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "market_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "total_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "roe",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "net_profit_yoy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "revenue_yoy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 11,
+    "name": "dividend_yield",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 12,
+    "name": "data_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   }
+  ],
+  "instrument": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "name",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "board",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "list_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "delist_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "is_st",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": "'active'",
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "industry",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "lhb_record": [
+   {
+    "cid": 0,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "name",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "change_pct",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "close_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "net_buy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "buy_amt",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "sell_amt",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "limit_up_pool": [
+   {
+    "cid": 0,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "change_pct",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "latest_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "first_limit_time",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "last_limit_time",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "open_times",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "limit_stat",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "flow_amt",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "is_zt",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   }
+  ],
+  "llm_cost_daily": [
+   {
+    "cid": 0,
+    "name": "date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "model",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "prompt_tokens",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "completion_tokens",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "cost_rmb",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "calls",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   }
+  ],
+  "model_registry": [
+   {
+    "cid": 0,
+    "name": "model_version",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "kind",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "path",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "trained_at",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "params_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "metrics_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "train_end_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": "'active'",
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "regime",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "news": [
+   {
+    "cid": 0,
+    "name": "news_id",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "title",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "content",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "publish_time",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "source",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "url",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "news_sentiment": [
+   {
+    "cid": 0,
+    "name": "news_id",
+    "type": "INTEGER",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "model_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "label",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "reason",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "llm_tokens",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "latency_ms",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "paper_account": [
+   {
+    "cid": 0,
+    "name": "id",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "name",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "cash",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "market_value",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "total_asset",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "updated_at",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "paper_equity": [
+   {
+    "cid": 0,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "cash",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "market_value",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "total_asset",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "paper_position": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "qty",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "available_qty",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "avg_cost",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "last_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "realized_pnl",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "buy_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "peak_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "paper_trade": [
+   {
+    "cid": 0,
+    "name": "trade_id",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "side",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "qty",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "fee",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "cash_after",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "realized_pnl",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "cycle_id",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "position_archive": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "peak_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "buy_date",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "closed_at",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "prediction": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "model_version",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 3
+   },
+   {
+    "cid": 3,
+    "name": "prob_buy",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "rank",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "push_log": [
+   {
+    "cid": 0,
+    "name": "id",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "channel",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "title",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "text_hash",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "status",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "quota_used",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   }
+  ],
+  "realtime_snapshot": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "change_pct",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "volume",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "amount",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "pe",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "pb",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "turnover_rate",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "market_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "total_cap",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "recommendation": [
+   {
+    "cid": 0,
+    "name": "cycle_id",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "action",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "ref_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "target_qty",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "confidence",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "reasons_json",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "pushed_flag",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "push_channel",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "reduce_event": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "announce_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "holder",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 3
+   },
+   {
+    "cid": 3,
+    "name": "shares",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "ratio",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "signal": [
+   {
+    "cid": 0,
+    "name": "cycle_id",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 1,
+    "name": "ts",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 2,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "ml_score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "news_score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "rl_weight",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "final_score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "action",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "confidence",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "is_candidate",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": "0",
+    "pk": 0
+   },
+   {
+    "cid": 10,
+    "name": "raw_score",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 11,
+    "name": "reasons",
+    "type": "TEXT",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "snapshot_daily_agg": [
+   {
+    "cid": 0,
+    "name": "trade_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "open",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "high",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "low",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 5,
+    "name": "close",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 6,
+    "name": "avg_price",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 7,
+    "name": "volume",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 8,
+    "name": "amount",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 9,
+    "name": "n_snapshots",
+    "type": "INTEGER",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ],
+  "unlock_event": [
+   {
+    "cid": 0,
+    "name": "symbol",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 1
+   },
+   {
+    "cid": 1,
+    "name": "unlock_date",
+    "type": "TEXT",
+    "notnull": 1,
+    "dflt_value": null,
+    "pk": 2
+   },
+   {
+    "cid": 2,
+    "name": "shares",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 3,
+    "name": "ratio",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   },
+   {
+    "cid": 4,
+    "name": "market_value",
+    "type": "REAL",
+    "notnull": 0,
+    "dflt_value": null,
+    "pk": 0
+   }
+  ]
+ },
+ "counts": {
+  "agent_verdict": 3967,
+  "alert_log": 59,
+  "app_state": 3,
+  "backtest_position": 0,
+  "backtest_run": 30,
+  "backtest_trade": 25783,
+  "commodity_daily": 1391,
+  "cycle_log": 296,
+  "daily_bar": 7678290,
+  "daily_valuation": 6560728,
+  "feature_table": 0,
+  "forecast_event": 116,
+  "fund_flow_daily": 6214338,
+  "fundamental": 426612,
+  "fundamental_old": 323885,
+  "instrument": 5533,
+  "lhb_record": 47906,
+  "limit_up_pool": 3401,
+  "llm_cost_daily": 35,
+  "model_registry": 42,
+  "news": 12075,
+  "news_sentiment": 9263,
+  "paper_account": 1,
+  "paper_equity": 214,
+  "paper_position": 8,
+  "paper_trade": 162,
+  "position_archive": 0,
+  "prediction": 212369,
+  "push_log": 292,
+  "realtime_snapshot": 150367,
+  "recommendation": 355,
+  "reduce_event": 0,
+  "signal": 877300,
+  "snapshot_daily_agg": 241320,
+  "unlock_event": 1228
+ },
+ "page": [
+  {
+   "page_count": 668626
+  },
+  {
+   "page_size": 4096
+  }
+ ],
+ "dbstat": "ERR no such table: dbstat",
+ "data_versions": [
+  {
+   "data_version": "v1",
+   "n": 7678290,
+   "mn": "2020-01-02",
+   "mx": "2026-09-29"
+  }
+ ],
+ "dv_instrument": [
+  {
+   "n": 5533
+  }
+ ],
+ "dv_valuation": [
+  {
+   "data_version": "v1",
+   "n": 6560728,
+   "mn": "2021-07-01",
+   "mx": "2026-09-27"
+  }
+ ],
+ "dv_fundamental": [
+  {
+   "data_version": "v1",
+   "n": 426612,
+   "mn": "1990-04-30",
+   "mx": "2026-09-21"
+  }
+ ]
+}

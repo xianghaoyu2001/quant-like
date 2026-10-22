@@ -123,31 +123,107 @@ def _breadth_by_date(bars_lookup: dict[str, pd.DataFrame | None]) -> dict[str, f
     return {d: ups.get(d, 0) / n for d, n in tot.items() if n >= 10}
 
 
+def _asof_close(bars_lookup: dict[str, pd.DataFrame | None] | None, sym: str,
+                d: str, cache: dict) -> float | None:
+    """as-of（<= d）最后收盘价——回放侧没有实时快照，持仓市值用日线收盘近似。"""
+    s = cache.get(sym)
+    if s is None:
+        b = (bars_lookup or {}).get(sym)
+        if b is None or b.empty:
+            cache[sym] = False
+            return None
+        bb = b.sort_values("trade_date")
+        s = pd.Series(bb["close"].astype(float).to_numpy(),
+                      index=bb["trade_date"].astype(str).str[:10].to_numpy())
+        cache[sym] = s
+    if s is False:
+        return None
+    try:
+        sub = s.loc[s.index <= d]
+        return float(sub.iloc[-1]) if len(sub) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _apply_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
+                          industry_map: dict | None, cfg: dict, regime: str,
+                          top_k: int) -> list[dict]:
+    """回放侧组合约束（与实盘 AggregateStage 同源）：caps → 行业 TOP-K 配额。
+
+    P（审计 D P1-11）：回放此前**完全不调** `enforce_portfolio_caps` /
+    `enforce_topk_industry_cap` → "回放与实盘同源"只对决策链前半段成立：
+    回测里没有"每行业 ≤2 只"硬配额，也没有行业 25% 市值上限，组合构造与实盘
+    不同源（5 只全压一个行业也能成交）。
+
+    ⚠️ `aiq/signals/risk_rules.py` 由他人并行修改：只 import 调用、不修改；
+    签名不兼容或抛错时降级为"跳过该层"并告警，不阻断回放（宁可比实盘松，
+    也不能把回放跑挂）。
+    """
+    sig = cfg.get("signals") or {}
+    rules = dict(cfg.get("risk_rules") or {})
+    try:
+        from aiq.signals.regime import regime_params
+        rules["max_positions"] = int(regime_params(cfg, regime)["max_positions"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("回放组合约束：regime max_positions 解析失败（用配置值）: %s", e)
+    try:
+        from aiq.signals.risk_rules import enforce_portfolio_caps
+        recs = enforce_portfolio_caps(recs, holdings_meta, industry_map, rules)
+    except TypeError as e:
+        logger.warning("回放组合约束：enforce_portfolio_caps 签名变化，跳过该层: %s", e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("回放组合约束：enforce_portfolio_caps 失败，跳过该层: %s", e)
+    max_per = int(sig.get("max_per_industry_topk", 2) or 2)
+    try:
+        from aiq.signals.risk_rules import enforce_topk_industry_cap
+        try:
+            recs = enforce_topk_industry_cap(recs, industry_map,
+                                             max_per=max_per, top_k=int(top_k))
+        except TypeError:
+            # 旧签名 `(recs, industry_map, max_per, top_k)` 或更早的三参形式
+            recs = enforce_topk_industry_cap(recs, industry_map, max_per)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("回放组合约束：enforce_topk_industry_cap 失败，跳过该层: %s", e)
+    return recs
+
+
 def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
                          news_scores_by_date: dict, agent_by_date: dict,
                          holdings_by_date: dict[str, set[str]] | None = None,
                          board_map: dict[str, str] | None = None,
                          index_bars: pd.DataFrame | None = None,
-                         bars_lookup: dict[str, pd.DataFrame | None] | None = None) -> dict:
-    """按日重建实盘路径信号（共享决策链 = 实盘 AggregateStage），返回 {date: [(symbol, score)]}。
+                         bars_lookup: dict[str, pd.DataFrame | None] | None = None,
+                         holdings_qty_by_date: dict[str, dict[str, int]] | None = None,
+                         industry_map: dict | None = None) -> dict:
+    """按日重建实盘路径信号（共享决策链 = 实盘 AggregateStage），返回 {date: {...}}。
 
-    P（2026-08-09 同构重构）：此前直接 combine(g["score"])——无动量加成/超跌
-    过滤/趋势过滤，回测与实盘决策链分叉（整年回测测的不是部署的算法）。
-    现改为 build_decision_chain（aiq.signals.decision），与实盘共享单一来源；
-    回测侧 breadth 从 bars_lookup 预聚合；风控卖出由引擎钩子替代
-    （apply_risk_rules 需要持仓元信息，回放侧无该管道——引擎层实现）。
+    返回值每个决策日是一个 dict（供 backtest.engine 的 dict 路径消费）：
+      recs        [(symbol, score)] 仅 **买入** 候选（按 final_score 降序）
+      sells       [symbol] 卖出信号（组合约束/风控降级为 sell 的标的）
+      held_scores {持仓 symbol: final_score}（"不卖高买低"比较用）
+      position_frac / max_positions / max_frac（signals.sizing 单一实现）
+
+    P（审计 D-5 卖出语义）：旧实现 `active = buy + sell` 全塞进 `recs` 且丢弃
+    `action` → 引擎把卖出标的当买入候选，卖出被彻底忽略（回放丢了整条卖出腿）。
+    P（审计 D P1-11 组合约束）：新增 `enforce_portfolio_caps` /
+    `enforce_topk_industry_cap` 调用（见 `_apply_portfolio_caps`）。
+    P（审计 D P1-4/P1-5 口径）：回测侧 position_frac 仍由 sizing 单一实现给出；
+    引擎按 T-1 收盘资产定仓位、指标剔除 warmup。
     """
     from aiq.signals.decision import build_decision_chain
-    out: dict[str, list[tuple[str, float]]] = {}
+    out: dict[str, dict] = {}
     breadth_by_date = _breadth_by_date(bars_lookup or {}) if bars_lookup else {}
     if index_bars is not None and not index_bars.empty:
         index_bars = index_bars.sort_values("trade_date")
+    _top_k = int((cfg.get("signals") or {}).get("top_k_recommend", 5))
+    _close_cache: dict = {}
     for d, g in features.groupby("date", sort=True):
         dstr = str(d)[:10]
         ml = dict(zip(g["symbol"], g["score"].astype(float)))
         news = news_scores_by_date.get(dstr, {})
         agents = agent_by_date.get(dstr, {})
         holdings = (holdings_by_date or {}).get(dstr, set())
+        held = {str(s).zfill(6) for s in holdings}
         # as-of 指数切片（regime 判据需当日之前 >=70 根）
         ib = None
         if index_bars is not None and not index_bars.empty:
@@ -168,14 +244,32 @@ def build_replay_signals(cfg: dict, store: SqliteStore, features: pd.DataFrame,
             breadth_override=breadth_by_date.get(dstr),
             bars_provider=_asof_bars if bars_lookup else None,
               persist_regime=False)
-        active = [r for r in recs if r["action"] in ("buy", "sell")]
-        if active:
+        # P（审计 D P1-11）：回放也要过组合层约束（caps → 行业配额），
+        # 与实盘 AggregateStage 的调用顺序一致。
+        _held_qty = (holdings_qty_by_date or {}).get(dstr, {}) or {}
+        _held_meta = {}
+        for _s in held:
+            _px = _asof_close(bars_lookup, _s, dstr, _close_cache)
+            _held_meta[_s] = {"qty": int(_held_qty.get(_s) or 0) or 1,
+                              "last_price": _px, "avg_cost": _px,
+                              "buy_date": None, "peak_price": _px}
+        recs = _apply_portfolio_caps(recs, _held_meta, industry_map, cfg, _regime,
+                                     _top_k)
+        # P（审计 D-5）：按 action 分流——卖出不得混进买入候选。
+        buys = [(r["symbol"], float(r["final_score"])) for r in recs
+                if r["action"] == "buy"]
+        sells = [str(r["symbol"]).zfill(6) for r in recs if r["action"] == "sell"]
+        if buys or sells:
             # P（2026-08-16 parity）：仓位语义单一实现 = signals.sizing（与实盘
             # AggregateStage 同源——regime 覆盖 + 熊市宽度减半），max_positions/
-            # max_frac 一并传给引擎（引擎此前恒用基础档 8 只/0.3 上限）
+            # max_frac 一并传给引擎
             from aiq.signals.sizing import effective_sizing as _es
             _sz = _es(cfg, _regime, breadth_by_date.get(dstr))
-            out[dstr] = {"recs": [(r["symbol"], r["final_score"]) for r in active],
+            # 持仓当日分数（"不卖高买低"比较口径；被"已持仓不加仓"降级的持仓
+            # 不在 buys 里，但 final_score 仍在——引擎据此决定是否让位）
+            held_scores = {str(r["symbol"]).zfill(6): float(r["final_score"])
+                           for r in recs if str(r["symbol"]).zfill(6) in held}
+            out[dstr] = {"recs": buys, "sells": sells, "held_scores": held_scores,
                          "position_frac": _sz["position_frac"],
                          "max_positions": _sz["max_positions"],
                          "max_frac": _sz["max_frac"]}
@@ -192,6 +286,17 @@ def _holdings_evolve(bt_result, dates: list[str]) -> dict[str, set[str]]:
     for d, snap in zip(dates, snaps):
         holdings_by_date[str(d)] = {s for s, q in snap.items() if q > 0}
     return holdings_by_date
+
+
+def _holdings_qty_evolve(bt_result, dates: list[str]) -> dict[str, dict[str, int]]:
+    """每日持仓 {symbol: qty}——组合约束按**市值占比**判定（行业 25% 上限）需要股数。"""
+    out: dict[str, dict[str, int]] = {}
+    snaps = bt_result.positions_by_date
+    if len(snaps) != len(dates):
+        raise RuntimeError(f"持仓快照 {len(snaps)} 与日期 {len(dates)} 数量不一致")
+    for d, snap in zip(dates, snaps):
+        out[str(d)] = {s: int(q) for s, q in snap.items() if q > 0}
+    return out
 
 
 @exclusive("backtest")
@@ -227,7 +332,9 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     features, index_bars = prep["features"], prep["index_bars"]
 
     # P0-1 walk-forward 模型回放
-    models = store.models_timeline("lgb")
+    # P0-5（2026-10-22）：回放必须看见**历史各代模型**（含已被新模型退役的旧代），
+    # 否则时间线只剩最新一代 → 用最新模型回放全历史 = 前视偏差。
+    models = store.models_timeline("lgb", include_retired=True)
     if not models:
         raise RuntimeError("无可用模型，请先训练")
     features, timeline = predict_walk_forward(
@@ -244,14 +351,25 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     board_map = {s: ("688" if s.startswith(("688", "689"))
                      else "300" if s.startswith(("300", "301", "302")) else "main")
                  for s in features["symbol"]}
+    # P（审计 D P1-11）：行业映射——组合约束（每行业 ≤2 / 行业 25% 市值上限）
+    # 需要它；取不到就降级为 None（行业层自动跳过，不阻断回放）。
+    try:
+        from aiq.data.industry import load_industry_map
+        industry_map = load_industry_map(store)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("回放行业映射加载失败（行业约束降级跳过）: %s", e)
+        industry_map = None
     bt_cfg = cfg["backtest"]
     holdings_by_date: dict[str, set[str]] | None = None
+    holdings_qty_by_date: dict[str, dict[str, int]] | None = None
     result = None
     for i in range(max(1, passes)):
         prog("信号", 60 + 10 * i, f"重建实盘信号（第 {i + 1} 遍）")
         signals = build_replay_signals(cfg, store, features, news_scores,
                                        agent_by_date, holdings_by_date, board_map,
-                                       index_bars, bars_by_symbol)
+                                       index_bars, bars_by_symbol,
+                                       holdings_qty_by_date=holdings_qty_by_date,
+                                       industry_map=industry_map)
         n_sig_days = len(signals)
         # P（2026-08-10 qlib 式组合）：目标持仓数缺省取 signals.top_k_recommend
         # （分散 40——候选 40 只、max_drop 5 限换手）
@@ -264,8 +382,10 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
                            top_k=_top_k, run_id=registry.gen_run_id(),
                            news_by_date=news_scores or None)
         holdings_by_date = _holdings_evolve(result, result.dates)
-        logger.info("回放第 %d 遍：%d 个决策日有信号，成交 %d 笔",
-                    i + 1, n_sig_days, len(result.trades))
+        holdings_qty_by_date = _holdings_qty_evolve(result, result.dates)
+        logger.info("回放第 %d 遍：%d 个决策日有信号，成交 %d 笔（warmup %d 点）",
+                    i + 1, n_sig_days, len(result.trades),
+                    getattr(result, "warmup_days", 0))
     prog("落库", 90, "回放结果落库")
 
     run_id = result.run_id
@@ -274,7 +394,9 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
              "bench": [float(v) for v in (result.benchmark_curve or [])]}
     meta = {"mode": "full_replay", "timeline": timeline,
             "news_days": n_news_days, "agent_days": n_agent_days,
-            "passes": passes, "top_k": top_k}
+            "passes": passes, "top_k": top_k,
+            "warmup_days": getattr(result, "warmup_days", 0),
+            "industry_caps": industry_map is not None}
     store.insert_backtest_run({
         "run_id": run_id, "config_json": json.dumps(cfg, ensure_ascii=False),
         "data_version": dv, "feature_version": "replay",

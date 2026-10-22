@@ -68,13 +68,22 @@ def _dynamic_trail(pnl_pct: float) -> float:
 
 
 def build_holdings_report(store, cfg: dict, *, title: str | None = None,
-                          user_symbols: set[str] | None = None) -> str:
+                          user_symbols: set[str] | None = None,
+                          profile: str | None = None) -> str:
     """详细持仓报告：组合汇总 + 逐只明细 + 风险提示。
 
     user_symbols: 用户真实持仓（如 688307）加 ★ 标注。
+    profile: 板块双轨轨名（2026-10-22）。非空时只读该轨持仓——否则收盘
+    总结会把两轨的持仓混在一张报告里（持仓数/市值/盈亏全错）。
     """
     from aiq.common.timezone import now as _now
-    pos = store.query("SELECT * FROM paper_position WHERE qty>0 ORDER BY symbol")
+    from aiq.profiles import LEGACY, has_column
+    if profile and profile != LEGACY and has_column(store, "paper_position"):
+        pos = store.query(
+            "SELECT * FROM paper_position WHERE qty>0 AND profile=? ORDER BY symbol",
+            (profile,))
+    else:
+        pos = store.query("SELECT * FROM paper_position WHERE qty>0 ORDER BY symbol")
     if not pos:
         return "暂无持仓"
     names = _names(store)
@@ -195,6 +204,12 @@ def build_signal_text(new_signals: list[dict], store, cfg: dict) -> str:
     sells = [r for r in new_signals if r["action"] == "sell"]
     buys = [r for r in new_signals if r["action"] == "buy"]
     lines: list[str] = []
+    # 板块双轨（2026-10-22）：分轨推送时在正文首行标出轨道，避免两轨
+    # 标题相同、用户分不清哪条是科创板哪条是主板。
+    _label = (cfg or {}).get("_profile_label")
+    if _label and (cfg or {}).get("_profile") not in (None, "legacy"):
+        lines.append(f"🏷 轨道：{_label}")
+        lines.append("")
     for grp, title, mark in ((sells, "⛔⛔ 卖出信号 ⛔⛔", "🔴"),
                              (buys, "🚨🚨 买入信号 🚨🚨", "🟢")):
         if not grp:

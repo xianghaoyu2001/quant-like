@@ -176,38 +176,69 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
     只有风控卖出（holding_risk_sell 未接线），满仓后组合锁死 0 换手。
 
     本函数在决策链之后执行：持仓股（未触发风控卖出）若
-    ①不在当日新买候选（top_k）且 ②raw_score < 新买候选最低分 → 转 sell。
+    ①不在当日目标集（top_k）且 ②raw_score < 目标集最低分 → 转 sell。
     双条件对齐引擎语义——持仓分数仍高于新候选的保留（不无意义换手）。
+
+    P0-2（2026-10-22 审计 D 满仓死锁）：**已删除"无新买候选即 return"的早退**。
+    满仓时 combine 的 top-K 恰好全是已持仓 → 上游"已持仓，不加仓"把它们降级
+    hold → new_buys 恒空 → 原实现直接返回、永不替换 → 下周期完全重复（生产
+    实证末 6 周期买入 0）。现改为：无新买候选时用**全市场原始分（ml_scores）
+    的前 top_k** 重建目标集再比较，持仓不在目标集且分数低于目标集最低分 →
+    让位卖出（max_drop > 0 时受其上限约束；生产建议配 max_drop=1~2 防一次性
+    清仓——max_drop=0 表示不限，此分支可能一个周期清掉全部低分持仓）。
+    频率门由上游 rebalance_due（signals.rebalance_every_days，默认 20 交易日
+    一次）负责——**此处不得再加频率门**，否则两条门叠加又回到永不替换。
 
     max_drop: 单次最多替换的持仓数（qlib TopkDropout 换手上限，0=不限）——
     与回测引擎 backtest.max_drop 同源；>0 时只卖分数最低的 max_drop 只。
     """
     if not holdings or not ml_scores:
         return recs
+    _hold = {str(s).zfill(6) for s in holdings}
     new_buys = [r for r in recs if r["action"] == "buy"]
-    if not new_buys:
-        return recs  # 无新买候选——不主动卖（防空仓漂移）
-    # P（2026-08-12 ReviewPredictPath P1）：去 NaN——min() 对 NaN 顺序相关，
-    # 首元素 NaN 时 _min_new 恒 NaN → 全部持仓被误判"低于新买"→批量清仓
-    _raws = [float(r.get("raw_score") or 0.0) for r in new_buys]
-    _raws = [v for v in _raws if v == v]
-    if not _raws:
+    # ---- P0-2：目标集 = 本批新买候选；为空则回退全市场原始分前 top_k ----
+    target_syms: set[str] = set()
+    goal_scores: list[float] = []
+    if new_buys:
+        for r in new_buys:
+            target_syms.add(str(r["symbol"]).zfill(6))
+            # P（2026-08-12 ReviewPredictPath P1）：去 NaN——min() 对 NaN 顺序
+            # 相关，首元素 NaN 时阈值恒 NaN → 全部持仓被误判"低于新买"→批量清仓
+            try:
+                _v = float(r.get("raw_score"))
+            except (TypeError, ValueError):
+                continue
+            if _v == _v:
+                goal_scores.append(_v)
+    else:
+        _scored: list[tuple[str, float]] = []
+        for _s, _v in ml_scores.items():
+            try:
+                _f = float(_v)
+            except (TypeError, ValueError):
+                continue
+            if _f == _f:
+                _scored.append((str(_s).zfill(6), _f))
+        _scored.sort(key=lambda kv: -kv[1])
+        for _s, _f in _scored[:max(1, int(top_k))]:
+            target_syms.add(_s)
+            goal_scores.append(_f)
+    if not goal_scores:
         return recs
-    _min_new = min(_raws)
-    buy_syms = {r["symbol"] for r in new_buys}
+    _min_goal = min(goal_scores)
     out = list(recs)
     # 先收集符合"让位新高分"条件的持仓（含分数），再按换手上限截断——
     # 与回测引擎一致（method_sell=bottom：只卖分数最低的 max_drop 只）
     _cands: list[tuple[float, dict]] = []
     for r in out:
         sym = str(r["symbol"]).zfill(6)
-        if sym not in holdings or r["action"] == "sell":
+        if sym not in _hold or r["action"] == "sell":
             continue
-        if sym in buy_syms:
-            continue  # 持仓恰是候选——保留
+        if sym in target_syms:
+            continue  # 持仓恰在目标集——保留
         raw = r.get("raw_score")
-        if raw is None or float(raw) >= _min_new:
-            continue  # 持仓分仍高于新买最低分——保留（不卖高买低）
+        if raw is None or float(raw) >= _min_goal:
+            continue  # 持仓分仍高于目标集最低分——保留（不卖高买低）
         _cands.append((float(raw), r))
     if max_drop > 0 and len(_cands) > max_drop:
         _cands.sort(key=lambda x: x[0])          # 先卖分数最低的
@@ -216,7 +247,7 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
         r["action"] = "sell"
         r["confidence"] = min(r.get("confidence", 0.0), 0.4)
         r["reasons"].append(
-            f"持仓替换：分 {_raw:.3f} < 新买最低 {_min_new:.3f}，让位新高分")
+            f"持仓替换：分 {_raw:.3f} < 目标集最低 {_min_goal:.3f}，让位新高分")
     return out
 
 
@@ -252,9 +283,18 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
     nominal = min(max(0.05, max_ind / 3 if max_ind > 0 else 0.05), 0.2)
 
     # P（2026-08-11 持仓替换）：本批卖出（风控/替换）释放的名额可被新买占用——
-    # 原实现满仓即拒（实盘锁死 0 换手）。n_sell 由调用方统计 recs 的 sell。
-    n_sell = sum(1 for r in recs if r["action"] == "sell")
-    slots = n_hold + n_sell
+    # 原实现满仓即拒（实盘锁死 0 换手）。
+    # P0-1（2026-10-22 审计 D）：**名额记账方向修正**——原为 n_hold + n_sell
+    # （待卖出仓位被当成仍占用名额），与上方注释语义相反：满仓 8 只 + 卖出 1 只
+    # → 9 >= 8 → 0 买入，换仓链路的买入腿永久断裂（生产 21 个周期同周期有卖出
+    # 仍拒买 35 只候选）。卖出释放名额 → slots = max(0, n_hold - n_sell)。
+    # 与 aiq.portfolio.rules.free_slots(n_hold, n_sell, max_pos) 同语义（对齐）。
+    # n_sell 只统计"卖出的是真实持仓"（非持仓标的的 sell 不释放名额）。
+    _sell_syms = {str(r["symbol"]).zfill(6) for r in recs
+                  if r["action"] == "sell"}
+    _held_syms = {str(s).zfill(6) for s in holdings_meta}
+    n_sell = len(_sell_syms & _held_syms) if _held_syms else len(_sell_syms)
+    slots = max(0, n_hold - n_sell)
 
     out = []
     for r in recs:
@@ -272,21 +312,18 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
             out.append(r)
             continue
         if max_pos > 0:
+            # P（2026-08-05 审计 C12 修复）：名额必须在循环内累加——原实现
+            # 循环外只算一次持仓数，同周期多个候选全部放行（实测 5 旧持仓 +
+            # 4 新买 = 9 只 > max_positions=8）。slots 是唯一的名额计数器。
             slots += 1
-        if max_pos > 0:
-            # P（2026-08-05 审计 C12 修复）：批内放行递增——原实现 n_hold 循环外
-            # 只算一次，同周期多个候选全部放行（实测 5 旧持仓 + 4 新买 = 9 只
-            # 超 max_positions=8）
-            n_hold += 1
         if max_ind > 0 and industry_map:
             ind = industry_map.get(sym, "未知")
             cur_share = ind_val.get(ind, 0.0) / total_val
             if cur_share + nominal > max_ind:
-                # P（2026-08-07 HuntSignals）：行业否决的买入不得占用持仓名额——
-                # 原实现 n_hold 已在前面 +1，被拒后名额污染，同批后续有效买入
-                # 会被误拒为"持仓数已达上限"（组合欠配）
+                # P（2026-08-07 HuntSignals）：行业否决的买入不得占用名额——
+                # 被拒后把刚占用的名额退回，否则同批后续有效买入会被误拒为
+                # "持仓数已达上限"（组合欠配）
                 if max_pos > 0:
-                    n_hold -= 1
                     slots -= 1
                 r["action"] = "hold"
                 r["reasons"].append(
@@ -305,8 +342,16 @@ def enforce_topk_industry_cap(recs: list[dict], industry_map: dict | None,
     背景：f_industry_code 17% gain 使模型 TOP5 全挤同一行业（当日实证：通信
     设备 33/33 全 89%+），组合波动被单一行业贝塔主导。binary 概率密集（0.95+）
     下"显著更高才豁免"的边际无意义 → 硬配额：每行业最多 max_per 只 buy；
-    超配额降级 hold 并注明原因；名额不满时从高分 hold 候补按同配额升格补位
-    （保证 top_k 名额不被配额误伤——全市场行业分散后凑不齐时回退）。
+    超配额降级 hold 并注明原因。
+
+    P0-4（2026-10-22 审计 D）：**已删除"名额不满 → 从 hold 候补升格补位"整块**。
+    补位只看行业配额，不看该候选是被哪一层 kill 的——它把趋势过滤 / 利空硬过滤
+    （立案调查等）/ LLM 高确信否决 / 弱市超跌 / 24h 冷却 / 低宽度平滑 / 持仓上限
+    全部复活（生产实证 25 条补位里 23 条补位前已被上游 kill：600363 带立案调查
+    + LLM sell/0.9 + 超跌 -31% 仍被买入；持仓被顶到 11 只 > 上限 8）。
+    行业分散是"少买"的理由而不是"买次优"的理由 → 配额不足就少买（保守正确）。
+    **本函数不得再改任何 rec 的 action 为 buy**（只允许 buy → hold 单向降级）。
+    top_k 参数保留仅为签名兼容（已不再驱动任何补位）。
     """
     if industry_map is None or max_per <= 0:
         return recs
@@ -314,29 +359,14 @@ def enforce_topk_industry_cap(recs: list[dict], industry_map: dict | None,
     if len(buys) <= 1:
         return recs
     buys.sort(key=lambda r: -float(r.get("final_score") or 0))
-    kept: list[dict] = []
     cnt: dict[str, int] = {}
     overflow: list[dict] = []
     for r in buys:
         ind = industry_map.get(str(r["symbol"]), "未知")
         if cnt.get(ind, 0) < max_per:
-            kept.append(r)
             cnt[ind] = cnt.get(ind, 0) + 1
         else:
             overflow.append(r)
-    if len(kept) < top_k:
-        cands = sorted((r for r in recs if r.get("action") != "buy"),
-                       key=lambda r: -float(r.get("final_score") or 0))
-        for r in cands:
-            if len(kept) >= top_k:
-                break
-            ind = industry_map.get(str(r["symbol"]), "未知")
-            if cnt.get(ind, 0) < max_per:
-                r["action"] = "buy"
-                r["is_candidate"] = True
-                r["reasons"] = list(r.get("reasons") or []) + ["行业分散补位"]
-                kept.append(r)
-                cnt[ind] = cnt.get(ind, 0) + 1
     for r in overflow:
         _ind = industry_map.get(str(r["symbol"]), "未知")
         r["action"] = "hold"

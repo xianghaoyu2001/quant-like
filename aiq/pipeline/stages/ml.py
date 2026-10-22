@@ -17,14 +17,53 @@ import numpy as np
 import pandas as pd
 from aiq.ml import registry
 from aiq.ml.lgb_model import predict as lgb_predict
+from aiq.profiles import LEGACY, has_column
 from aiq.signals.regime import detect_regime
 from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
 logger = logging.getLogger(__name__)
 
 
+def latest_model_for(store, regime: str | None, profile: str) -> dict | None:
+    """取该轨的模型（板块双轨）。
+
+    查找顺序：本轨模型 → 并集冷启动模型（profile IS NULL）。
+    第二步是**冷启动必由之路**：分轨改造刚上线、该轨专属模型还没训练出来时，
+    回退到旧的并集模型让系统先跑起来（打分口径与新轨模型不同，会记 WARNING），
+    训练完成并注册后自动切到本轨模型。
+
+    兼容旧库/旧签名：`latest_model` 若不支持 profile 参数（另一任务正在加），
+    自动回退到不带 profile 的调用——回退时日志明确告警，避免"静默用错轨模型"。
+    """
+    if profile == LEGACY:
+        return store.latest_model("lgb", regime=regime)
+    try:
+        hit = store.latest_model("lgb", regime=regime, profile=profile)
+    except TypeError:
+        logger.warning("latest_model 尚不支持 profile 过滤（落回全局模型）：轨=%s", profile)
+        return store.latest_model("lgb", regime=regime)
+    if hit is not None:
+        return hit
+    # 冷启动回退：并集单模型（历史模型 profile 为 NULL）
+    try:
+        row = store.query_one(
+            "SELECT * FROM model_registry WHERE kind='lgb' AND profile IS NULL "
+            "AND (status IS NULL OR status!='retired') "
+            "AND regime IS ? ORDER BY trained_at DESC LIMIT 1", (regime,))
+    except Exception:  # noqa: BLE001
+        row = None
+    if row:
+        logger.warning("轨 %s 无专属模型，回退并集冷启动模型 %s（建议尽快分轨重训）",
+                       profile, row.get("model_version"))
+    return row
+
+
 class MlStage(Stage):
     name = "ML 推理"
+    # P（2026-10-22 审计 E P0-4）：ML 失败必须致命。此前非 CycleFatal 异常被
+    # run_stages 当"非致命"吞掉 → predictions 为空 → 聚合层照跑 → 风控只遍历
+    # recs → 持仓止损整体失明，而 cycle_log 仍记 ok。
+    fatal = True
 
     def run(self, ctx: CycleContext) -> None:
         # P（2026-08-13 分 regime 推理）：先检测当前 regime，选对应子模型——
@@ -58,18 +97,18 @@ class MlStage(Stage):
         # 早停 1 棵树退化，IC≈0 实测）。neutral 直接回退全量单模型（含 f_mkt_regime
         # 特征，能感知市场状态，震荡市有 0.068 IC 基线）。牛/熊用专门模型增强。
         if _regime == "neutral":
-            latest = ctx.store.latest_model("lgb")   # 全量单模型（regime IS NULL）
+            latest = latest_model_for(ctx.store, None, ctx.profile)   # 全量单模型（regime IS NULL）
         else:
-            latest = ctx.store.latest_model("lgb", regime=_regime)
+            latest = latest_model_for(ctx.store, _regime, ctx.profile)
             if latest is None:
                 # 回退：无该 regime 子模型（旧库）→ 全市场单模型
-                latest = ctx.store.latest_model("lgb")
+                latest = latest_model_for(ctx.store, None, ctx.profile)
         model_path = None
         if latest:
             model_path = registry.resolve_model_path(latest["path"],
                                                      ctx.cfg["paths"]["data_dir"])
             ctx.model_version = latest["model_version"]
-        logger.info("ML 推理 regime=%s 模型=%s", _regime, ctx.model_version)
+        logger.info("ML 推理 轨=%s regime=%s 模型=%s", ctx.profile, _regime, ctx.model_version)
         # P（2026-08-07 HuntPipeline #6）：模型缺失/特征为空是系统性故障——
         # 旧实现静默降级（predictions 空）→ 聚合层无候选 → 风控规则只遍历
         # recs → 持仓止损整体失明且周期报 ok 无告警。显式致命，让调度器/
@@ -88,11 +127,20 @@ class MlStage(Stage):
         _k_auto = int(ctx.cfg.get("ml", {}).get("auto_ensemble_k", 1) or 1)
         if not ens and _k_auto > 1:
             _rg = _regime if _regime in ("bull", "bear") else None
-            _rows = ctx.store.query(
-                "SELECT model_version FROM model_registry "
-                "WHERE kind='lgb' AND regime IS ? "
-                "AND (status IS NULL OR status!='retired') "
-                "ORDER BY trained_at DESC LIMIT ?", (_rg, _k_auto))
+            # 板块双轨：时序集成只能在同一轨内做（跨轨模型分数语义不同）
+            _pf_col = has_column(ctx.store, "model_registry")
+            if _pf_col and ctx.profile != LEGACY:
+                _rows = ctx.store.query(
+                    "SELECT model_version FROM model_registry "
+                    "WHERE kind='lgb' AND regime IS ? AND profile IS ? "
+                    "AND (status IS NULL OR status!='retired') "
+                    "ORDER BY trained_at DESC LIMIT ?", (_rg, ctx.profile, _k_auto))
+            else:
+                _rows = ctx.store.query(
+                    "SELECT model_version FROM model_registry "
+                    "WHERE kind='lgb' AND regime IS ? "
+                    "AND (status IS NULL OR status!='retired') "
+                    "ORDER BY trained_at DESC LIMIT ?", (_rg, _k_auto))
             _auto = [r["model_version"] for r in _rows]
             if len(_auto) >= 2:
                 ens = _auto

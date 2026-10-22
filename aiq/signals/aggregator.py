@@ -70,9 +70,19 @@ def _normalize_pool(scores: dict[str, float],
     if len(vals) == 0:
         return {s: 0.5 for s in scores}
     out = {}
+    # P（2026-10-22 P2-7 池外倒挂修复）：池内用平均秩 1..N 归一到 (0,1]，
+    # 池外原先一律给中性 0.5 —— 但池内末位只有 0.5/N，小于 0.5，
+    # 于是 combine 按 final_score 降序取 top_k 时会先把**池外 0.5 的随机股**
+    # 和池内靠前的名次一起排进去，真正的第 1、2 名反而落选。
+    # 复现：0 持仓时 pool=top_k=5，池内 =(0.1,0.3,0.5,0.7,0.9)，out=0.5
+    # → top5 = 第5名(0.9)+第4名(0.7)+第3名(0.5)+2 只池外随机股。
+    # 满仓 8 只时 pool=13，池内前 5 名都 >0.5，问题被掩盖——所以只在
+    # 重置/新建账户的首个周期暴露，属于"一看就错但很难在生产现网发现"的坑。
+    # 修法：池外给 0.0（严格低于池内任何名次），保持"池内>池外"的序关系。
+    _floor = 0.0
     for s in scores:
         if s not in pool:
-            out[s] = 0.5
+            out[s] = _floor
             continue
         below = int(np.sum(vals < scores[s]))
         eq = int(np.sum(vals == scores[s]))

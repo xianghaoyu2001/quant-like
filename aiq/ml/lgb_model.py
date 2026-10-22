@@ -97,6 +97,35 @@ def _best_iteration(model) -> int | None:
     return None
 
 
+def _daily_ic_stats(dates, pred, target, min_group: int = 10):
+    """逐日截面 spearman 均值 / ICIR / IC 天数（注册指标与诚实样本外共用口径）。
+
+    返回 (ic_mean, icir, n_days)；无任何日满足 min_group 时返回 (None, None, 0)。
+    与早停 feval（_daily_ic_score）同定义：都是"逐日截面 rank IC 的均值"，
+    避免混池 spearman 与逐日均值系统性分化（M5b 实证）。
+    """
+    df = pd.DataFrame({
+        "date": np.asarray(dates),
+        "pred": np.asarray(pred, dtype=float),
+        "tgt": pd.to_numeric(pd.Series(np.asarray(target)), errors="coerce").to_numpy(),
+    }).dropna()
+    if df.empty:
+        return None, None, 0
+    ics = []
+    for _, g in df.groupby("date"):
+        if len(g) < min_group:
+            continue
+        ic, _ = spearmanr(g["pred"], g["tgt"])
+        if not np.isnan(ic):
+            ics.append(float(ic))
+    if not ics:
+        return None, None, 0
+    ic_mean = float(np.mean(ics))
+    std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
+    icir = ic_mean / std if std > 1e-12 else 0.0
+    return ic_mean, icir, len(ics)
+
+
 def _monotone_constraints(cols: list[str], caps: bool, monotone_cols: list[str] | None) -> dict | None:
     """单调约束：monotone_cols 中每列方向（1 递增 / -1 递减）；caps=True 时
     对市值列施加 -1（A 股实证小市值效应，可配置关闭）。"""
@@ -169,7 +198,11 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           monotone_cols: list[str] | None = None,
           monotone_caps: bool = False,
           engine: str = "auto",
-          industry_map: dict[str, str] | None = None) -> ModelArtifact:
+          industry_map: dict[str, str] | None = None,
+          test_df: pd.DataFrame | None = None,
+          median_group_min_size: int = 5,
+          label_h: int | None = None,
+          label_industry_neutral: bool | None = None) -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -184,6 +217,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     calibrate: OOS 概率校准（P1，isotonic）：把排序/回归分数映射为"买入正收益
       概率"，使阈值语义可解释；校准器随 artifact 保存。
     monotone_cols/monotone_caps: 单调约束（见 _monotone_constraints）。
+    test_df: **held-out 测试段**（P0-2，2026-10-22）。与 valid_df 严格互斥：
+      valid 只做早停/树数选择/校准器拟合（"选择集"），test 不参与任何训练、早停、
+      校准——只在训练结束后预测一次并写 ic_test/icir_test/test_days 到 metrics。
+      缺省 None 时行为与旧版一致（无诚实样本外指标，metrics 标记 eval_protocol）。
+    median_group_min_size: binary_median 二值化的组内最小样本数，见 labels.binary_median_label。
+    label_h / label_industry_neutral: 标签定义参数（注册 metrics 用，DB 层可追溯
+      08-26 标签口径切换）——本函数不据此改变训练行为，只记录。
     """
     if target_col not in train_df.columns:
         raise ValueError(f"训练目标列 {target_col} 不存在（需 make_labels 生成）")
@@ -203,11 +243,19 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     # 而 groups 按 date 排序，行序不一致导致分组错误）
     train_df = train_df.sort_values(sort_keys).reset_index(drop=True)
     valid_df = valid_df.sort_values(sort_keys).reset_index(drop=True)
+    # P0-2（2026-10-22）：held-out test 段——与 valid 同样排序以保证行序一致，
+    # 但不进任何训练/早停/校准路径（只用于最后的诚实样本外指标）
+    if test_df is not None:
+        test_df = test_df.copy().sort_values(sort_keys).reset_index(drop=True)
     cols = dropna_cols(train_df)
     # P：入口强制 float32——上游任一列升成 float64 时，sklearn 会把整表升为
     # float64（420 万行 × 90 列 = 2.8GB 一次分配），大表直接 OOM（8-3 重训事故）
     train_x = train_df[cols].astype("float32")
     valid_x = valid_df[cols].astype("float32")
+    # held-out test 特征：与 train/valid 同列集、同缩放（scaler 只在 train 上 fit）
+    test_x = None
+    if test_df is not None:
+        test_x = test_df.reindex(columns=cols).astype("float32")
 
     # 缩放器只在训练集 fit（防泄漏）
     # P（2026-08-04 三路审计 H3）：类别列 f_industry_code 不进 scaler——中心化
@@ -225,14 +273,20 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         scaler.partial_fit(_sc.iloc[_i:_i + _CHUNK])
     train_x[scaler_cols] = scaler.transform(_sc)
     valid_x[scaler_cols] = scaler.transform(valid_x[scaler_cols])
+    if test_x is not None:
+        test_x[scaler_cols] = scaler.transform(test_x[scaler_cols])
     # P（2026-08-09 参照 qlib robust_zscore）：zscore 后 clip ±3——污染/除权
     # 残留在特征里仍产生 ±30000% 极端值，GBDT 分裂被极端值主导（早停 1-4 棵的
     # 特征侧根因之一）。qlib 标准：CSZScoreNorm/ZScoreNorm 均 clip [-3,3]。
     train_x[scaler_cols] = train_x[scaler_cols].clip(-3.0, 3.0)
     valid_x[scaler_cols] = valid_x[scaler_cols].clip(-3.0, 3.0)
+    if test_x is not None:
+        test_x[scaler_cols] = test_x[scaler_cols].clip(-3.0, 3.0)
     # 大表内存：float32（特征已 float32，scaler 输出 float64 会翻倍）
     train_x = train_x.astype("float32")
     valid_x = valid_x.astype("float32")
+    if test_x is not None:
+        test_x = test_x.astype("float32")
 
     params = dict(params)
     n_estimators = params.pop("n_estimators", 1000)
@@ -268,15 +322,31 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         _sd = float(np.nanstd(y_train)) or 1.0
         y_train = np.clip(y_train, _mu - 3 * _sd, _mu + 3 * _sd)
         y_valid = np.clip(y_valid, _mu - 3 * _sd, _mu + 3 * _sd)
-    # P（2026-08-22 M6b）：二分类拟合标签——按当日截面中位数生成 0/1。
+    # P（2026-08-22 M6b）：二分类拟合标签——按截面中位数生成 0/1。
     # 极端收益不再主导训练损失（全量实验实证 binary 逐日IC +27%）；早停 feval
     # 与注册指标 ic_valid 仍以连续收益逐日 IC 计算（eval_y 传连续值，同定义）。
+    #
+    # P0-1（2026-10-22 修复，本次最高优先）：分组键**不能只有 date**。
+    # 旧实现 `groupby("date")[target_col].transform("median")` 在 target_col 已按
+    # (date, industry) 去均值（ret_fwd_ind_neutral）时，使阈值变成全市场单日标量，
+    # 而全市场阈值均值实测 -0.00313（负）；n=1 行业残差恒为 0 → 0 恒大于负阈值 →
+    # 该行业 100% 正例。正例率随行业规模单调崩塌 97.6%→48.0%，等价于把"行业规模"
+    # 这一个风格因子直接写进标签（审计 P0-1，AUC 0.5352 的行业先验）。
+    # 修法：①分组键 ["date", "f_industry_code"]（列存在时）——行业内正例率 ≤50%、
+    # 行业先验 AUC≡0.5；②组内样本 < median_group_min_size（5）时回退当日全市场中位
+    # 数——否则 n=1 时 median==自身值、严格 `>` 恒 False，该行业样本全负例（负例
+    # 偏置同样有害）；③train/valid（以及 test 报告）调用同一函数 = 同一套分组口径。
+    # 实现见 aiq/ml/labels.py::binary_median_label（向量化 transform，非逐组循环）。
+    median_group_meta = None
     if fit_labels == "binary_median":
-        med_tr = train_df.groupby("date")[target_col].transform("median")
-        med_va = valid_df.groupby("date")[target_col].transform("median")
-        y_train = (train_df[target_col] > med_tr).astype(int).to_numpy()
+        from aiq.ml.labels import binary_median_label
+        y_train, _thr_tr, median_group_meta = binary_median_label(
+            train_df, target_col, min_group_size=median_group_min_size)
         y_valid_cont_for_feval = y_valid.copy()   # 连续版仅供早停/评估
-        y_valid = (valid_df[target_col] > med_va).astype(int).to_numpy()
+        y_valid, _thr_va, _meta_va = binary_median_label(
+            valid_df, target_col, min_group_size=median_group_min_size)
+        median_group_meta = {**median_group_meta,
+                             "valid_fallback_share": _meta_va["fallback_share"]}
 
     # 情绪事件类列缺失=无事件：fill 0（与 dropna_cols 的 1% 阈值配套）
     fillers = {}
@@ -288,6 +358,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                 fillers[c] = float(train_x[c].mean())
     train_x = _fill(train_x, cols, fillers)
     valid_x = _fill(valid_x, cols, fillers)
+    if test_x is not None:
+        test_x = _fill(test_x, cols, fillers)
 
     # P（2026-08-07 融合重写）：类别列不再用 categorical_feature 列名/索引参数——
     # lightgbm 4.7 sklearn API 传列名被静默忽略（实证 booster.categorical_feature=None）
@@ -330,7 +402,10 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         logger.info("ML 引擎: XGBoost (device=%s, ranker=%s)", xgb_device, use_ranker)
 
     def _fit_one(p: dict, seed: int, force_lgb: bool = False):
-        """训练单个模型（lgb 或 xgb），返回 (model, pred_valid)。
+        """训练单个模型（lgb 或 xgb），返回 (model, pred_valid, pred_test)。
+
+        pred_test 仅在传入 held-out test_df 时非 None（P0-2：test 只在这一步被
+        "看一次"用于预测，从不参与 fit/早停/校准）。
 
         force_lgb=True 时强制走 LightGBM 分支（blend 模式主循环用）：
         blend 应集成 LGB+XGB 两个异质引擎，此前 use_xgb 对 blend 也为真，
@@ -356,7 +431,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             else:
                 model.fit(train_x, y_train,
                           eval_set=[(valid_x, y_valid)], verbose=False)
-            return model, model.predict(valid_x)
+            return (model, model.predict(valid_x),
+                    model.predict(test_x) if test_x is not None else None)
         # LightGBM（类别列 category dtype；XGB 分支在上方用 float train_x 不变）
         tl, vl = train_x, valid_x
         if cat_cols_:
@@ -367,6 +443,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                 if _cats:
                     tl[_c] = tl[_c].astype(pd.CategoricalDtype(categories=_cats))
                     vl[_c] = vl[_c].astype(pd.CategoricalDtype(categories=_cats))
+        # test 特征同样 cast（原地，test_x 是本函数私有副本）；不参与 fit
+        tt = test_x
+        if tt is not None and cat_cols_:
+            for _c in cat_cols_:
+                _cats = cat_categories.get(_c)
+                if _cats:
+                    tt[_c] = tt[_c].astype(pd.CategoricalDtype(categories=_cats))
         # 早停必须只看选股目标 rank_ic。若不显式关闭 LightGBM 默认 metric，
         # LGBMClassifier 会同时评估 binary_logloss；4.x 默认
         # first_metric_only=False，任一指标停滞都会触发早停，best_iteration
@@ -428,21 +511,29 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         # 回测 -19.5%~-23.7%）强制多树过拟合训练集（ic_valid 0.010 vs 早停 0.018），
         # 早停的 best_iteration=验证 IC 最优树数=信号容量，纯早停（min_best=1）。
         if fit_labels == "binary_median":
-            return model, model.predict_proba(vl)[:, 1]
-        return model, model.predict(vl)
+            pv = model.predict_proba(vl)[:, 1]
+            pt = model.predict_proba(tt)[:, 1] if tt is not None else None
+            return model, pv, pt
+        pv = model.predict(vl)
+        pt = model.predict(tt) if tt is not None else None
+        return model, pv, pt
 
     models: list = []
     pred_avg: np.ndarray | None = None
+    pred_test_avg: np.ndarray | None = None
     # blend 模式主循环训 LightGBM（force_lgb），XGB 由 blend 分支单独训一组
     _force_lgb = engine == "blend"
     for si in range(n_seeds):
-        model, pred = _fit_one(params, base_seed + si, force_lgb=_force_lgb)
+        model, pred, pred_t = _fit_one(params, base_seed + si, force_lgb=_force_lgb)
         models.append(model)
         pred_avg = pred if pred_avg is None else pred_avg + pred
+        if pred_t is not None:
+            pred_test_avg = pred_t if pred_test_avg is None else pred_test_avg + pred_t
     # blend 模式：主循环已训 LightGBM，此处训一组 XGBoost（GPU 若可用），
     # 推理取两引擎均值（LGB+XGB 异质集成）
     xgb_model = None
     _lgb_avg = pred_avg / n_seeds
+    _lgb_test_avg = (pred_test_avg / n_seeds) if pred_test_avg is not None else None
     if engine == "blend":
         try:
             # P（审计 M3）：①XGB 固定单 seed——旧实现 n_seeds 个 XGB 验证取
@@ -451,37 +542,42 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             # normalize 再平均——裸分尺度语义不同（LGB 线性 gain vs XGB 指数
             # gain），算术平均被大尺度引擎主导（08-04 全市场 median -0.46 负偏伪影）。
             from scipy.stats import rankdata as _rankdata
-            xm, xp = _fit_one({**params, "seed": base_seed}, base_seed)
+            xm, xp, xt = _fit_one({**params, "seed": base_seed}, base_seed)
             xgb_model = xm
             _lgb_n = _rankdata(_lgb_avg) / len(_lgb_avg)
             _xgb_n = _rankdata(xp) / len(xp)
             pred_avg = (_lgb_n + _xgb_n) / 2.0
+            # test 段同样按两引擎 rank-normalize 后平均（与 valid 同口径）
+            if xt is not None and _lgb_test_avg is not None:
+                pred_test_avg = (
+                    _rankdata(_lgb_test_avg) / len(_lgb_test_avg)
+                    + _rankdata(xt) / len(xt)) / 2.0
             logger.info("blend: LightGBM + XGBoost 集成完成（rank-normalize, XGB 单 seed）")
         except Exception as e:  # noqa: BLE001
             logger.warning("blend XGBoost 训练失败（回退纯 LGB）: %s", e)
             xgb_model = None
             pred_avg = _lgb_avg
+            pred_test_avg = _lgb_test_avg
     else:
         pred_avg = _lgb_avg
+        pred_test_avg = _lgb_test_avg
 
     mae = float(mean_absolute_error(y_valid, pred_avg))
-    # 验证集逐日 rank IC / ICIR（用训练目标超额收益，P1-5）
+    # 验证集（选择集）逐日 rank IC / ICIR（用训练目标，P1-5）
     ic_valid = icir_valid = ic_days = None
     if target_col in valid_df.columns:
-        vdf = pd.DataFrame({"date": valid_df["date"], "pred": pred_avg,
-                            "tgt": valid_df[target_col].astype(float)}).dropna()
-        ics = []
-        for _, g in vdf.groupby("date"):
-            if len(g) < 10:
-                continue
-            ic, _ = spearmanr(g["pred"], g["tgt"])
-            if not np.isnan(ic):
-                ics.append(ic)
-        if ics:
-            ic_days = len(ics)
-            ic_valid = float(np.mean(ics))
-            std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
-            icir_valid = ic_valid / std if std > 1e-12 else 0.0
+        ic_valid, icir_valid, ic_days = _daily_ic_stats(
+            valid_df["date"], pred_avg, valid_df[target_col].to_numpy())
+    # P0-2（2026-10-22）：**诚实样本外**指标——test 段从未进入 fit/早停/校准，
+    # 只在此处预测一次。ic_test/icir_test/test_days 是注册模型唯一的无偏 IC 口径；
+    # ic_valid 因被早停 argmax 选择过而系统性上偏（审计估计 +0.005~+0.015），
+    # 只能作"选择后乐观值"参考。
+    ic_test = icir_test = test_days = None
+    if test_df is not None and pred_test_avg is not None \
+            and target_col in test_df.columns:
+        ic_test, icir_test, test_days = _daily_ic_stats(
+            test_df["date"], pred_test_avg, test_df[target_col].to_numpy())
+        # 退化守卫只看 valid（选择集）——避免用 test 做任何训练侧决策
     # 退化模型守卫：验证集预测近乎常数（<0.5% 不同值或 std≈0）或 IC≤0，
     # 训练方据此拒绝注册，保留上一个健康模型（防"全市场同分/反向分"污染实盘排序）
     n_distinct = int(pd.Series(pred_avg).nunique())
@@ -500,6 +596,21 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "degenerate": degenerate, "n_distinct_pred": n_distinct,
                      "std_pred": std_pred, "ic_valid": ic_valid,
                      "icir_valid": icir_valid, "ic_days": ic_days,
+                     # P0-2：诚实样本外（test 段只在训练后预测一次）
+                     "ic_test": ic_test, "icir_test": icir_test,
+                     "test_days": test_days,
+                     "eval_protocol": ("terminal_holdout" if test_df is not None
+                                       else "valid_only"),
+                     # P1-10 / P0-5（2026-10-22）：注册表必须记录标签定义——
+                     # 08-26 口径切换（ret_fwd_excess → ret_fwd_ind_neutral）
+                     # 在 DB 层曾经不可追溯（只能说"这是 lgb 模型"）。
+                     "target_col": target_col,
+                     "fit_labels": fit_labels,
+                     "label_col": label_col,
+                     "label_h": label_h,
+                     "label_industry_neutral": label_industry_neutral,
+                     # 二值化分组口径（P0-1 新增：date+industry, min_size 回退）
+                     "median_group": median_group_meta,
                      "n_seeds": n_seeds,
                      "engine": "blend" if xgb_model is not None else (
                          "xgboost" if use_xgb else "lightgbm")}
@@ -516,14 +627,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             logger.info("模型 %s 多 seed 早停树数=%s，采用中位数=%d",
                         model_version, _best_by_seed, metrics["best_iteration"])
 
-    # 二分类 AUC（在标签可用时）
-    mask = valid_df[label_col].notna()
-    if mask.sum() > 10:
-        try:
-            metrics["auc_y_buy"] = float(roc_auc_score(valid_df.loc[mask, label_col],
-                                                        pred_avg[mask]))
-        except ValueError as e:
-            logger.warning("AUC 计算失败（可能单类）: %s", e)
+    # 二分类 AUC（在标签可用时）。P1-2（2026-10-22）：默认 label_col 由调用方
+    # 传 y_buy_q（当日 ret_fwd 截面 top 20%），不再用绝对收益 >3% 的 y_buy——
+    # y_buy 含市场/行业 beta，与行业中性训练目标不同源，AUC 会随市场方向漂移。
+    if label_col in valid_df.columns:
+        mask = valid_df[label_col].notna()
+        if mask.sum() > 10:
+            try:
+                metrics["auc_y_buy"] = float(roc_auc_score(
+                    valid_df.loc[mask, label_col], pred_avg[mask]))
+                metrics["auc_label_col"] = label_col
+            except ValueError as e:
+                logger.warning("AUC 计算失败（可能单类）: %s", e)
 
     # ---- P1 OOS 概率校准（重写，P）：校准器有效性由训练侧结构性保证 ----
     # 旧实现（已废弃）：拟合后无条件保存、推理侧无条件应用 + 运行时退化检测
@@ -539,6 +654,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         try:
             from sklearn.isotonic import IsotonicRegression
             from scipy.stats import spearmanr as _sp
+            if label_col not in valid_df.columns:
+                raise ValueError(f"校准标签列 {label_col} 不存在")
             cmask = valid_df[label_col].notna()
             if int(cmask.sum()) >= 50:
                 cal = IsotonicRegression(out_of_bounds="clip")
