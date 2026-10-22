@@ -31,8 +31,9 @@ ml:
   retrain_weekly: true
   use_ranker: false                 # 回归目标（qlib 式 mse + 标签 winsorize——搜索/训练/回测目标统一；排序语义在 combine 池内 rank）
   ic_retrain_threshold: 0.02        # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
-  min_auc: 0.50                     # P（2026-10-22）：质量门已接上真实消费；y 改为截面分位标签
-                                    # y_buy_q（旧值 0.45 从未被任何代码读取 = 死键）
+  min_auc: 0.50                     # P0（2026-10-23）：改用 auc_fit（模型真正拟合的二值标签）；
+                                    # y_buy/y_buy_q 是绝对收益标签，与行业中性目标不同源
+  min_ic: 0.02                      # 质量门主门：IC 下限（优先 ic_test）
   regime_models: false              # 牛熊分桶模型关闭（bear 桶 IC 仅 13 天、bull 37 天不可信）
   min_best_iteration: 1            # 树数门槛只拦完全退化——退化看 n_distinct_pred/std；best_iteration=1 的 IC 0.037 模型有效（20260810_233655 实证）
   min_bars: 100                     # 特征计算最少日线数

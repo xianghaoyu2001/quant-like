@@ -154,25 +154,52 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
 
 
 def _quality_gate(metrics: dict, cfg: dict) -> str | None:
-    """注册质量门（P1-1，2026-10-22：把 `ml.min_auc` / `ml.min_best_iteration`
-    这两个"全仓库无消费方"的死配置接上真实消费）。
+    """注册质量门（P1-1，2026-10-22；P0 重写 2026-10-23）。
 
-    - `min_auc`：用 `auc_y_buy`（y 由调用方传 y_buy_q——当日 ret_fwd 截面 top 20%，
-      与训练目标同源；旧实现 label_col=y_buy 是"绝对收益>3%"，含市场/行业 beta，
-      门槛对它无效）。AUC 算不出来（单类/无标签列）时不拦（无法判定）。
-    - `min_best_iteration`：用 `best_iteration`（早停树数）。无早停（固定树数
-      回灌）时该键缺失 → 不拦。
+    ## 2026-10-23 事故与修复
 
-    返回拒绝原因字符串；通过返回 None。默认值取自 cfg（config_schema 默认
-    min_auc=0.50 / min_best_iteration=1）。
+    第一次分轨重训（6.1 小时）两轨都被拒：`auc_y_buy=0.4651/0.4955 < 0.50`。
+    但同一批模型逐日 rank_ic 是 **0.08~0.15**（完全健康）。根因是**门的指标与
+    训练目标不同源**：模型被要求只学 (日,行业) 去均值后的相对 alpha，而
+    `y_buy`（绝对收益>3%）与 `y_buy_q`（绝对收益截面 top20%）都由**绝对收益**
+    决定——主要由市场/行业 beta 驱动，而模型恰恰被训练成不看 beta。所以这个
+    AUC 恒在 0.5 附近，**与模型好坏无关**，门等于在随机拒绝。
+
+    ## 现在的判据（三条，全部与训练目标同源）
+
+    1. `min_ic`（默认 0.02，等于 `ic_retrain_threshold`）：用 `ic_test`
+       （诚实 held-out）优先，缺失时回退 `ic_valid`。**IC 才是真正的优化目标**，
+       这是主门。
+    2. `min_auc`（默认 0.50）：用 `auc_fit`——模型真正拟合的那个二值标签
+       （binary_median 的 0/1）算出的 AUC。同源，有区分度；`auc_y_buy` 只作
+       诊断字段保留，不再参与判定。
+    3. `min_best_iteration`（默认 1）：早停树数，只拦完全退化。
+
+    任一指标算不出来时**不拦**（无法判定，不能拿"缺数据"当拒绝理由）。
     """
     ml = (cfg or {}).get("ml", {}) or {}
     min_auc = float(ml.get("min_auc", 0.50))
+    min_ic = float(ml.get("min_ic", 0.02))
     min_best = int(ml.get("min_best_iteration", 1))
     reasons = []
-    auc = metrics.get("auc_y_buy")
+
+    # ① IC 门（主门，与 eval/早停同定义）
+    ic = metrics.get("ic_test")
+    ic_src = "ic_test"
+    if ic is None:
+        ic = metrics.get("ic_valid")
+        ic_src = "ic_valid"
+    if ic is not None and float(ic) < min_ic:
+        reasons.append(f"{ic_src}={float(ic):.4f} < min_ic={min_ic:.2f}")
+
+    # ② 匹配标签 AUC（同源；auc_y_buy 不再参与判定）
+    auc = metrics.get("auc_fit")
+    if auc is None:
+        auc = metrics.get("auc_y_buy")      # 回退：旧模型没有 auc_fit 字段
     if auc is not None and float(auc) < min_auc:
-        reasons.append(f"auc_y_buy={float(auc):.4f} < min_auc={min_auc:.2f}")
+        reasons.append(f"auc={float(auc):.4f} < min_auc={min_auc:.2f}")
+
+    # ③ 树数只拦完全退化
     best_it = metrics.get("best_iteration")
     if best_it is not None and int(best_it) < min_best:
         reasons.append(f"best_iteration={int(best_it)} < min_best_iteration={min_best}")

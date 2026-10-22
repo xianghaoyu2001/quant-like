@@ -640,6 +640,23 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             except ValueError as e:
                 logger.warning("AUC 计算失败（可能单类）: %s", e)
 
+    # P0（2026-10-23）：**匹配标签 AUC**——质量门必须用与训练目标同源的标签。
+    # 背景：2026-10-23 两轨重训被质量门拒（auc 0.4651/0.4955 < 0.50），但同一批
+    # 模型逐日 rank_ic 是 0.08~0.15（完全健康）。原因是 `y_buy_q` 也是
+    # **绝对收益**的截面 top 20%，而模型被要求只学 (日,行业) 去均值后的相对
+    # alpha——"会不会进全市场涨幅前 20%"主要由市场/行业 beta 决定，模型被
+    # 训练成**故意不看 beta**，所以这个 AUC 恒在 0.5 附近，与模型好坏无关。
+    # 正确做法：拿模型真正拟合的那个二值标签（binary_median 的 0/1）算 AUC。
+    try:
+        if fit_labels == "binary_median":
+            _yv = np.asarray(y_valid, dtype=float)
+            _m = np.isfinite(_yv)
+            if _m.sum() > 10 and len(np.unique(_yv[_m])) > 1:
+                metrics["auc_fit"] = float(roc_auc_score(_yv[_m], pred_avg[_m]))
+                metrics["auc_fit_label"] = "binary_median(训练用二值标签)"
+    except Exception as e:  # noqa: BLE001
+        logger.warning("匹配标签 AUC 计算失败: %s", e)
+
     # ---- P1 OOS 概率校准（重写，P）：校准器有效性由训练侧结构性保证 ----
     # 旧实现（已废弃）：拟合后无条件保存、推理侧无条件应用 + 运行时退化检测
     # 回退——坏校准器照样进 artifact，推理每次都要"检测兜底"，是补丁式演化。

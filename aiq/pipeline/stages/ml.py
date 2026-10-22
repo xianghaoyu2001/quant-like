@@ -96,12 +96,20 @@ class MlStage(Stage):
         # 已不再单独训练 neutral（样本少且 f_mkt_regime 剔除后数据同质，LightGBM
         # 早停 1 棵树退化，IC≈0 实测）。neutral 直接回退全量单模型（含 f_mkt_regime
         # 特征，能感知市场状态，震荡市有 0.068 IC 基线）。牛/熊用专门模型增强。
-        if _regime == "neutral":
+        #
+        # P0（2026-10-23 板块双轨一致性修复）：`ml.regime_models=false` 时训练侧
+        # **只产出全量模型**，没有任何分轨 bull/bear 子模型。若这里仍按当日 regime
+        # 去要子模型，会一路回退到 `profile IS NULL` 的**旧并集** bull/bear 模型
+        # ——在 bull/bear 日（合计约 19%）双轨拆分被静默架空。
+        # 因此开关关闭时必须直接取全量模型，不再走 regime 查找。
+        _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
+        if (not _use_regime_models) or _regime == "neutral":
             latest = latest_model_for(ctx.store, None, ctx.profile)   # 全量单模型（regime IS NULL）
         else:
             latest = latest_model_for(ctx.store, _regime, ctx.profile)
-            if latest is None:
-                # 回退：无该 regime 子模型（旧库）→ 全市场单模型
+            if latest is None or latest.get("profile") != ctx.profile:
+                # 回退：无该轨该 regime 的子模型 → 取本轨全量模型
+                # （绝不允许静默拿起并集模型：profile 不匹配即视为没找到）
                 latest = latest_model_for(ctx.store, None, ctx.profile)
         model_path = None
         if latest:

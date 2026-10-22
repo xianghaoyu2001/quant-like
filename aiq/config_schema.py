@@ -64,7 +64,10 @@ class MlConfig(BaseModel):
     label_h: int = 5
     min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
-    min_auc: float = 0.50     # 注册质量门：auc_y_buy 下限（弱信号模型结构门槛）
+    min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正
+                              # 拟合的那个二值标签），不再用绝对收益标签的 auc_y_buy
+    min_ic: float = 0.02      # 质量门 IC 下限（主门，与 ic_retrain_threshold 同量级）：
+                              # 优先 ic_test（诚实 held-out），缺失回退 ic_valid
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，
