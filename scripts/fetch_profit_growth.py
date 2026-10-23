@@ -53,13 +53,19 @@ def _to_bs_code(sym: str) -> str:
     return f"sz.{s}"
 
 
-def _init_worker() -> None:
+def _login() -> bool:
+    """登录并记录状态。baostock 会话会超时失效 → 必须在失败时能重登。"""
     import baostock as bs
     try:
         lg = bs.login()
         _SESSION["ok"] = (lg.error_code == "0")
     except Exception:  # noqa: BLE001
         _SESSION["ok"] = False
+    return bool(_SESSION["ok"])
+
+
+def _init_worker() -> None:
+    _login()
 
 
 def _fetch_chunk(args: tuple[list[str], list[int]]) -> list[tuple]:
@@ -76,7 +82,12 @@ def _fetch_chunk(args: tuple[list[str], list[int]]) -> list[tuple]:
                 try:
                     rs = bs.query_growth_data(code=code, year=y, quarter=q)
                     if rs.error_code != "0":
-                        continue
+                        # 会话超时/掉线是常态（实测跑十几分钟后全部 worker 静默
+                        # 返回 0 行）→ 重登一次再试，仍失败才跳过。
+                        if _login():
+                            rs = bs.query_growth_data(code=code, year=y, quarter=q)
+                        if rs.error_code != "0":
+                            continue
                     idx = {f: i for i, f in enumerate(rs.fields)}
                     i_st, i_pub = idx.get("statDate"), idx.get("pubDate")
                     i_ni = idx.get("YOYNI")
@@ -112,15 +123,27 @@ def main() -> int:
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     syms = [r["symbol"] for r in store.query(
         "SELECT DISTINCT symbol FROM daily_bar WHERE data_version='v1' ORDER BY symbol")]
-    if a.limit:
-        syms = syms[: a.limit]
-    print(f"股票 {len(syms):,}  并发 {a.workers}  年份 {YEARS}", flush=True)
 
     store._conn.execute(
         "CREATE TABLE IF NOT EXISTS growth("
         " symbol TEXT NOT NULL, stat_date TEXT NOT NULL, pub_date TEXT,"
         " net_profit_yoy REAL NOT NULL, source TEXT, PRIMARY KEY(symbol, stat_date))")
     store._conn.commit()
+
+    # 断点续传：已抓过的股票直接跳过（本脚本按块增量写库，中断不丢进度）
+    done_syms = {r["symbol"] for r in store.query(
+        "SELECT DISTINCT symbol FROM growth")}
+    if done_syms:
+        before = len(syms)
+        syms = [s_ for s_ in syms if s_ not in done_syms]
+        print(f"断点续传：已完成 {len(done_syms):,} 只 → 剩余 {len(syms):,}"
+              f"（原 {before:,}）", flush=True)
+    if a.limit:
+        syms = syms[: a.limit]
+    print(f"股票 {len(syms):,}  并发 {a.workers}  年份 {YEARS}", flush=True)
+    if not syms:
+        print("全部已完成。")
+        return 0
 
     CHUNK = 40
     chunks = [(syms[i:i + CHUNK], YEARS) for i in range(0, len(syms), CHUNK)]
@@ -131,9 +154,17 @@ def main() -> int:
         for part in pool.imap_unordered(_fetch_chunk, chunks, chunksize=1):
             rows.extend(part)
             done += 1
-            if done % 10 == 0:
+            # **增量写库**：每块立刻落盘，中断不丢进度（配合断点续传）
+            if part:
+                store._conn.executemany(
+                    "INSERT OR REPLACE INTO growth(symbol, stat_date, pub_date, "
+                    "net_profit_yoy, source) VALUES(?,?,?,?,?)", part)
+                store._conn.commit()
+            if done % 5 == 0:
+                n = store.query_one("SELECT COUNT(*) n FROM growth")["n"]
                 print(f"  进度 {min(done * CHUNK, len(syms)):,}/{len(syms):,} 只  "
-                      f"累计 {len(rows):,} 行  {time.time() - t0:.0f}s", flush=True)
+                      f"本次 {len(rows):,} 行  表内 {n:,} 行  "
+                      f"{time.time() - t0:.0f}s", flush=True)
 
     print(f"抓取完成：{len(rows):,} 行  耗时 {(time.time() - t0) / 60:.1f} 分钟")
     if rows:
