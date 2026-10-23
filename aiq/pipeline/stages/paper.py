@@ -18,7 +18,7 @@ from aiq.backtest.broker import BarInfo
 from aiq.common.constants import price_limit_ratio
 from aiq.paper.account import PaperAccount
 from aiq.paper.live import execute_recommendations
-from aiq.pipeline.stages._shared import CycleContext, Stage
+from aiq.pipeline.stages._shared import CycleContext, Stage, ctx_profile
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ class PaperStage(Stage):
             # P（2026-10-22 板块双轨）：每个轨一套独立虚拟账户（现金/持仓/权益
             # /结算日/熔断标记全部隔离）。profile 由子上下文带入，legacy 单轨
             # 模式与原行为一致。
-            paper = PaperAccount(ctx.store, ctx.cfg, profile=ctx.profile)
+            paper = PaperAccount(ctx.store, ctx.cfg, profile=ctx_profile(ctx))
             # 组合熔断（D 配置）：峰值回撤超阈值 → 当日首次触发时组合减半仓
             # 单日一次（app_state 记录）——减半是日级去风险动作，不是 30 分钟级；
             # 防止回撤未恢复时每周期再减半把仓位磨到零。
@@ -80,10 +80,10 @@ class PaperStage(Stage):
             if _snap_total:
                 from aiq.signals.risk_rules import circuit_breaker_drawdown
                 _today = ctx.now.date().isoformat()
-                if (not _breaker_fired_today(ctx.store, _today, ctx.profile)
+                if (not _breaker_fired_today(ctx.store, _today, ctx_profile(ctx))
                         and circuit_breaker_drawdown(ctx.store, ctx.cfg, _today, _snap_total)):
-                    _key = ("circuit_breaker_date" if ctx.profile == "legacy"
-                            else f"circuit_breaker_date:{ctx.profile}")
+                    _key = ("circuit_breaker_date" if ctx_profile(ctx) == "legacy"
+                            else f"circuit_breaker_date:{ctx_profile(ctx)}")
                     ctx.store.execute(
                         "INSERT OR REPLACE INTO app_state(k,v) VALUES(?, ?)",
                         (_key, _today))

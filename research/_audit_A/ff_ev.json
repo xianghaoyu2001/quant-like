@@ -1,0 +1,399 @@
+{
+ "daily": [
+  {
+   "trade_date": "2026-08-25",
+   "n": 5212,
+   "sl_cov": 0.997,
+   "tr_cov": 0.003,
+   "amt_cov": 0.003,
+   "abs_main": 28876909.0
+  },
+  {
+   "trade_date": "2026-08-26",
+   "n": 5212,
+   "sl_cov": 0.997,
+   "tr_cov": 0.003,
+   "amt_cov": 0.003,
+   "abs_main": 28001191.0
+  },
+  {
+   "trade_date": "2026-08-27",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 43357163.0
+  },
+  {
+   "trade_date": "2026-08-28",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 35035349.0
+  },
+  {
+   "trade_date": "2026-08-31",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 38014144.0
+  },
+  {
+   "trade_date": "2026-09-01",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 40387417.0
+  },
+  {
+   "trade_date": "2026-09-02",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 27420936.0
+  },
+  {
+   "trade_date": "2026-09-03",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 29021012.0
+  },
+  {
+   "trade_date": "2026-09-04",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 39116946.0
+  },
+  {
+   "trade_date": "2026-09-07",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 44030318.0
+  },
+  {
+   "trade_date": "2026-09-08",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 35009863.0
+  },
+  {
+   "trade_date": "2026-09-09",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 32736637.0
+  },
+  {
+   "trade_date": "2026-09-10",
+   "n": 5203,
+   "sl_cov": 1.0,
+   "tr_cov": 0.0,
+   "amt_cov": 0.0,
+   "abs_main": 26276165.0
+  },
+  {
+   "trade_date": "2026-09-11",
+   "n": 5219,
+   "sl_cov": 0.997,
+   "tr_cov": 0.003,
+   "amt_cov": 0.003,
+   "abs_main": 29490077.0
+  },
+  {
+   "trade_date": "2026-09-14",
+   "n": 5207,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 26126533.0
+  },
+  {
+   "trade_date": "2026-09-15",
+   "n": 5205,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 28359993.0
+  },
+  {
+   "trade_date": "2026-09-16",
+   "n": 5206,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 31864824.0
+  },
+  {
+   "trade_date": "2026-09-18",
+   "n": 5209,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 32544542.0
+  },
+  {
+   "trade_date": "2026-09-21",
+   "n": 5209,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 35959477.0
+  },
+  {
+   "trade_date": "2026-09-22",
+   "n": 5209,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 36111160.0
+  },
+  {
+   "trade_date": "2026-09-23",
+   "n": 5210,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 31692898.0
+  },
+  {
+   "trade_date": "2026-09-24",
+   "n": 5210,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 36425943.0
+  },
+  {
+   "trade_date": "2026-09-28",
+   "n": 5210,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 27190354.0
+  },
+  {
+   "trade_date": "2026-09-29",
+   "n": 5211,
+   "sl_cov": 0.0,
+   "tr_cov": 1.0,
+   "amt_cov": 1.0,
+   "abs_main": 21391985.0
+  }
+ ],
+ "before_after": [
+  {
+   "seg": "after(>=09-14)",
+   "n": 52086,
+   "nd": 10,
+   "avg_abs": 30766768.0,
+   "avg_signed": -6117657.0,
+   "avg_abs_sl": null,
+   "avg_abs_amt": 341620886.0
+  },
+  {
+   "seg": "before(<09-14)",
+   "n": 57249,
+   "nd": 11,
+   "avg_abs": 34229481.0,
+   "avg_signed": 3474098.0,
+   "avg_abs_sl": 27181671.0,
+   "avg_abs_amt": 966000488.0
+  }
+ ],
+ "coverage_vs_bars": [
+  {
+   "trade_date": "2026-09-21",
+   "n_ff": 5209
+  },
+  {
+   "trade_date": "2026-09-22",
+   "n_ff": 5209
+  },
+  {
+   "trade_date": "2026-09-23",
+   "n_ff": 5210
+  },
+  {
+   "trade_date": "2026-09-24",
+   "n_ff": 5210
+  },
+  {
+   "trade_date": "2026-09-28",
+   "n_ff": 5210
+  },
+  {
+   "trade_date": "2026-09-29",
+   "n_ff": 5211
+  },
+  {
+   "trade_date": "2026-09-30",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-08",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-09",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-12",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-13",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-14",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-15",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-16",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-19",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-20",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-21",
+   "n_ff": 0
+  },
+  {
+   "trade_date": "2026-10-22",
+   "n_ff": 0
+  }
+ ],
+ "by_year": [
+  {
+   "y": "2021",
+   "n": 536419,
+   "sl_cov": 1.0
+  },
+  {
+   "y": "2022",
+   "n": 1104837,
+   "sl_cov": 1.0
+  },
+  {
+   "y": "2023",
+   "n": 1182455,
+   "sl_cov": 1.0
+  },
+  {
+   "y": "2024",
+   "n": 1213153,
+   "sl_cov": 1.0
+  },
+  {
+   "y": "2025",
+   "n": 1243504,
+   "sl_cov": 1.0
+  },
+  {
+   "y": "2026",
+   "n": 933970,
+   "sl_cov": 0.933
+  }
+ ],
+ "sina_probe": {
+  "600519": {
+   "status": 200,
+   "ok": true,
+   "sec": 0.7,
+   "rows": 60,
+   "newest": "2026-10-22",
+   "fields": [
+    "changeratio",
+    "netamount",
+    "opendate",
+    "r0",
+    "r0_net",
+    "r1",
+    "r1_net",
+    "r2",
+    "r2_net",
+    "r3",
+    "r3_net",
+    "ratioamount",
+    "trade",
+    "turnover"
+   ],
+   "newest_r0_plus_r1": 537621088.77,
+   "newest_netamount": "531431526.5200"
+  },
+  "000001": {
+   "status": 200,
+   "ok": true,
+   "sec": 0.05,
+   "rows": 60,
+   "newest": "2026-10-22",
+   "fields": [
+    "changeratio",
+    "netamount",
+    "opendate",
+    "r0",
+    "r0_net",
+    "r1",
+    "r1_net",
+    "r2",
+    "r2_net",
+    "r3",
+    "r3_net",
+    "ratioamount",
+    "trade",
+    "turnover"
+   ],
+   "newest_r0_plus_r1": -136968635.82,
+   "newest_netamount": "-82354349.8600"
+  },
+  "920000": {
+   "status": 200,
+   "ok": true,
+   "sec": 0.05,
+   "rows": 60,
+   "newest": "2026-10-22",
+   "fields": [
+    "changeratio",
+    "netamount",
+    "opendate",
+    "r0",
+    "r0_net",
+    "r1",
+    "r1_net",
+    "r2",
+    "r2_net",
+    "r3",
+    "r3_net",
+    "ratioamount",
+    "trade",
+    "turnover"
+   ],
+   "newest_r0_plus_r1": 244133.14,
+   "newest_netamount": "-544179.6300"
+  }
+ }
+}

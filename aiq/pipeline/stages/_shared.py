@@ -69,5 +69,16 @@ class Stage:
         raise NotImplementedError
 
 
+def ctx_profile(ctx) -> str:
+    """取上下文的轨名，缺省 legacy。
+
+    为什么不用 `ctx.profile` 直读：单元测试普遍用简单 fake 对象（
+    `SimpleNamespace`/自建 dataclass）当 ctx，没有 profile 字段；直读会抛
+    AttributeError，而 `PaperStage`/`AggregateStage` 外层是宽泛 try/except →
+    **异常被静默吞掉**（2026-10-23 实测：熔断测试因此一条 sell 都不产生）。
+    """
+    return str(getattr(ctx, "profile", "legacy") or "legacy")
+
+
 # ---------------------------------------------------------------------------
 # 1. 校验

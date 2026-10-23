@@ -199,3 +199,239 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
     out["board"] = np.where(syms.str.startswith(("688", "689")), "688",
                             np.where(syms.str.startswith(("300", "301", "302")), "300", "main"))
     return out
+
+
+# ===========================================================================
+# Triple-barrier 标签（2026-10-23，任务 B）
+#
+# 动机：现行 `ret_fwd = close_{t+1+h}/open_{t+1} - 1 - cost` 假设"持有满 h 天
+# 不动"，而实盘有止损（星 12% / 主板 8%）、移动止盈（15%/10%）、MA 止损与
+# time_stop_days。模型在优化一个**与真实退出规则不同**的目标：真实持仓的右尾
+# 被止盈截断、左尾被止损截断，标签的收益分布与可实现收益分布系统性不同。
+# 三屏障把"先触上轨 / 先触下轨 / 到期"这三种结局直接写进标签。
+#
+# 语义边界（逐条定死，避免下次接手再猜）：
+#   * 入场：决策日 p 的下一根 bar 的 **open**（与 forward_returns 同口径）。
+#   * 持有窗口：**h+1 根 bar**（p+1 … p+1+h）。为什么是 h+1 而不是 h：
+#     forward_returns 的出场价是 close[p+1+h]，从 open[p+1] 到 close[p+1+h]
+#     恰好跨 h+1 根 bar 的收盘。为保证"三屏障在未触轨时与 forward_returns
+#     **逐位相等**"（A/B 可比的前提），窗口必须取 h+1。窗口内含 p+1+h 这根
+#     bar 的日内最高/最低——最后一根 bar 的日内触价同样算触轨。
+#   * 触价判定：用 bar 的 high/low 与从**入场价**投影的固定价位比较
+#     （up_px = entry×(1+up)、dn_px = entry×(1-dn)）；**不是**用逐日收盘价。
+#   * 同日双触（同一根 bar 的 high≥up_px 且 low≤dn_px）：无法从 OHLC 判断
+#     先后，按**保守**处理 → label=-1、按 dn_px 成交、barrier="both"。
+#   * 停牌 / 无量：窗口内 volume<=0 或 high/low/close 非有限的 bar **不参与
+#     触价判定**（停牌日不可能成交）；时间止损的平仓价取窗口内**最后一根可
+#     交易 bar 的 close**（停牌日无法平仓 → 平仓日顺延到最近可交易日）。
+#     **不做跨窗口延展**：窗口长度固定 h+1 根 bar，否则不同样本的持有期不可比。
+#     入场 bar（p+1）本身不可交易时该样本无效——停牌日无法按 open 建仓。
+#   * label：+1=先触上轨 / -1=先触下轨或同日双触 / 0=未触轨（时间止损）。
+#     注意 0 **不代表收益为 0**，只代表"未触轨"——真实收益看 ret。
+#   * 无效样本（入场价<=0、入场 bar 停牌、入场日跳空>21%、持有窗口内有
+#     |单日收益|>21% 的除权/污染跳变、窗口内无可交易 bar、|ret|>100%）
+#     → ret=NaN / label=0 / barrier="none"。除权守卫与 forward_returns 同一段
+#     代码（核宽 h、按 p 索引），因此两个标签口径丢弃的是**同一批样本**。
+#   * as-of：这是标签，允许使用 p+1…p+1+h 的未来价格；特征侧不得引用本函数
+#     的任何输出（与 make_labels 同一纪律）。
+# ===========================================================================
+
+TRIPLE_BARRIER_TAGS = ("up", "dn", "both", "time", "none")
+
+
+def _barrier_widths(features: pd.DataFrame, up, dn) -> tuple[np.ndarray, np.ndarray]:
+    """把 up/dn 规整成"每行一个宽度"的 float 数组（NaN=该样本不做屏障）。
+
+    up/dn 支持三种形态：
+      * 标量（float）：全样本同一宽度（如 0.10 / 0.08）；
+      * 与 features 等长的数组/Series：逐样本宽度——波动率自适应屏障的用法
+        （例如 `up = k_up * features["f_volatility_20"]`）；
+      * Series（索引对齐 features.index 时按位置取）。
+    标量必须 >0；逐样本宽度允许 NaN（该样本 skip），但 <=0 视为非法宽度。
+    """
+    n = len(features)
+
+    def _one(v, name: str) -> np.ndarray:
+        if isinstance(v, pd.Series):
+            s = pd.to_numeric(v, errors="coerce")
+            arr = (s.to_numpy(dtype=float) if len(s) == n
+                   else pd.to_numeric(v.reindex(features.index), errors="coerce")
+                   .to_numpy(dtype=float))
+        elif np.isscalar(v):
+            fv = float(v)
+            if not np.isfinite(fv) or fv <= 0:
+                raise ValueError(f"triple_barrier：{name} 标量必须 >0，收到 {v!r}")
+            return np.full(n, fv, dtype=float)
+        else:
+            arr = np.asarray(v, dtype=float).ravel()
+            if arr.shape[0] != n:
+                raise ValueError(
+                    f"triple_barrier：{name} 数组长度 {arr.shape[0]} != 样本数 {n}")
+        if arr.shape[0] != n:
+            raise ValueError(f"triple_barrier：{name} 长度与样本数不一致")
+        return arr
+
+    return _one(up, "up"), _one(dn, "dn")
+
+
+def triple_barrier_labels(
+    bars_by_symbol: dict[str, pd.DataFrame],
+    features: pd.DataFrame,
+    h: int,
+    up: float | np.ndarray | pd.Series,
+    dn: float | np.ndarray | pd.Series,
+    cost_rate: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """三屏障标签：先触止盈(+up)/止损(-dn)者平仓，否则窗口末收盘平仓。
+
+    返回 `(ret, label, barrier)` 三元，**逐行对齐 `features` 的位置顺序**
+    （与 make_labels 的 ret_fwd 同约定：feature 行 date 映射到"最近 <= 该日
+    的 bar"作为决策日 p，与 forward_returns 的 searchsorted 一致）。
+
+    - `ret`     : float64，扣 cost_rate 后的实现收益（NaN=无效样本）
+    - `label`   : int8 ∈ {+1, 0, -1}
+    - `barrier` : object，∈ {"up","dn","both","time","none"}
+
+    参数
+    ----
+    bars_by_symbol : {symbol: DataFrame}，需含 trade_date/open/high/low/close，
+                     可选 volume（缺失时视为全程可交易）。内部按 trade_date 排序。
+    features       : 需含 symbol / date 两列。
+    h              : 周期（交易日）。持有窗口 = h+1 根 bar（见模块注释）。
+    up / dn        : 上/下轨宽度（标量或逐样本数组，见 _barrier_widths）。
+    cost_rate      : 双边成本，从收益中扣除（与 make_labels 的 cost_rate 同义）。
+
+    未接线到 run_training：`cfg["ml"]["label_mode"]` 仍是 "forward"，本次只交付
+    标签实现与单测，A/B 由 Lead 决定后再切。
+    """
+    h = int(h)
+    if h < 1:
+        raise ValueError("triple_barrier_labels：h 必须 >= 1")
+    n_row = len(features)
+    ret = np.full(n_row, np.nan, dtype=float)
+    label = np.zeros(n_row, dtype=np.int8)
+    barrier = np.full(n_row, "none", dtype=object)
+    if n_row == 0 or not bars_by_symbol:
+        return ret, label, barrier
+    for _c in ("symbol", "date"):
+        if _c not in features.columns:
+            raise ValueError(f"triple_barrier_labels：features 缺列 {_c}")
+
+    up_row, dn_row = _barrier_widths(features, up, dn)
+
+    n_hold = h + 1            # 与 forward_returns 对齐（见模块注释）
+    date_vals = pd.to_datetime(features["date"]).values
+    symbols = features["symbol"].astype(str).to_numpy()
+
+    group_idx: dict[str, list[int]] = {}
+    for i, s in enumerate(symbols):
+        group_idx.setdefault(s, []).append(i)
+
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    for sym, idxs in group_idx.items():
+        b = bars_by_symbol.get(sym)
+        if b is None or b.empty:
+            continue
+        for _c in ("trade_date", "open", "high", "low", "close"):
+            if _c not in b.columns:
+                raise ValueError(f"triple_barrier_labels：{sym} 日线缺列 {_c}")
+        bb = b.sort_values("trade_date")
+        bar_dates = pd.to_datetime(bb["trade_date"]).values
+        n = len(bar_dates)
+        p_max = n - n_hold - 1        # 保证 p+1+n_hold-1 = p+n_hold <= n-1
+        if p_max < 0:
+            continue
+        o = bb["open"].astype(float).to_numpy()
+        hi = bb["high"].astype(float).to_numpy()
+        lo = bb["low"].astype(float).to_numpy()
+        cl = bb["close"].astype(float).to_numpy()
+        if "volume" in bb.columns:
+            vo = bb["volume"].astype(float).to_numpy()
+        else:
+            vo = np.full(n, np.inf, dtype=float)   # 无 volume 列 → 视为全程可交易
+
+        idxs_arr = np.asarray(idxs, dtype=int)
+        pos = np.searchsorted(bar_dates, date_vals[idxs_arr], side="right") - 1
+        ok = (pos >= 0) & (pos <= p_max)
+        if not ok.any():
+            continue
+        rows_ok = idxs_arr[ok]
+        pos = pos[ok]
+
+        # 逐样本宽度散播到 bar 索引 p（同一 p 多行时后写覆盖——一个 symbol/date
+        # 对在特征表里唯一，重复只可能来自重复特征行，可接受）
+        up_by_p = np.full(n, np.nan, dtype=float)
+        dn_by_p = np.full(n, np.nan, dtype=float)
+        up_by_p[pos] = up_row[rows_ok]
+        dn_by_p[pos] = dn_row[rows_ok]
+
+        pos_u, inv = np.unique(pos, return_inverse=True)
+        E = o[pos_u + 1]                                  # 入场价 open[p+1]
+        prev = cl[pos_u]                                  # close[p]（入场日跳空守卫）
+        w_up = up_by_p[pos_u]
+        w_dn = dn_by_p[pos_u]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            up_px = E * (1.0 + w_up)
+            dn_px = E * (1.0 - w_dn)
+
+        # 持有期除权/污染守卫：与 forward_returns **完全同一段代码**（核宽 = h，
+        # 覆盖 dr[p+1..p+h]，即入场日之后的日间跳变），保证两个标签口径在
+        # "哪些样本被丢弃"上一致——A/B 时差异只来自屏障语义，不来自清洗差异。
+        with np.errstate(divide="ignore", invalid="ignore"):
+            _dr = np.abs(cl[1:] / cl[:-1] - 1.0)
+        _win = np.convolve(np.where(_dr > 0.21, 1.0, 0.0),
+                           np.ones(h, dtype=float), mode="full")[:n]
+        hold_jump = _win[h:n - 1] > 0            # 长度 n-h-1 = p_max+1，按 p 索引
+
+        # 持有窗口切片：(P, n_hold)，列 j 对应 bar p+1+j
+        _w = sliding_window_view
+        W_hi = _w(hi, n_hold)[pos_u + 1]
+        W_lo = _w(lo, n_hold)[pos_u + 1]
+        W_cl = _w(cl, n_hold)[pos_u + 1]
+        W_vo = _w(vo, n_hold)[pos_u + 1]
+
+        usable = (np.isfinite(W_hi) & np.isfinite(W_lo) & np.isfinite(W_cl)
+                  & (W_vo > 0) & (W_hi > 0) & (W_lo > 0))
+        touch_u = usable & (W_hi >= up_px[:, None])
+        touch_d = usable & (W_lo <= dn_px[:, None])
+        any_t = touch_u | touch_d
+        has = any_t.any(axis=1)
+        k_first = np.argmax(any_t, axis=1)               # 无触轨时 = 0（被 has 屏蔽）
+        rr = np.arange(len(pos_u))
+        at_u = touch_u[rr, k_first]
+        at_d = touch_d[rr, k_first]
+        both = at_u & at_d
+        lab = np.where(has, np.where(both, -1, np.where(at_u, 1, -1)), 0)
+
+        # 时间止损：窗口内最后一根可交易 bar 的 close（停牌 → 平仓日顺延）
+        any_usable = usable.any(axis=1)
+        # 入场 bar（窗口第 0 列 = p+1）必须可交易：停牌日无法按 open 建仓
+        entry_bar_ok = usable[:, 0]
+        last_k = n_hold - 1 - np.argmax(usable[:, ::-1], axis=1)
+        time_exit = W_cl[rr, np.clip(last_k, 0, n_hold - 1)]
+        exit_px = np.where(has, np.where(at_d, dn_px, up_px), time_exit)
+        tag = np.where(has, np.where(both, "both", np.where(at_u, "up", "dn")), "time")
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r_p = exit_px / E - 1.0 - cost_rate
+            gap = E / np.where(prev > 0, prev, np.nan) - 1.0
+        valid = (np.isfinite(E) & (E > 0)
+                 & np.isfinite(gap) & (np.abs(gap) <= 0.21)      # 入场日跳空/除权守卫
+                 & ~hold_jump[pos_u]                             # 持有期跳变守卫（同 fwd）
+                 & np.isfinite(w_up) & np.isfinite(w_dn) & (w_up > 0) & (w_dn > 0)
+                 & entry_bar_ok & any_usable
+                 & np.isfinite(r_p) & (np.abs(r_p) <= 1.0))      # 污染行守卫
+
+        sym_ret = np.full(len(pos_u), np.nan, dtype=float)
+        sym_ret[valid] = r_p[valid]
+        sym_lab = np.zeros(len(pos_u), dtype=np.int8)
+        sym_lab[valid] = lab[valid].astype(np.int8)
+        sym_tag = np.full(len(pos_u), "none", dtype=object)
+        sym_tag[valid] = tag[valid]
+
+        ret[rows_ok] = sym_ret[inv]
+        label[rows_ok] = sym_lab[inv]
+        barrier[rows_ok] = sym_tag[inv]
+
+    return ret, label, barrier

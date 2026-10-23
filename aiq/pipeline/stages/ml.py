@@ -19,7 +19,7 @@ from aiq.ml import registry
 from aiq.ml.lgb_model import predict as lgb_predict
 from aiq.profiles import LEGACY, has_column
 from aiq.signals.regime import detect_regime
-from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
+from aiq.pipeline.stages._shared import (CycleContext, CycleFatal, Stage, ctx_profile)
 
 logger = logging.getLogger(__name__)
 
@@ -104,19 +104,19 @@ class MlStage(Stage):
         # 因此开关关闭时必须直接取全量模型，不再走 regime 查找。
         _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
         if (not _use_regime_models) or _regime == "neutral":
-            latest = latest_model_for(ctx.store, None, ctx.profile)   # 全量单模型（regime IS NULL）
+            latest = latest_model_for(ctx.store, None, ctx_profile(ctx))   # 全量单模型（regime IS NULL）
         else:
-            latest = latest_model_for(ctx.store, _regime, ctx.profile)
-            if latest is None or latest.get("profile") != ctx.profile:
+            latest = latest_model_for(ctx.store, _regime, ctx_profile(ctx))
+            if latest is None or latest.get("profile") != ctx_profile(ctx):
                 # 回退：无该轨该 regime 的子模型 → 取本轨全量模型
                 # （绝不允许静默拿起并集模型：profile 不匹配即视为没找到）
-                latest = latest_model_for(ctx.store, None, ctx.profile)
+                latest = latest_model_for(ctx.store, None, ctx_profile(ctx))
         model_path = None
         if latest:
             model_path = registry.resolve_model_path(latest["path"],
                                                      ctx.cfg["paths"]["data_dir"])
             ctx.model_version = latest["model_version"]
-        logger.info("ML 推理 轨=%s regime=%s 模型=%s", ctx.profile, _regime, ctx.model_version)
+        logger.info("ML 推理 轨=%s regime=%s 模型=%s", ctx_profile(ctx), _regime, ctx.model_version)
         # P（2026-08-07 HuntPipeline #6）：模型缺失/特征为空是系统性故障——
         # 旧实现静默降级（predictions 空）→ 聚合层无候选 → 风控规则只遍历
         # recs → 持仓止损整体失明且周期报 ok 无告警。显式致命，让调度器/
@@ -137,12 +137,12 @@ class MlStage(Stage):
             _rg = _regime if _regime in ("bull", "bear") else None
             # 板块双轨：时序集成只能在同一轨内做（跨轨模型分数语义不同）
             _pf_col = has_column(ctx.store, "model_registry")
-            if _pf_col and ctx.profile != LEGACY:
+            if _pf_col and ctx_profile(ctx) != LEGACY:
                 _rows = ctx.store.query(
                     "SELECT model_version FROM model_registry "
                     "WHERE kind='lgb' AND regime IS ? AND profile IS ? "
                     "AND (status IS NULL OR status!='retired') "
-                    "ORDER BY trained_at DESC LIMIT ?", (_rg, ctx.profile, _k_auto))
+                    "ORDER BY trained_at DESC LIMIT ?", (_rg, ctx_profile(ctx), _k_auto))
             else:
                 _rows = ctx.store.query(
                     "SELECT model_version FROM model_registry "
@@ -222,7 +222,7 @@ class MlStage(Stage):
              for s, d, sc in zip(ctx.features["symbol"],
                                  ctx.features["date"], scores)],
             model_version=ctx.model_version, ts=ctx.now.isoformat(),
-            profile=ctx.profile)
+            profile=ctx_profile(ctx))
         # P（2026-08-07 HuntPipeline #4）：top_ensured 接线——AgentStage 的
         # 深度池（完整 5 角色链）依赖 ctx.top_ensured 但此前从未赋值（恒空，
         # deep_dive_top_n 配置静默失效）。预测分 top-N 作为候选排序的近似

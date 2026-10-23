@@ -1,12 +1,29 @@
-"""全市场逐日估值抓取（akshare 百度接口，免费、无需 token）。
+"""全市场逐日估值抓取/回补（多源，断点续传）。
 
-baostock 被 IP 限流（全市场轰炸后单只也拉不动），改用 akshare 百度估值接口
-（stock_zh_valuation_baidu），免费提供逐日 pe_ttm/pb_mrq，域名不同于被劫持的
-东财节点。写入 daily_valuation 表（按 trade_date 对齐）。
+数据源
+------
+- `baostock`（默认，**首选**）：`peTTM / pbMRQ / psTTM / turn`，独立 TCP 通道，
+  不受东财站点封锁/HTTP 限流影响，实测可覆盖到最近交易日（2026-10-22）。
+  单只 25 日窗口约 0.2s，全市场顺序约 15~20 分钟。**不支持北交所**（920/83x/87x）。
+- `baidu`（akshare `stock_zh_valuation_baidu`）：只给 pe_ttm/pb_mrq，粒度偏粗
+  （半月频），东财封锁期间常整体失败 —— 保留作备份源。
+- `--turnover`（新浪日线）：只补换手率 + 流通市值（close × outstanding_share），
+  与估值模式共用 `daily_valuation` 但填不同列。
 
-实证（research/eval_valuation.py）：pb_mrq 低市净率价值效应模型级 +5% IC。
+写入语义
+--------
+`SqliteStore.upsert_valuation` 用 `COALESCE` 合并：不同源/不同模式填不同列，
+互不擦除。新行 `market_cap` 留空由 `--turnover` 或每日快照补。
 
-运行：python scripts/fetch_valuation.py [--start 2021-07-01] [--workers 3]
+用法::
+
+    # 把缺口补到最新交易日（自动探测起点）
+    python scripts/fetch_valuation.py --source baostock
+    # 指定窗口 / 只跑部分股票
+    python scripts/fetch_valuation.py --source baostock --start 2026-09-25 --end 2026-10-22
+    python scripts/fetch_valuation.py --source baostock --limit 50
+    # 换手率+流通市值（新浪）
+    python scripts/fetch_valuation.py --turnover --start 2021-07-01
 """
 from __future__ import annotations
 
@@ -25,8 +42,7 @@ from aiq.config import load_config  # noqa: E402
 from aiq.data.sqlite_store import SqliteStore  # noqa: E402
 from aiq.ml import registry  # noqa: E402
 
-
-from aiq.data.valuation import fetch_valuation_akshare  # noqa: F401  # 单一实现（调度回补共用）
+from aiq.data.valuation import fetch_valuation_akshare  # noqa: E402  # 单一实现（调度回补共用）
 
 
 def fetch_turnover_sina(symbol: str, start: str, end: str) -> pd.DataFrame:
@@ -56,56 +72,150 @@ def fetch_turnover_sina(symbol: str, start: str, end: str) -> pd.DataFrame:
     return out[(out["trade_date"] >= start) & (out["trade_date"] <= end)]
 
 
+# ---------------------------------------------------------------------------
+# 缺口探测
+# ---------------------------------------------------------------------------
+def last_covered_trading_date(store: SqliteStore, dv: str) -> str | None:
+    """`daily_valuation` 里 pe_ttm 非空、且确实是交易日（daily_bar 有该日）的最大日期。
+
+    P（2026-10-23 A 审计 P0-3）：原实现取 `MAX(trade_date)`，会把**非交易日的幻影行**
+    （历史遗留 632 个日历日）当成"已覆盖"，从而把起点算错。这里两步走：
+      1) 取 pe_ttm 非空的最大日期（可能落在周末幻影行上）；
+      2) 退到不晚于它的最近交易日（`MAX(trade_date)` 走 min/max 优化，很快）。
+    注意**不要**写成 `trade_date IN (SELECT trade_date FROM daily_bar)` —— 实测该
+    写法在 654 万行 daily_valuation 上退化到 7.8 秒（daily_bar 无 trade_date 索引）。
+    """
+    row = store.query_one(
+        "SELECT MAX(trade_date) AS mx FROM daily_valuation WHERE data_version=? "
+        "AND pe_ttm IS NOT NULL", (dv,))
+    mx = (row or {}).get("mx")
+    if not mx:
+        return None
+    r2 = store.query_one(
+        "SELECT MAX(trade_date) AS d FROM daily_bar WHERE trade_date<=?", (mx,))
+    return (r2 or {}).get("d") or mx
+
+
+def first_incomplete_trading_date(store: SqliteStore, dv: str, end: str,
+                                  n_symbols: int, tail: int = 40,
+                                  min_cov: float = 0.8) -> str | None:
+    """近端尾部窗口里**第一个覆盖率不足**的交易日（缺口探测的正确判据）。
+
+    不能用"最大已覆盖日期 + 1 天"：只要有一只股票补到了最新日，`MAX` 就跳到最后，
+    其余 5,000 只的缺口会被永久跳过（2026-10-23 实测踩到：单跑 3 只后自动起点
+    变成"无缺口"）。这里按日统计 pe_ttm 覆盖数，低于 `min_cov × 股票数` 即视为缺口。
+    """
+    tail_dates = [r["trade_date"] for r in store.query(
+        "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date<=? "
+        "ORDER BY trade_date DESC LIMIT ?", (end, tail))]
+    tail_dates.sort()
+    if not tail_dates:
+        return None
+    cov = {r["trade_date"]: int(r["n"]) for r in store.query(
+        "SELECT trade_date, COUNT(*) AS n FROM daily_valuation WHERE data_version=? "
+        "AND pe_ttm IS NOT NULL AND trade_date>=? GROUP BY trade_date",
+        (dv, tail_dates[0]))}
+    need = max(1, int(n_symbols * min_cov))
+    for d in tail_dates:
+        if cov.get(d, 0) < need:
+            return d
+    return None
+
+
+def trading_dates(store: SqliteStore, start: str, end: str) -> list[str]:
+    return [r["trade_date"] for r in store.query(
+        "SELECT DISTINCT trade_date FROM daily_bar WHERE trade_date>=? AND trade_date<=? "
+        "ORDER BY trade_date", (start, end))]
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--start", default="2021-07-01")
-    parser.add_argument("--end", default="")
-    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--source", choices=("baostock", "baidu"), default="baostock")
+    parser.add_argument("--start", default="", help="起始日；空=自动探测缺口起点")
+    parser.add_argument("--end", default="", help="结束日；空=库内最新交易日")
+    parser.add_argument("--workers", type=int, default=3,
+                        help="并发线程（baostock 内部串行化，>1 仅掩盖网络等待）")
     parser.add_argument("--symbols", default="", help="逗号分隔；空=全市场")
+    parser.add_argument("--limit", type=int, default=0, help="只处理前 N 只（调试/灰度）")
     parser.add_argument("--turnover", action="store_true",
-                        help="抓换手率+流通市值（新浪日线接口，慢）；默认只抓估值")
+                        help="抓换手率+流通市值（新浪日线接口，慢）；默认抓估值")
+    parser.add_argument("--allow-skip-covered", action="store_true",
+                        help="跳过窗口内已有 pe_ttm 的 symbol（默认按窗口全量重写，幂等）")
     args = parser.parse_args()
 
     cfg = load_config()
     store = SqliteStore(pathlib.Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = registry.current_data_version()
-    end = args.end or time.strftime("%Y-%m-%d")
+
+    end = (args.end or (store.query_one(
+        "SELECT MAX(trade_date) AS mx FROM daily_bar") or {}).get("mx")
+        or time.strftime("%Y-%m-%d"))
+    if args.start:
+        start = args.start
+    else:
+        n_syms = (store.query_one(
+            "SELECT COUNT(*) AS n FROM instrument WHERE status='active'") or {}).get("n", 0)
+        if args.turnover:
+            start = "2021-07-01"
+        else:
+            start = (first_incomplete_trading_date(store, dv, end, int(n_syms))
+                     or last_covered_trading_date(store, dv) or "2021-07-01")
+    dates = trading_dates(store, start, end)
+    if not dates:
+        print(f"窗口 {start}~{end} 内无交易日，无需补数")
+        return 0
 
     if args.symbols:
         symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     else:
         symbols = [r["symbol"] for r in store.query(
-            "SELECT symbol FROM daily_bar WHERE data_version=? GROUP BY symbol "
-            "HAVING COUNT(*)>900", (dv,))]
-    # 断点续传：按模式区分"已抓取"——估值模式跳过有 pe/pb 的 symbol，
-    # 换手率模式跳过有 market_cap 的 symbol。两种模式共用 daily_valuation 表
-    # 但填不同列，不能共用 done_syms（否则估值抓完后换手率全被跳过，反之亦然）。
-    # P（2026-08-13 污染修复）：估值模式按 pe/pb 判断而非"有 symbol"——之前旧
-    # upsert 覆盖把 160 只的 pe/pb 清成 NULL，按 symbol 判断会永久跳过、无法补回。
-    if args.turnover:
-        done_syms = {r["symbol"] for r in store.query(
-            "SELECT DISTINCT symbol FROM daily_valuation "
-            "WHERE data_version=? AND market_cap IS NOT NULL", (dv,))}
-    else:
-        done_syms = {r["symbol"] for r in store.query(
-            "SELECT DISTINCT symbol FROM daily_valuation WHERE data_version=? "
-            "AND (pe_ttm IS NOT NULL OR pb_mrq IS NOT NULL)", (dv,))}
-    symbols = [s for s in symbols if s not in done_syms]
-    mode = "换手率+市值" if args.turnover else "估值"
-    print(f"抓取 {len(symbols)} 只{mode}（{args.start} ~ {end}，{args.workers} 线程，"
-          f"已跳过 {len(done_syms)} 只）")
+            "SELECT symbol FROM instrument WHERE status='active' ORDER BY symbol")]
 
-    done = 0
+    skipped_bse: list[str] = []
+    if args.source == "baostock" and not args.turnover:
+        from aiq.data.baostock_client import supports_symbol
+        skipped_bse = [s for s in symbols if not supports_symbol(s)]
+        symbols = [s for s in symbols if supports_symbol(s)]
+
+    if args.allow_skip_covered:
+        col = "market_cap" if args.turnover else "pe_ttm"
+        covered = {r["symbol"] for r in store.query(
+            f"SELECT DISTINCT symbol FROM daily_valuation WHERE data_version=? "
+            f"AND {col} IS NOT NULL AND trade_date>=?", (dv, dates[0]))}
+        symbols = [s for s in symbols if s not in covered]
+    if args.limit:
+        symbols = symbols[:args.limit]
+
+    mode = "换手率+市值(新浪)" if args.turnover else f"估值({args.source})"
+    print(f"{mode}：{len(symbols)} 只 × {len(dates)} 个交易日（{dates[0]} ~ {dates[-1]}），"
+          f"{args.workers} 线程"
+          + (f"；北交所跳过 {len(skipped_bse)} 只（baostock 不支持 sh./sz. 之外代码）"
+             if skipped_bse else ""))
+
+    def _fetch(sym: str) -> pd.DataFrame:
+        if args.turnover:
+            return fetch_turnover_sina(sym, dates[0], dates[-1])
+        if args.source == "baostock":
+            from aiq.data.baostock_client import fetch_valuation as bs_val
+            return bs_val(sym, dates[0], dates[-1])
+        return fetch_valuation_akshare(sym, dates[0], dates[-1])
+
+    done = failed = 0
     total_rows = 0
+    failures: list[str] = []
     t0 = time.time()
 
     def _one(sym: str) -> int:
         for attempt in range(3):
             try:
-                if args.turnover:
-                    v = fetch_turnover_sina(sym, args.start, end)
-                else:
-                    v = fetch_valuation_akshare(sym, args.start, end)
+                v = _fetch(sym)
+                if v is None or v.empty:
+                    return 0
+                # 只保留窗口内的交易日行（防源返回非交易日/窗口外行 —— P0-3 幻影行根因）
+                v = v[v["trade_date"].isin(dates)]
                 if v.empty:
                     return 0
                 rows = v.where(v.notna(), None).to_dict("records")
@@ -113,7 +223,7 @@ def main() -> int:
                 return len(rows)
             except Exception as e:  # noqa: BLE001
                 if attempt == 2:
-                    print(f"  {sym} 失败（重试 3 次）: {repr(e)[:100]}", flush=True)
+                    failures.append(f"{sym}:{repr(e)[:60]}")
                     return 0
                 time.sleep(1 + attempt)
         return 0
@@ -121,13 +231,25 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
         futures = {ex.submit(_one, sym): sym for sym in symbols}
         for fut in as_completed(futures):
-            total_rows += fut.result()
-            done += 1
-            if done % 100 == 0:
-                print(f"进度 {done}/{len(symbols)}，累计 {total_rows} 行"
-                      f"（{time.time()-t0:.0f}s）", flush=True)
+            n = fut.result()
+            if n:
+                total_rows += n
+                done += 1
+            else:
+                failed += 1
+            if (done + failed) % 200 == 0:
+                print(f"进度 {done + failed}/{len(symbols)}，成功 {done} 只 / {total_rows} 行"
+                      f"（{time.time() - t0:.0f}s）", flush=True)
 
-    print(f"完成：{done} 只 / {total_rows} 行估值（{time.time()-t0:.0f}s）")
+    print(f"完成：成功 {done} 只 / {total_rows} 行，空/失败 {failed} 只"
+          f"（{time.time() - t0:.0f}s）")
+    if failures[:10]:
+        print("失败样例:", failures[:10])
+
+    row = store.query_one(
+        "SELECT MAX(trade_date) AS mx, SUM(pe_ttm IS NOT NULL) pe FROM daily_valuation "
+        "WHERE data_version=?", (dv,))
+    print(f"daily_valuation 现状：MAX(trade_date)={row['mx']}，pe_ttm 非空 {row['pe']} 行")
     return 0
 
 

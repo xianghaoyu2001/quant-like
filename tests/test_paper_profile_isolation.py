@@ -121,26 +121,27 @@ def test_two_tracks_are_isolated(tmp_path):
 
 
 def test_legacy_mode_still_works(tmp_path):
-    """legacy 单轨必须与改造前一致（无 profile 列时也能跑）。"""
+    """legacy 单轨在**含 profile 列的新库**上仍与改造前语义一致（回滚路径）。
+
+    2026-10-23 更新：`_SCHEMA` 现在恒含 profile 列（新建库也有），所以
+    `_has_profile_col` 不再是 False。legacy 的含义变成"以 profile='legacy'
+    这一轨运行"，必须仍满足：app_state 用旧键名、账户/持仓/权益只碰 legacy 行、
+    金额与改造前一致。
+    """
     store = SqliteStore(tmp_path / "legacy.db")
-    for ddl in (
-        "CREATE TABLE IF NOT EXISTS paper_account (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "name TEXT, cash REAL, market_value REAL, total_asset REAL, updated_at TEXT)",
-        "CREATE TABLE IF NOT EXISTS paper_position (symbol TEXT PRIMARY KEY, qty INTEGER, "
-        "available_qty INTEGER, avg_cost REAL, last_price REAL, realized_pnl REAL, "
-        "buy_date TEXT, peak_price REAL)",
-        "CREATE TABLE IF NOT EXISTS paper_trade (trade_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "ts TEXT, symbol TEXT, side TEXT, price REAL, qty INTEGER, fee REAL, "
-        "cash_after REAL, realized_pnl REAL, cycle_id TEXT)",
-        "CREATE TABLE IF NOT EXISTS paper_equity (ts TEXT NOT NULL, cash REAL, "
-        "market_value REAL, total_asset REAL, PRIMARY KEY(ts))",
-        "CREATE TABLE IF NOT EXISTS app_state (k TEXT PRIMARY KEY, v TEXT)",
-    ):
-        store.execute(ddl)
     acct = PaperAccount(store, _cfg(), profile="legacy")
-    assert acct._has_profile_col is False
-    assert acct.broker.cash == pytest.approx(300_000.0)
+    assert acct._has_profile_col is True          # 新库恒有该列
+    assert acct._labeled is False                 # 但 legacy 不走轨道隔离
     assert acct._state_key("paper_last_settle") == "paper_last_settle"
+    assert acct._pos_where() == ("WHERE (profile=? OR profile IS NULL)", ("legacy",))
+    assert acct.broker.cash == pytest.approx(300_000.0)
+
     detail = acct.mark_to_market({}, "2026-10-23T09:35:00")
     assert detail.total_asset == pytest.approx(300_000.0)
-    assert store.query("SELECT COUNT(*) c FROM paper_equity")[0]["c"] == 1
+    rows = store.query("SELECT profile, total_asset FROM paper_equity")
+    assert len(rows) == 1
+    assert rows[0]["profile"] == "legacy"
+    assert rows[0]["total_asset"] == pytest.approx(300_000.0)
+    # app_state 用旧键（无 :legacy 后缀），保证与历史数据兼容（settle 才会写）
+    acct.settle("2026-10-23")
+    assert store.query("SELECT COUNT(*) c FROM app_state WHERE k='paper_last_settle'")[0]["c"] == 1

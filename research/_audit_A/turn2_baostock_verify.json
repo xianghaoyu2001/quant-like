@@ -1,0 +1,180 @@
+{
+ "samples": [
+  {
+   "symbol": "000670",
+   "bs_rows": 1286,
+   "bs_suspended": 299,
+   "lib_candidates": 298,
+   "tp": 298,
+   "fp": 0,
+   "fn": 1,
+   "fp_sample": [],
+   "fn_sample": [
+    "2022-11-02"
+   ]
+  },
+  {
+   "symbol": "002656",
+   "bs_rows": 1286,
+   "bs_suspended": 87,
+   "lib_candidates": 87,
+   "tp": 87,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "002731",
+   "bs_rows": 1286,
+   "bs_suspended": 83,
+   "lib_candidates": 76,
+   "tp": 76,
+   "fp": 0,
+   "fn": 7,
+   "fp_sample": [],
+   "fn_sample": [
+    "2026-09-01",
+    "2026-09-02",
+    "2026-09-03",
+    "2026-09-04",
+    "2026-09-07"
+   ]
+  },
+  {
+   "symbol": "600289",
+   "bs_rows": 1286,
+   "bs_suspended": 51,
+   "lib_candidates": 51,
+   "tp": 51,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "002564",
+   "bs_rows": 1286,
+   "bs_suspended": 50,
+   "lib_candidates": 50,
+   "tp": 50,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "600777",
+   "bs_rows": 1286,
+   "bs_suspended": 49,
+   "lib_candidates": 49,
+   "tp": 49,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "002309",
+   "bs_rows": 1286,
+   "bs_suspended": 46,
+   "lib_candidates": 46,
+   "tp": 46,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "600530",
+   "bs_rows": 1286,
+   "bs_suspended": 46,
+   "lib_candidates": 45,
+   "tp": 45,
+   "fp": 0,
+   "fn": 1,
+   "fp_sample": [],
+   "fn_sample": [
+    "2026-08-03"
+   ]
+  },
+  {
+   "symbol": "603377",
+   "bs_rows": 1286,
+   "bs_suspended": 43,
+   "lib_candidates": 43,
+   "tp": 43,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "688121",
+   "bs_rows": 1239,
+   "bs_suspended": 43,
+   "lib_candidates": 43,
+   "tp": 43,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "600519",
+   "bs_rows": 1286,
+   "bs_suspended": 0,
+   "lib_candidates": 0,
+   "tp": 0,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "000001",
+   "bs_rows": 1286,
+   "bs_suspended": 0,
+   "lib_candidates": 0,
+   "tp": 0,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "300750",
+   "bs_rows": 1286,
+   "bs_suspended": 0,
+   "lib_candidates": 0,
+   "tp": 0,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "688981",
+   "bs_rows": 1286,
+   "bs_suspended": 6,
+   "lib_candidates": 6,
+   "tp": 6,
+   "fp": 0,
+   "fn": 0,
+   "fp_sample": [],
+   "fn_sample": []
+  },
+  {
+   "symbol": "920000",
+   "error": "baostock 无数据"
+  }
+ ],
+ "totals": {
+  "tp": 794,
+  "fp": 0,
+  "fn": 9,
+  "tn": 17154,
+  "precision": 1.0,
+  "recall": 0.9888
+ }
+}

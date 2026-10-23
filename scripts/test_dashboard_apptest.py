@@ -1,14 +1,34 @@
-"""面板全功能无头测试（Streamlit AppTest）：遍历全部页签并断言关键元素。"""
+"""面板分轨版无头自测（Streamlit AppTest）。
+
+用途：改完 `dashboard/app.py` 后跑一遍，确认 9 个页签能渲染、分轨切换不报错、
+写库按钮在只读模式下被禁用。**不会写生产库**（AIQ_PANEL_READONLY=1）。
+
+运行（必须用 venv python；cwd 任意）：
+    D:\\ai-quant-data\\venv\\Scripts\\python.exe -X utf8 scripts\\test_dashboard_apptest.py
+
+说明：本文件在 scripts/ 下，不在 pytest 的 testpaths（tests/）里，因此
+`pytest tests -q` 不会收集它——避免把"起一个 Streamlit 应用"的重活塞进单元测试。
+"""
+
 from __future__ import annotations
 
+import os
 import sys
-import json
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
 
-from streamlit.testing.v1 import AppTest
+# ---- 环境：读生产配置；只读 + 关闭进度轮询（否则 running 任务会 sleep/rerun 卡住）----
+os.environ.setdefault("PYTHONPATH", str(ROOT))
+os.environ.setdefault("AIQ_CONFIG", r"E:\aiq-portable\config\config.yaml")
+os.environ.setdefault("AIQ_ENV", r"E:\aiq-portable\.env")
+os.environ["AIQ_PANEL_READONLY"] = "1"
+os.environ["AIQ_PANEL_NO_POLL"] = "1"
+sys.path.insert(0, str(ROOT))
 
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+APP = str(ROOT / "dashboard" / "app.py")
 results: list[str] = []
 
 
@@ -16,112 +36,94 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     results.append(f"{'PASS' if cond else 'FAIL'} | {name}" + (f" | {detail}" if detail else ""))
 
 
-at = AppTest.from_file("dashboard/app.py", default_timeout=120)
+def _no_exc(at: AppTest, tag: str) -> None:
+    ok = not at.exception
+    check(f"{tag}-无异常", ok, "" if ok else str(at.exception[0].value)[:300])
+
+
+# ---------------------------------------------------------------- 首屏
+at = AppTest.from_file(APP, default_timeout=300)
 at.run()
+_no_exc(at, "首屏")
+check("标题渲染", len(at.title) == 1 and "AI 量化交易工具" in at.title[0].value,
+      at.title[0].value if at.title else "no title")
 
-check("脚本无异常", not at.exception, str(at.exception[0].value)[:200] if at.exception else "")
-check("标题渲染", "AI 量化交易工具" in at.title[0].value)
+TAB_LABELS = ["实时信号", "行情情绪", "智能体辩论", "控制台", "回测",
+              "模拟盘（账本）", "手动交易", "成本与模型", "运行日志"]
+labels = [t.label for t in at.tabs]
+check("页签=9 且名称一致", labels == TAB_LABELS, str(labels))
+check("顶部 KPI 存在（≥8 个 metric）", len(at.metric) >= 8, f"metrics={len(at.metric)}")
+check("有数据表（≥10 个 dataframe）", len(at.dataframe) >= 10, f"dfs={len(at.dataframe)}")
 
-# 顶部 KPI（全树第一个 metric 块的前 5 个即顶部 KPI）
-kpis = [m for m in at.metric]
-check("KPI 数量>=5", len(kpis) >= 5, f"got {len(kpis)}")
-for m in kpis[:5]:
-    check(f"KPI {m.label} 有值", m.value not in (None, "—", ""), str(m.value))
+radios = list(at.sidebar.radio) if hasattr(at.sidebar, "radio") else []
+check("侧边栏有「轨道」单选", bool(radios), f"radios={len(radios)}")
+if radios:
+    opts = list(radios[0].options)
+    check("轨道选项含 3 项（全部/两轨）", len(opts) == 3, str(opts))
 
-# 页签数量
-tabs = at.tabs
-check("页签数量=8", len(tabs) == 8, f"got {len(tabs)}")
-tab_names = [t.label for t in tabs]
-print("TABS:", tab_names)
+# 只读安全：重置账本按钮必须被禁用
+_reset = [b for b in at.button if "重置" in str(b.label)]
+check("重置账本按钮在只读模式被禁用",
+      (not _reset) or all(getattr(b, "disabled", False) for b in _reset),
+      str([(b.label, getattr(b, "disabled", None)) for b in _reset][:3]))
 
-# ---- 实时信号 ----
-t = tabs[0]
-t.run()
-check("实时信号-表格或提示", len(t.dataframe) >= 0 or len(t.info) >= 0, f"df={len(t.dataframe)} info={len(t.info)}")
-if t.dataframe:
-    df = t.dataframe[0].value
-    check("实时信号-含股票列", "股票" in df.columns or "symbol" in str(df.columns), str(list(df.columns))[:120])
-    check("实时信号-有数据行", len(df) > 0, str(len(df)))
-    # 筛选 radio
-    if t.radio:
-        t.radio[0].set_value("仅买入/候选").run()
-        check("实时信号-买入筛选", len(t.dataframe) >= 0)
-
-# ---- 行情情绪 ----
-t = tabs[1]
-t.run()
-check("行情情绪-无异常", not t.exception)
-sent_metrics = [m.label for m in t.metric]
-check("行情情绪-日期指标", any("日期" in x for x in sent_metrics), str(sent_metrics)[:100])
-check("行情情绪-表格", len(t.dataframe) >= 0)
-
-# ---- 多智能体辩论 ----
-t = tabs[2]
-t.run()
-check("辩论-无异常", not t.exception)
-check("辩论-有内容或提示", len(t.expander) > 0 or len(t.info) > 0, f"expander={len(t.expander)} info={len(t.info)}")
-
-# ---- 控制台 ----
-t = tabs[3]
-t.run()
-check("控制台-无异常", not t.exception)
-console_text = " ".join(str(x) for x in t.markdown)
-btn_labels = [b.label for b in t.button]
-btn_join = " ".join(btn_labels)
-check("控制台-调度器控制按钮", "启动调度器" in btn_join or "停止调度器" in btn_join, btn_join[:160])
-check("控制台-立即执行按钮", "立即跑一个周期" in btn_join and "立即训练模型" in btn_join, btn_join[:200])
-check("控制台-频率滑块", len(t.slider) > 0)
-check("控制台-手动更新按钮", "更新行情数据" in btn_join, btn_join[:200])
-check("控制台-暂停恢复按钮", "暂停程序" in btn_join and "恢复运行" in btn_join, btn_join[:200])
-check("控制台-微信二维码按钮", "二维码" in btn_join, btn_join[:200])
-# 模型状态区
-check("控制台-模型状态", any("模型" in str(x) for x in t.markdown) or len(t.metric) > 0)
-
-# ---- 回测 ----
-t = tabs[4]
-t.run()
-check("回测-无异常", not t.exception)
-check("回测-表单展开器", any("运行新回测" in str(x) for x in t.markdown) or len(t.expander) > 0)
-check("回测-历史记录", len(t.subheader) > 0 or len(t.info) > 0, f"sub={len(t.subheader)} info={len(t.info)}")
-
-# ---- 模拟盘 ----
-t = tabs[5]
-t.run()
-check("模拟盘-无异常", not t.exception)
-paper_metrics = [m.label for m in t.metric]
-check("模拟盘-账户指标", any(x in " ".join(paper_metrics) for x in ("总资产", "现金", "市值")), str(paper_metrics)[:120])
-
-# ---- 成本与状态 ----
-t = tabs[6]
-t.run()
-check("成本-无异常", not t.exception)
-check("成本-自检按钮", any("自检" in b.label for b in t.button))
-cost_metrics = [m.label for m in t.metric]
-check("成本-LLM 成本区", any("LLM" in x for x in cost_metrics) or "LLM 成本" in " ".join(str(x) for x in t.subheader),
-      str(cost_metrics)[:120])
-
-# ---- 运行日志 ----
-t = tabs[7]
-t.run()
-check("日志-无异常", not t.exception)
-check("日志-数据表", len(t.dataframe) > 0 or len(t.info) > 0, f"df={len(t.dataframe)}")
-
-# ---- 搜索框（实时信号页）----
-at.tabs[0].run()
-if at.text_input:
-    at.text_input[0].set_value("600519")
+# ------------------------------------------------------- 分轨切换（三种取值）
+for key, label in (("star", "科创板"), ("main", "普通A股"), ("__all__", "全部")):
+    at.session_state["profile_sel"] = key
     at.run()
-    check("搜索-无异常", not at.exception)
-    t0 = at.tabs[0]
-    found = False
-    if t0.dataframe:
-        df = t0.dataframe[0].value
-        found = len(df) > 0 and "600519" in df.to_string()
-    search_text = " ".join(str(x) for x in t0.markdown) + " ".join(str(x) for x in t0.info)
-    check("搜索-有结果或全市场提示", found or ("全市场搜索" in search_text) or ("未找到" in search_text),
-          f"df_rows={len(t0.dataframe[0].value) if t0.dataframe else 0} text={search_text[:80]}")
+    _no_exc(at, f"切轨[{label}]")
+    check(f"切轨[{label}]-页签不变", len(at.tabs) == 9, f"tabs={len(at.tabs)}")
+    m_labels = [m.label for m in at.metric]
+    n_total = sum(1 for x in m_labels if str(x) == "总资产" or str(x).endswith(" 总资产"))
+    if key != "__all__":
+        # 单轨：顶部 KPI 1 组 + 账本页 1 组 = 2 个"总资产"
+        check(f"切轨[{label}]-单轨两处总资产", n_total == 2, f"n={n_total}")
+    else:
+        # 全部：两轨并列 → 顶部 2 组 + 账本页 2 组 = 4 个"总资产"（绝不相加）
+        check("全部模式-两本账各 2 处总资产（不相加）", n_total == 4, f"n={n_total}")
+        check("全部模式-两轨并列（指标同时含科创板与普通A股）",
+              any("科创板" in str(x) for x in m_labels)
+              and any("普通A股" in str(x) for x in m_labels), str(m_labels[:10]))
 
-print("\n===== 面板测试结果 =====")
+# ------------------------------------------------------- 关键页签内容抽查
+at.session_state["profile_sel"] = "__all__"
+at.run()
+subs = [s.value for s in at.subheader]
+check("模型时间线小节存在", any("模型时间线" in str(x) for x in subs), str(subs[:12]))
+
+model_df = None
+for d in at.dataframe:
+    try:
+        v = d.value
+        cols = list(v.columns)
+    except Exception:  # noqa: BLE001
+        continue
+    if "ic_test" in cols or "metrics_source" in cols:
+        model_df = v
+        break
+check("模型时间线含 profile/新指标列", model_df is not None,
+      f"columns={list(model_df.columns) if model_df is not None else '未找到含 ic_test/metrics_source 的表'}")
+if model_df is not None:
+    cols = list(model_df.columns)
+    check("模型时间线列齐全",
+          all(c in cols for c in ("轨道", "ic_test", "icir_test", "auc_fit",
+                                  "target_col", "metrics_source")), str(cols))
+
+check("账本页账户指标存在", any("总资产" in str(m.label) for m in at.metric),
+      str([m.label for m in at.metric][:10]))
+
+log_df = None
+for d in at.dataframe:
+    try:
+        if "cycle_id" in list(d.value.columns):
+            log_df = d.value
+            break
+    except Exception:  # noqa: BLE001
+        continue
+check("周期日志表存在", log_df is not None)
+
+# ---------------------------------------------------------------- 汇总
+print("\n===== 面板（分轨版）自测结果 =====")
 fails = [r for r in results if r.startswith("FAIL")]
 for r in results:
     print(r)

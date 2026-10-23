@@ -1,0 +1,636 @@
+{
+ "tables": [
+  "agent_verdict",
+  "alert_log",
+  "app_state",
+  "backtest_position",
+  "backtest_run",
+  "backtest_trade",
+  "commodity_daily",
+  "cycle_log",
+  "daily_bar",
+  "daily_valuation",
+  "feature_table",
+  "forecast_event",
+  "fund_flow_daily",
+  "fundamental",
+  "fundamental_old",
+  "instrument",
+  "lhb_record",
+  "limit_up_pool",
+  "llm_cost_daily",
+  "model_registry",
+  "news",
+  "news_sentiment",
+  "paper_account",
+  "paper_account_archive_20261022_160435",
+  "paper_account_badmix_20261023_035413",
+  "paper_equity",
+  "paper_equity_archive_20261022_160435",
+  "paper_equity_badmix_20261023_035413",
+  "paper_position",
+  "paper_position_archive_20261022_160435",
+  "paper_position_badmix_20261023_035413",
+  "paper_trade",
+  "paper_trade_archive_20261022_160435",
+  "paper_trade_badmix_20261023_035413",
+  "position_archive",
+  "prediction",
+  "push_log",
+  "realtime_snapshot",
+  "recommendation",
+  "reduce_event",
+  "signal",
+  "snapshot_daily_agg",
+  "unlock_event"
+ ],
+ "views": [],
+ "daily_bar": {
+  "n": 7744573,
+  "mn": "2020-01-02",
+  "mx": "2026-10-22"
+ },
+ "daily_valuation": {
+  "n": 6560728,
+  "mn": "2021-07-01",
+  "mx": "2026-09-27"
+ },
+ "fund_flow_daily": {
+  "n": 6214338,
+  "mn": "2021-07-01",
+  "mx": "2026-09-29"
+ },
+ "limit_up_pool": {
+  "n": 3401,
+  "mn": "2026-07-20",
+  "mx": "2026-09-29"
+ },
+ "lhb_record": {
+  "n": 47906,
+  "mn": "2024-01-02",
+  "mx": "2026-09-29"
+ },
+ "fundamental": {
+  "n": 426627,
+  "mn": "1990-04-30",
+  "mx": "2026-11-30"
+ },
+ "signal": {
+  "n": 884819,
+  "mn": "2026-07-31T10:05:00",
+  "mx": "2026-10-23T10:35:18.534138+08:00"
+ },
+ "prediction": {
+  "n": 220000,
+  "mn": "2026-07-30",
+  "mx": "2026-10-22"
+ },
+ "cycle_log": {
+  "n": 299,
+  "mn": "2026-07-31T10:05:00",
+  "mx": "2026-10-23T10:35:18.534138+08:00"
+ },
+ "suspended_now": [
+  {
+   "suspended": 0,
+   "n": 7744533
+  },
+  {
+   "suspended": 1,
+   "n": 40
+  }
+ ],
+ "susp_candidates": {
+  "n": 7636,
+  "ns": 1071
+ },
+ "susp_by_year": [
+  {
+   "y": "2021",
+   "n": 811
+  },
+  {
+   "y": "2022",
+   "n": 1549
+  },
+  {
+   "y": "2023",
+   "n": 858
+  },
+  {
+   "y": "2024",
+   "n": 1056
+  },
+  {
+   "y": "2025",
+   "n": 2196
+  },
+  {
+   "y": "2026",
+   "n": 1166
+  }
+ ],
+ "susp_by_month_recent": [
+  {
+   "m": "2026-07",
+   "n": 146
+  },
+  {
+   "m": "2026-06",
+   "n": 204
+  },
+  {
+   "m": "2026-05",
+   "n": 113
+  },
+  {
+   "m": "2026-04",
+   "n": 249
+  },
+  {
+   "m": "2026-03",
+   "n": 161
+  },
+  {
+   "m": "2026-02",
+   "n": 99
+  },
+  {
+   "m": "2026-01",
+   "n": 194
+  },
+  {
+   "m": "2025-12",
+   "n": 288
+  },
+  {
+   "m": "2025-11",
+   "n": 179
+  },
+  {
+   "m": "2025-10",
+   "n": 145
+  },
+  {
+   "m": "2025-09",
+   "n": 125
+  },
+  {
+   "m": "2025-08",
+   "n": 150
+  }
+ ],
+ "susp_already": {
+  "n": 40
+ },
+ "limit_missing": {
+  "n": 7744573,
+  "lu": 42661,
+  "ld": 42661
+ },
+ "limit_missing_by_month": [
+  {
+   "m": "2026-10",
+   "n": 60758,
+   "lu": 387
+  },
+  {
+   "m": "2026-09",
+   "n": 116001,
+   "lu": 676
+  },
+  {
+   "m": "2026-08",
+   "n": 116116,
+   "lu": 30502
+  },
+  {
+   "m": "2026-07",
+   "n": 127129,
+   "lu": 4154
+  },
+  {
+   "m": "2026-06",
+   "n": 115822,
+   "lu": 30
+  },
+  {
+   "m": "2026-05",
+   "n": 99080,
+   "lu": 31
+  },
+  {
+   "m": "2026-04",
+   "n": 115262,
+   "lu": 40
+  },
+  {
+   "m": "2026-03",
+   "n": 120384,
+   "lu": 35
+  },
+  {
+   "m": "2026-02",
+   "n": 76475,
+   "lu": 22
+  }
+ ],
+ "data_version": [
+  {
+   "data_version": "v1",
+   "n": 7744573,
+   "mn": "2020-01-02",
+   "mx": "2026-10-22"
+  }
+ ],
+ "cols_signal": [
+  "cycle_id",
+  "ts",
+  "symbol",
+  "ml_score",
+  "news_score",
+  "rl_weight",
+  "final_score",
+  "action",
+  "confidence",
+  "is_candidate",
+  "raw_score",
+  "reasons",
+  "profile"
+ ],
+ "cols_recommendation": [
+  "cycle_id",
+  "ts",
+  "symbol",
+  "action",
+  "ref_price",
+  "target_qty",
+  "confidence",
+  "reasons_json",
+  "pushed_flag",
+  "push_channel",
+  "profile"
+ ],
+ "cols_prediction": [
+  "symbol",
+  "date",
+  "model_version",
+  "prob_buy",
+  "score",
+  "rank",
+  "ts",
+  "profile"
+ ],
+ "cols_model_registry": [
+  "model_version",
+  "kind",
+  "path",
+  "trained_at",
+  "params_json",
+  "metrics_json",
+  "train_end_date",
+  "status",
+  "regime",
+  "profile"
+ ],
+ "cols_paper_account": [
+  "id",
+  "name",
+  "cash",
+  "market_value",
+  "total_asset",
+  "updated_at",
+  "profile"
+ ],
+ "cols_paper_position": [
+  "symbol",
+  "qty",
+  "available_qty",
+  "avg_cost",
+  "last_price",
+  "realized_pnl",
+  "buy_date",
+  "peak_price",
+  "profile"
+ ],
+ "cols_paper_equity": [
+  "ts",
+  "cash",
+  "market_value",
+  "total_asset",
+  "profile"
+ ],
+ "cols_paper_trade": [
+  "trade_id",
+  "ts",
+  "symbol",
+  "side",
+  "price",
+  "qty",
+  "fee",
+  "cash_after",
+  "realized_pnl",
+  "cycle_id",
+  "profile"
+ ],
+ "cols_cycle_log": [
+  "cycle_id",
+  "ts",
+  "duration_ms",
+  "n_universe",
+  "n_recs",
+  "status",
+  "error",
+  "profile"
+ ],
+ "bars_recent": [
+  {
+   "trade_date": "2026-10-22",
+   "n": 5526,
+   "susp": 1,
+   "nolu": 41,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-21",
+   "n": 5525,
+   "susp": 1,
+   "nolu": 24,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-20",
+   "n": 5526,
+   "susp": 1,
+   "nolu": 41,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-19",
+   "n": 5522,
+   "susp": 1,
+   "nolu": 37,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-16",
+   "n": 5525,
+   "susp": 1,
+   "nolu": 34,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-15",
+   "n": 5524,
+   "susp": 1,
+   "nolu": 38,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-14",
+   "n": 5524,
+   "susp": 1,
+   "nolu": 24,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-13",
+   "n": 5522,
+   "susp": 1,
+   "nolu": 32,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-12",
+   "n": 5523,
+   "susp": 1,
+   "nolu": 33,
+   "vol0": 1
+  },
+  {
+   "trade_date": "2026-10-09",
+   "n": 5521,
+   "susp": 1,
+   "nolu": 49,
+   "vol0": 1
+  }
+ ],
+ "instrument": {
+  "n": 5533,
+  "st": 208,
+  "noind": 0,
+  "nold": 5533,
+  "nst": 1
+ },
+ "instrument_board": [
+  {
+   "board": "300",
+   "n": 936
+  },
+  {
+   "board": "002",
+   "n": 919
+  },
+  {
+   "board": "600",
+   "n": 747
+  },
+  {
+   "board": "603",
+   "n": 614
+  },
+  {
+   "board": "688",
+   "n": 611
+  },
+  {
+   "board": "301",
+   "n": 463
+  },
+  {
+   "board": "000",
+   "n": 412
+  },
+  {
+   "board": "920",
+   "n": 331
+  },
+  {
+   "board": "601",
+   "n": 225
+  },
+  {
+   "board": "001",
+   "n": 120
+  },
+  {
+   "board": "605",
+   "n": 112
+  },
+  {
+   "board": "003",
+   "n": 42
+  },
+  {
+   "board": "689",
+   "n": 1
+  }
+ ],
+ "bse_pricelimit": {
+  "n": 262385,
+  "lu": 261041
+ },
+ "val_recent": [
+  {
+   "trade_date": "2026-09-27",
+   "n": 5533,
+   "pe": 5533,
+   "pb": 5533,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-26",
+   "n": 369,
+   "pe": 369,
+   "pb": 369,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-25",
+   "n": 1787,
+   "pe": 1787,
+   "pb": 1787,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-24",
+   "n": 1394,
+   "pe": 1394,
+   "pb": 1394,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-23",
+   "n": 2077,
+   "pe": 2077,
+   "pb": 2077,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-22",
+   "n": 1482,
+   "pe": 1482,
+   "pb": 1482,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-21",
+   "n": 5917,
+   "pe": 2471,
+   "pb": 5568,
+   "ps": 0,
+   "tr": 5917
+  },
+  {
+   "trade_date": "2026-09-20",
+   "n": 1043,
+   "pe": 1043,
+   "pb": 1043,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-19",
+   "n": 2354,
+   "pe": 2354,
+   "pb": 2354,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-18",
+   "n": 5917,
+   "pe": 1872,
+   "pb": 5568,
+   "ps": 0,
+   "tr": 5917
+  },
+  {
+   "trade_date": "2026-09-17",
+   "n": 2380,
+   "pe": 2380,
+   "pb": 2380,
+   "ps": 0,
+   "tr": 0
+  },
+  {
+   "trade_date": "2026-09-16",
+   "n": 5915,
+   "pe": 1179,
+   "pb": 5567,
+   "ps": 0,
+   "tr": 5915
+  }
+ ],
+ "ff_recent": [
+  {
+   "trade_date": "2026-09-29",
+   "n": 5211,
+   "sl_null": 5211,
+   "tr": 5211
+  },
+  {
+   "trade_date": "2026-09-28",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr": 5210
+  },
+  {
+   "trade_date": "2026-09-24",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr": 5210
+  },
+  {
+   "trade_date": "2026-09-23",
+   "n": 5210,
+   "sl_null": 5210,
+   "tr": 5210
+  },
+  {
+   "trade_date": "2026-09-22",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr": 5209
+  },
+  {
+   "trade_date": "2026-09-21",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr": 5209
+  },
+  {
+   "trade_date": "2026-09-18",
+   "n": 5209,
+   "sl_null": 5209,
+   "tr": 5209
+  },
+  {
+   "trade_date": "2026-09-16",
+   "n": 5206,
+   "sl_null": 5206,
+   "tr": 5206
+  }
+ ],
+ "ff_span": {
+  "n": 6214338,
+  "mn": "2021-07-01",
+  "mx": "2026-09-29"
+ }
+}

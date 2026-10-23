@@ -61,17 +61,35 @@ class PaperAccount:
         return base if not self._labeled else f"{base}:{self.profile}"
 
     def _pos_where(self) -> tuple[str, tuple]:
-        return ("WHERE profile=?", (self.profile,)) if self._has_profile_col else ("", ())
+        """持仓查询条件。
+
+        legacy 轨必须**同时接受 profile IS NULL**：板块双轨改造之前写入的持仓行
+        profile 是 NULL，若只查 `profile='legacy'` 会把它们全部读不到 →
+        持仓数=0 → 总资产算成纯现金 → 熔断误触发、减半卖出无标的
+        （2026-10-23 由 test_circuit_breaker 的 2 个用例暴露，是真实兼容缺陷
+        而非测试问题）。
+        """
+        if not self._has_profile_col:
+            return ("", ())
+        if self.profile == "legacy":
+            return ("WHERE (profile=? OR profile IS NULL)", ("legacy",))
+        return ("WHERE profile=?", (self.profile,))
 
     def _load(self) -> None:
         row = None
         if self._has_profile_col:
-            row = self.store.query_one(
-                "SELECT * FROM paper_account WHERE profile=?", (self.profile,))
+            if self.profile == "legacy":
+                row = self.store.query_one(
+                    "SELECT * FROM paper_account WHERE profile=? OR profile IS NULL "
+                    "ORDER BY id LIMIT 1", ("legacy",))
+            else:
+                row = self.store.query_one(
+                    "SELECT * FROM paper_account WHERE profile=?", (self.profile,))
         if row is None:
             row = self.store.query_one("SELECT * FROM paper_account WHERE id=1")
+        # 列存在但该行属于另一轨 → 视为未找到（走初始化），避免串用别人的现金
         if row and self._has_profile_col and row.get("profile") not in (None, self.profile):
-            row = None   # 列存在但该轨还没有账户 → 走初始化分支
+            row = None
         if row:
             self.broker.cash = float(row["cash"])
             where, params = self._pos_where()
@@ -135,10 +153,11 @@ class PaperAccount:
         with self.store.transaction():
             # 双轨：DELETE/INSERT 都必须带 profile —— 否则一个轨的"全表重写"
             # 会把另一个轨的持仓整个删掉（2026-10-23 生产实证：科创 2 只持仓
-            # 被主板的持久化抹掉）。
+            # 被主板的持久化抹掉）。legacy 轨还要一并清掉 profile IS NULL 的
+            # 历史行，否则会与即将插入的行撞 symbol 唯一键（同一天实测踩到）。
             if self._has_profile_col:
-                self.store.execute("DELETE FROM paper_position WHERE profile=?",
-                                   (self.profile,))
+                _where, _params = self._pos_where()
+                self.store.execute(f"DELETE FROM paper_position {_where}", _params)
                 if rows:
                     self.store.executemany(
                         "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, "

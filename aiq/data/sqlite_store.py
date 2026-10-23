@@ -64,13 +64,13 @@ CREATE TABLE IF NOT EXISTS signal(
     ml_score REAL, news_score REAL, rl_weight REAL,
     final_score REAL, action TEXT, confidence REAL,
     is_candidate INTEGER DEFAULT 0, raw_score REAL,
-    reasons TEXT
+    reasons TEXT, profile TEXT
 );
 CREATE TABLE IF NOT EXISTS recommendation(
     cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
     action TEXT, ref_price REAL, target_qty REAL,
     confidence REAL, reasons_json TEXT,
-    pushed_flag INTEGER DEFAULT 0, push_channel TEXT
+    pushed_flag INTEGER DEFAULT 0, push_channel TEXT, profile TEXT
 );
 CREATE TABLE IF NOT EXISTS agent_verdict(
     cycle_id TEXT NOT NULL, ts TEXT NOT NULL, symbol TEXT NOT NULL,
@@ -81,20 +81,24 @@ CREATE TABLE IF NOT EXISTS agent_verdict(
 );
 CREATE TABLE IF NOT EXISTS paper_account(
     id INTEGER PRIMARY KEY, name TEXT, cash REAL, market_value REAL,
-    total_asset REAL, updated_at TEXT
+    total_asset REAL, updated_at TEXT, profile TEXT
 );
+-- P0（2026-10-23）：主键必须含 profile —— 板块双轨下两本账在同一时刻各写一行，
+-- 旧主键 PRIMARY KEY(ts) 会让后写的轨覆盖先写的轨（新建库实测 6 行只剩 3 行）。
 CREATE TABLE IF NOT EXISTS paper_equity(
     ts TEXT NOT NULL, cash REAL, market_value REAL, total_asset REAL,
-    PRIMARY KEY(ts)
+    profile TEXT NOT NULL DEFAULT 'legacy',
+    PRIMARY KEY(ts, profile)
 );
 CREATE TABLE IF NOT EXISTS paper_position(
     symbol TEXT PRIMARY KEY, qty INTEGER, available_qty INTEGER,
-    avg_cost REAL, last_price REAL, realized_pnl REAL
+    avg_cost REAL, last_price REAL, realized_pnl REAL,
+    buy_date TEXT, peak_price REAL, profile TEXT
 );
 CREATE TABLE IF NOT EXISTS paper_trade(
     trade_id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
     symbol TEXT NOT NULL, side TEXT, price REAL, qty INTEGER,
-    fee REAL, cash_after REAL, realized_pnl REAL, cycle_id TEXT
+    fee REAL, cash_after REAL, realized_pnl REAL, cycle_id TEXT, profile TEXT
 );
 -- P（2026-08-05）：手动交易峰值存档——卖出清仓时保留 peak_price/buy_date，
 -- 重买（记账还原）时恢复，避免"卖→买回"丢失持仓期峰值（止盈线失真）
@@ -284,6 +288,56 @@ class SqliteStore:
                         "ALTER TABLE daily_valuation ADD COLUMN market_cap REAL")
                 except sqlite3.OperationalError:
                     pass  # 表尚不存在或并发已加
+            # ---- P0（2026-10-23 面板 team 反馈）板块双轨的库级迁移 ----
+            # 根因：生产库是脚本手工迁移成"各表带 profile 列 + paper_equity
+            # PK(ts,profile)"的，但 `_SCHEMA` 里没有 → **新建库**（aiq init /
+            # 新机便携包）上两轨同一时刻的权益行会互相覆盖（实测插 6 行只剩 3 行）。
+            # 这里做成与 status/regime 同款幂等兜底：旧库自动升级、新库直接由
+            # _SCHEMA 建好，两条路径收敛。
+            for _t in ("signal", "recommendation", "prediction", "paper_account",
+                       "paper_position", "paper_trade", "cycle_log",
+                       "backtest_run", "model_registry"):
+                try:
+                    _c = {r[1] for r in self._conn.execute(f"PRAGMA table_info({_t})")}
+                except sqlite3.OperationalError:
+                    continue
+                if _c and "profile" not in _c:
+                    try:
+                        self._conn.execute(f"ALTER TABLE {_t} ADD COLUMN profile TEXT")
+                    except sqlite3.OperationalError:
+                        pass
+            # paper_equity 主键无法 ALTER，必须重建（仅在仍是 PK(ts) 时执行一次）
+            try:
+                _info = list(self._conn.execute("PRAGMA table_info(paper_equity)"))
+                _pk = [r[1] for r in _info if r[5] > 0]
+                if _pk == ["ts"]:
+                    self._conn.execute("ALTER TABLE paper_equity RENAME TO _pe_old")
+                    self._conn.execute(
+                        "CREATE TABLE paper_equity(ts TEXT NOT NULL, cash REAL, "
+                        "market_value REAL, total_asset REAL, "
+                        "profile TEXT NOT NULL DEFAULT 'legacy', "
+                        "PRIMARY KEY(ts, profile))")
+                    self._conn.execute(
+                        "INSERT INTO paper_equity(ts,cash,market_value,total_asset,profile) "
+                        "SELECT ts,cash,market_value,total_asset,"
+                        "COALESCE(profile,'legacy') FROM _pe_old")
+                    self._conn.execute("DROP TABLE _pe_old")
+            except sqlite3.OperationalError:
+                pass
+            # 分轨/as-of 查询索引：现有索引都是 symbol 前缀，`MAX(trade_date)` 与
+            # `WHERE trade_date=?`（FeatureStage 的数据末日判定，审计 A 实测 841ms
+            # 全表扫）用不上。首次创建约 30~60s，之后 IF NOT EXISTS 秒回。
+            for _ddl in (
+                "CREATE INDEX IF NOT EXISTS idx_daily_bar_date ON daily_bar(trade_date)",
+                "CREATE INDEX IF NOT EXISTS idx_daily_val_date ON daily_valuation(trade_date)",
+                "CREATE INDEX IF NOT EXISTS idx_signal_profile_ts ON signal(profile, ts)",
+                "CREATE INDEX IF NOT EXISTS idx_reco_profile_ts ON recommendation(profile, ts)",
+                "CREATE INDEX IF NOT EXISTS idx_model_profile ON model_registry(profile, kind, trained_at)",
+            ):
+                try:
+                    self._conn.execute(_ddl)
+                except sqlite3.OperationalError:
+                    pass
             # P（2026-08-04 审计 DL#3）：fundamental 主键缺 report_date——announce_date
             # 是推导值（报告期+2/4 个月），同报表重复行 1106 组。重建表：主键改
             # (symbol, report_date, data_version)，announce_date 保留普通列（as-of 过滤用）。

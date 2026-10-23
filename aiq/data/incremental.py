@@ -158,6 +158,28 @@ def _fetch_realtime_valuation() -> dict[str, dict]:
     return out
 
 
+def derive_suspended_series(volume, open_, close) -> pd.Series:
+    """停牌判定（**唯一实现**）：无量 + 开收同价。
+
+    P（2026-10-23 A 审计 P1-1）：停牌推导原来在生产链路上有 4 处各写一套
+    （`_normalize_bars` / `scripts/backfill_suspension.py` / `scripts/fetch_daily_
+    baostock.py` 硬编码 0 / `pipeline/stages/paper.py` 用快照 change_pct 另算），
+    口径互不一致 —— 真实停牌 7,648 行里 7,636 行 `suspended` 仍是 0。本函数是
+    写路径上的唯一实现；维护脚本用等价 SQL 谓词
+    `(volume IS NULL OR volume<=0) AND open=close`，两者由
+    `tests/test_suspension_backfill.py` 断言逐格一致。
+
+    NaN 语义对齐 SQL：任一侧为 NULL/NaN 时 `open==close` 为假，与 SQL 三值逻辑一致。
+    """
+    def _num(x) -> pd.Series:
+        s = x if isinstance(x, pd.Series) else pd.Series(x)
+        return pd.to_numeric(s, errors="coerce")
+
+    vol, o, c = _num(volume), _num(open_), _num(close)
+    same_price = o == c
+    return ((vol.isna() | (vol <= 0)) & same_price).astype(int)
+
+
 def _normalize_bars(df: pd.DataFrame,
                     prev_close: dict[str, float | None] | None = None,
                     st_symbols: set[str] | None = None) -> pd.DataFrame:
@@ -204,11 +226,8 @@ def _normalize_bars(df: pd.DataFrame,
         if bool(_bad_ref.any()):
             out.loc[g.index[_bad_ref.fillna(False)], ["limit_up", "limit_down"]] = None
         if "suspended" not in g.columns:
-            vol = pd.to_numeric(g.get("volume"), errors="coerce")
-            same_price = (pd.to_numeric(g.get("open"), errors="coerce")
-                          == pd.to_numeric(g.get("close"), errors="coerce"))
-            susp = (vol.isna() | (vol <= 0)) & same_price
-            out.loc[g.index, "suspended"] = susp.astype(int)
+            out.loc[g.index, "suspended"] = derive_suspended_series(
+                g.get("volume"), g.get("open"), g.get("close"))
     return out
 
 

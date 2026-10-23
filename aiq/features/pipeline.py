@@ -320,6 +320,34 @@ def _add_industry_momentum(df: pd.DataFrame,
     return df
 
 
+# ---------------------------------------------------------------------------
+# 铜动量广播的行业匹配（P0，2026-10-23 审计 B 修复）
+# ---------------------------------------------------------------------------
+# 旧实现是 6 个**硬编码行业名**（有色金属/工业金属/能源金属/小金属/有色冶炼/
+# 金属新材料）。生产 industry_map 是申万 232 个行业，只有前 3 个存在
+# （有色金属 44 只 / 工业金属 26 只 / 能源金属 2 只，≥1200 根日线的股票里共
+# 72 只）→ train_df 行覆盖仅 1.87%（主板）/0.29%（科创），低于当时的 5% 门槛
+# → **该族自 2026-08-24 上线起从未进入任何模型**（44 个 artifact 全部无此列）。
+#
+# 改为"关键词规则 + 以 industry_map 实际取值为准"：
+#   - 规则稳定：不再依赖某一次抓取的板块命名，新增/改名行业自动跟随；
+#   - 覆盖非贵金属有色系：有色/工业金属/能源金属/铝/锂/钼 …；
+#   - 贵金属（黄金/白银/珠宝）显式排除——由金银价格驱动，与铜无关；
+#   - 钢铁（普钢/板材/钢铁）不含关键词，正确排除（黑色系，铜不驱动）。
+_CU_INDUSTRY_KEYWORDS: tuple[str, ...] = ("有色", "金属", "铜", "铝", "钼", "锂",
+                                          "稀土", "钨", "镍", "钴", "锡", "铅", "锌")
+_CU_INDUSTRY_EXCLUDE_KEYWORDS: tuple[str, ...] = ("黄金", "白银", "贵金属", "珠宝")
+
+
+def is_cu_industry(name: str | None) -> bool:
+    """该行业是否属于"铜驱动的非贵金属有色系"（f_cu_mom_* 的广播范围）。"""
+    if not name:
+        return False
+    if any(k in name for k in _CU_INDUSTRY_EXCLUDE_KEYWORDS):
+        return False
+    return any(k in name for k in _CU_INDUSTRY_KEYWORDS)
+
+
 def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
                          industry_map: dict[str, str] | None,
                          fund_flow_df: pd.DataFrame | None = None,
@@ -338,6 +366,8 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
       f_cu_mom_20/60    沪铜主力 20/60 日动量 → 仅广播有色系行业（铜是有色
                         的商品驱动变量；医药/煤炭的覆盖靠行业状态特征 +
                         行业配额机制，见 docs/DESIGN_two_layer.md）。
+                        广播范围由 is_cu_industry() 的关键词规则决定，且以
+                        industry_map 里实际存在的行业名为准（见上方 _CU_* 注释）。
                         IC 快速验证 2026-08-24：月度 Spearman +0.242，
                         62 个月样本；仅信息特征——A 股账户不交易期货。
     as-of 安全：资金流为 T 日全天数据，盘中周期不可见 → **shift(1)** 只用
@@ -345,11 +375,11 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
     NEWHIGH/RSI/PB 与 f_ret_* 同口径（T 收盘进 T+20 标签，无泄漏）。
     训练/实盘必须同口径构建（训练=全市场长表；实盘=store 近段查询）。
     """
-    # 铜特征映射的行业（贵金属除外——金银驱动）
-    _CU_INDUSTRIES = ("有色金属", "工业金属", "能源金属", "小金属",
-                      "有色冶炼", "金属新材料")
     if not industry_map or not bars_by_symbol:
         return {}
+    # 铜特征广播目标：industry_map 里实际存在且命中关键词规则的行业（排序保证
+    # 输出确定性——下游 merge 的列序会受字典迭代顺序影响）
+    _cu_names = sorted({n for n in set(industry_map.values()) if is_cu_industry(n)})
     parts = []
     for sym, bars in bars_by_symbol.items():
         if (bars is None or bars.empty or "close" not in bars.columns
@@ -450,7 +480,7 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
                 for d, v in mom.items():
                     if pd.isna(v):
                         continue
-                    for ind_name in _CU_INDUSTRIES:
+                    for ind_name in _cu_names:
                         _put(d, ind_name, f"f_cu_mom_{k}", v)
     return out
 
@@ -542,20 +572,57 @@ def _add_snapshot_features(df: pd.DataFrame,
     return df
 
 
+# ---------------------------------------------------------------------------
+# 逐日估值特征列（P0，2026-10-23 审计 B）
+# ---------------------------------------------------------------------------
+# 前 4 列无条件生成（它们在模，列集契约不能动）；`f_ps_ttm` 是"可选列"——
+# 生产 `daily_valuation.ps_ttm` **全表 NULL**（6,560,728 行里非空 = 0，实测
+# 2026-10-23），旧实现仍无条件生成该列 → 每帧白背一列全 NaN。审计 B 起初
+# 怀疑它"混进了模型"，扫描全部 44 个 model artifact 后确认：**它从未入模**
+# （`dropna_cols` 覆盖率 0 < 0.5 自然剔除），所以这是纯卫生问题而非正确性问题。
+# 改为"源数据无值 → 整列不生成"，源侧一旦回补该列会自动恢复（单调，不需要
+# 改配置）。
+_VALUATION_COLS: tuple[str, ...] = ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm",
+                                    "f_turnover", "f_market_cap_log")
+_VALUATION_OPTIONAL_COLS: tuple[str, ...] = ("f_ps_ttm",)
+# 需要 ffill 的列（半月频源）；market_cap/turnover 本身日频
+_VALUATION_FFILL_COLS: tuple[str, ...] = ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm")
+
+
+def _source_has_values(valuation_by_symbol: dict[str, pd.DataFrame] | None,
+                       col: str) -> bool:
+    """源数据里该字段是否存在任何非空值（决定可选特征列是否生成）。
+
+    性能：生产 `ps_ttm` 全 NULL → 最坏情况要扫完全部 5,533 只的 DataFrame。
+    先用廉价的 `notna().any()`（numpy 布尔短路）筛，只有确实有非空值时才做
+    `to_numeric` 校验，避免每周期多花秒级 CPU。
+    """
+    for v in (valuation_by_symbol or {}).values():
+        if v is None or getattr(v, "empty", True):
+            continue
+        if col not in getattr(v, "columns", ()):
+            continue
+        s = v[col]
+        if not bool(s.notna().any()):
+            continue                       # 廉价短路：整列空
+        if pd.to_numeric(s, errors="coerce").notna().any():
+            return True
+    return False
+
+
 def _add_valuation(df: pd.DataFrame,
                    valuation_by_symbol: dict[str, pd.DataFrame] | None) -> pd.DataFrame:
-    """逐日估值特征（统一生成；无数据 → NaN）。
+    """逐日估值特征（无条件生成 4 列；`f_ps_ttm` 仅当源有值时生成）。
 
     P（2026-08-13 补数据）：fundamental 表 pe/pb/market_cap 历史全 NULL，估值维度
     缺失；baostock 提供逐日 peTTM/pbMRQ/psTTM/换手率。实证（research/eval_valuation.py）：
-    pb_mrq 低市净率价值效应单因子 IC -0.032、模型级 +5% IC。列**总是生成**（无数据
-    NaN），训练/实盘列集恒一致。
+    pb_mrq 低市净率价值效应单因子 IC -0.032、模型级 +5% IC。
     """
-    df["f_pe_ttm"] = np.nan
-    df["f_pb_mrq"] = np.nan
-    df["f_ps_ttm"] = np.nan
-    df["f_turnover"] = np.nan
-    df["f_market_cap_log"] = np.nan
+    emit = [c for c in _VALUATION_COLS
+            if c not in _VALUATION_OPTIONAL_COLS
+            or _source_has_values(valuation_by_symbol, "ps_ttm")]
+    for _c in emit:
+        df[_c] = np.nan
     if not valuation_by_symbol or df.empty:
         return df
     parts = []
@@ -564,7 +631,12 @@ def _add_valuation(df: pd.DataFrame,
             continue
         v = v.copy()
         v["date"] = pd.to_datetime(v["trade_date"]).dt.strftime("%Y-%m-%d")
-        v = v[["symbol", "date", "pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate", "market_cap"]]
+        # 源缺列时补 NaN，保证下游列名稳定（旧实现硬取 7 列，源缺列即 KeyError）
+        for _need in ("pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate", "market_cap"):
+            if _need not in v.columns:
+                v[_need] = np.nan
+        v = v[["symbol", "date", "pe_ttm", "pb_mrq", "ps_ttm",
+               "turnover_rate", "market_cap"]]
         # P（2026-08-13 补市值）：流通市值 log——fundamental.market_cap 全 NULL 的替代，
         # 由新浪 outstanding_share × close 反推。市值是 A 股最强因子之一（小市值效应），
         # 此前因数据缺失无法中性化；log 平滑长尾。
@@ -572,6 +644,8 @@ def _add_valuation(df: pd.DataFrame,
         v = v.rename(columns={"pe_ttm": "f_pe_ttm", "pb_mrq": "f_pb_mrq",
                               "ps_ttm": "f_ps_ttm", "turnover_rate": "f_turnover"})
         v = v.drop(columns=["market_cap"])
+        if "f_ps_ttm" not in emit:
+            v = v.drop(columns=["f_ps_ttm"])
         parts.append(v)
     if not parts:
         return df
@@ -581,7 +655,7 @@ def _add_valuation(df: pd.DataFrame,
     # FeatureStage 未传 valuation_by_symbol 时走 init-NaN 分支生成无后缀列 → 训练/
     # 推理列名不一致，估值特征在生产全失效。merge 后统一用右表实际值列名（无后缀）。
     out = df.merge(val, on=["symbol", "date"], how="left", suffixes=("", "_val"))
-    for _c in ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm", "f_turnover", "f_market_cap_log"):
+    for _c in emit:
         _suff = f"{_c}_val"
         if _suff in out.columns:
             out[_c] = out[_suff]
@@ -592,8 +666,9 @@ def _add_valuation(df: pd.DataFrame,
     # as-of 安全（只用 <= 当日已公布的估值），覆盖率提升到接近日频。
     # market_cap/turnover 本身是日频（新浪接口），无需 ffill。
     out = out.sort_values(["symbol", "date"])
-    for _c in ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm"):
-        out[_c] = out.groupby("symbol")[_c].ffill()
+    for _c in _VALUATION_FFILL_COLS:
+        if _c in out.columns:
+            out[_c] = out.groupby("symbol")[_c].ffill()
     return out
 
 

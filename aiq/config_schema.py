@@ -70,6 +70,18 @@ class LgbParams(BaseModel):
 
 class MlConfig(BaseModel):
     label_h: int = 5
+    # 多周期标签集成（2026-10-23）：每个元素训一个独立模型，推理取各模型分数的
+    # **横截面 rank 平均**（复用 lgb_model.predict_ensemble）。长度=1 即现行单周期。
+    # 动机：h=20 单周期看不到短周期反转信息；多周期 rank 平均是降单周期噪声的
+    # 标准做法，且几乎不增加特征构建成本（特征只建一次）。
+    horizons: list[int] = [20]
+    # 标签口径开关（2026-10-23）：forward=现行"T+1 开盘入场、T+1+h 收盘出场"的
+    # 收益标签；triple_barrier=三屏障（先触止盈/止损者平仓，否则期末平仓）。
+    # 后者让标签与真实退出规则（止损 8%/12%、移动止盈 10%/15%）对齐——
+    # 现在模型在优化一个和风控不同的目标。A/B 通过后再切换。
+    label_mode: Literal["forward", "triple_barrier"] = "forward"
+    triple_barrier_up: float = 0.10    # 上轨（止盈）
+    triple_barrier_dn: float = 0.08    # 下轨（止损）
     min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正

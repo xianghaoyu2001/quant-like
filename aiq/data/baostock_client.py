@@ -13,7 +13,9 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-_lock = threading.Lock()
+# P（2026-10-23）：必须是 RLock —— `_query_df` 持锁后会调用 `_ensure_login()`，
+# 后者也要拿同一把锁；非重入 Lock 会在**首次查询**时自死锁（实测卡死 5 分钟无输出）。
+_lock = threading.RLock()
 _logged_in = False
 
 
@@ -32,22 +34,30 @@ def _ensure_login() -> None:
 
 
 def _bs_code(symbol: str) -> str:
-    """A 股代码 → baostock 格式（sh./sz.）。"""
+    """A 股代码 → baostock 格式（sh./sz.；**北交所不支持**，见 supports_symbol）。"""
     return ("sh." if symbol.startswith("6") else "sz.") + symbol
 
 
 def _query_df(fn, *args, **kwargs) -> pd.DataFrame:
-    _ensure_login()
-    import baostock as bs
-    rs = fn(*args, **kwargs)
-    fields = []
-    rows = []
-    while rs.error_code == "0" and rs.next():
-        if not fields:
-            fields = list(rs.fields)
-        rows.append(rs.get_row_data())
-    if rs.error_code != "0":
-        logger.warning("baostock 查询失败: %s", rs.error_msg)
+    """执行 baostock 查询并取全部行。
+
+    P（2026-10-23 A 审计）：baostock 的 ResultData 游标**不可并发** —— 同一 TCP
+    会话上两次 `rs.next()` 交错会让两个查询读到对方的行。原先 `_lock` 只保护
+    login，ThreadPoolExecutor 调用方（fetch_valuation）会静默串数据。这里把
+    "查询 + 取行"整段放进锁内；代价是查询串行化（实测单只 25 日窗口 ~0.2s）。
+    """
+    with _lock:
+        _ensure_login()
+        import baostock as bs  # noqa: F401  (确保已导入)
+        rs = fn(*args, **kwargs)
+        fields = []
+        rows = []
+        while rs.error_code == "0" and rs.next():
+            if not fields:
+                fields = list(rs.fields)
+            rows.append(rs.get_row_data())
+        if rs.error_code != "0":
+            logger.warning("baostock 查询失败: %s", rs.error_msg)
     if not rows:
         return pd.DataFrame()
     return pd.DataFrame(rows, columns=fields)
@@ -77,14 +87,32 @@ def fetch_daily(symbol: str, start: str, end: str) -> pd.DataFrame:
     return df[["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount"]]
 
 
+def supports_symbol(symbol: str) -> bool:
+    """baostock 只覆盖 sh./sz. 两市 —— **不含北交所**（920/83x/87x/430）。
+
+    实测：`bs.query_history_k_data_plus("bj.920000", ...)` 返回
+    `error_code=10004011 股票代码未标识sh或sz`。调用方需显式跳过并计数，
+    否则会把"查不到"误当成"该股无估值"。
+    """
+    return not str(symbol).startswith(("4", "8", "920"))
+
+
 def fetch_valuation(symbol: str, start: str, end: str) -> pd.DataFrame:
-    """逐日估值（peTTM/pbMRQ/psTTM/换手率）——填补 fundamental 里 pe/pb 全 NULL 的缺口。
+    """逐日估值（peTTM/pbMRQ/psTTM/换手率）—— 填补 daily_valuation 的缺口。
 
     返回列：symbol/trade_date/pe_ttm/pb_mrq/ps_ttm/turnover_rate。
-    注意：baostock 无历史市值字段；市值由调用方用换手率+成交额反推或忽略。
-    逐日估值按 trade_date 对齐（与 fundamental 按 announce_date 对齐的季度财务
-    语义不同，需单独存储，不能塞进 fundamental 表——见 daily_valuation 表）。
+    - 估值比率与复权无关，用 adjustflag=3（不复权价格口径）取数；
+    - `turn` 单位是**百分数**（0.34 = 0.34%），与东财 f8 / 新浪 turnover 同口径；
+    - 停牌日的 `turn` 为空串 → NaN（pe/pb/ps 由 baostock 保留停牌前值，与库内
+      其它源行为一致）；
+    - 亏损股的 peTTM 为**负数**（实测 301001 = -165.8）——这是有效信息，保留，
+      不做 0/负值截断；
+    - baostock 无历史市值字段，`market_cap` 由其它源（东财快照/新浪股本）负责。
+    北交所代码不支持（见 `supports_symbol`），返回空 DataFrame。
     """
+    if not supports_symbol(symbol):
+        logger.info("baostock 不支持北交所代码 %s（跳过估值）", symbol)
+        return pd.DataFrame()
     import baostock as bs
     code = _bs_code(symbol)
     df = _query_df(bs.query_history_k_data_plus,
@@ -100,9 +128,12 @@ def fetch_valuation(symbol: str, start: str, end: str) -> pd.DataFrame:
                             "turn": "turnover_rate"})
     df["symbol"] = symbol
     for col in ("pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate"):
+        # 空串（停牌 turn）/非数字 → NaN
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    # baostock 估值缺失用 0/NaN 表示，统一为 NaN
-    df = df.replace(0.0, pd.NA)
+        # baostock 用 0 表示"该指标不适用"（如无营收的壳公司 psTTM=0）→ 视为缺失。
+        # P（2026-10-23）：原实现 `df.replace(0.0, pd.NA)` 会把 pd.NA 灌进 float 列，
+        # pandas 2+/3 下整列退化为 object 且 sum/mean 直接炸；改为逐列 mask。
+        df[col] = df[col].where(df[col] != 0.0, other=float("nan"))
     return df[["symbol", "trade_date", "pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate"]]
 
 

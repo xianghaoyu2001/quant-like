@@ -26,7 +26,7 @@ from aiq.signals.risk_rules import (apply_risk_rules, check_industry_drift,
                                     enforce_portfolio_caps,
                                     enforce_topk_industry_cap,
                                     holdings_rebalance_sell, rebalance_due)
-from aiq.pipeline.stages._shared import CycleContext, Stage
+from aiq.pipeline.stages._shared import CycleContext, Stage, ctx_profile
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,7 @@ class AggregateStage(Stage):
         # P（2026-10-22 板块双轨）：持仓按轨过滤——子上下文的 universe/predictions
         # 已只含本轨股票，持仓也必须同口径，否则另一轨的持仓会把候选全降级成
         # "已持仓不加仓"（旧 `max_star_frac` 时代的隐性互相干扰）。
-        holdings_set = profile_holdings(ctx.store, ctx.profile)
+        holdings_set = profile_holdings(ctx.store, ctx_profile(ctx))
         ctx.holdings = holdings_set
         ctx.recs, ctx.regime = build_decision_chain(
             ctx.cfg, ctx.predictions, ctx.features, ctx.news_scores,
@@ -83,7 +83,7 @@ class AggregateStage(Stage):
         except Exception:  # noqa: BLE001
             ind_map = None
         if rules_cfg.get("enabled", True):
-            meta = _holdings_meta(ctx.store, ctx.snapshot, ctx.profile)
+            meta = _holdings_meta(ctx.store, ctx.snapshot, ctx_profile(ctx))
             bars_lookup = {}
             if ctx.view is not None:
                 try:
@@ -150,7 +150,7 @@ class AggregateStage(Stage):
                       r["final_score"], r["action"], r.get("confidence"),
                       int(bool(r.get("is_candidate"))), r.get("raw_score"),
                       "；".join(str(x) for x in (r.get("reasons") or []))[:500] or None,
-                      ctx.profile)
+                      ctx_profile(ctx))
                      for r in recs])
             else:
                 ctx.store.executemany(
@@ -211,7 +211,7 @@ class AggregateStage(Stage):
                     "VALUES(?,?,?,?,?,?,?,?,0,?)",
                     (cycle_id, now_iso, r["symbol"], r["action"], price, tq,
                      r.get("confidence"),
-                     json.dumps(r.get("reasons", []), ensure_ascii=False), ctx.profile))
+                     json.dumps(r.get("reasons", []), ensure_ascii=False), ctx_profile(ctx)))
             else:
                 ctx.store.execute(
                     "INSERT INTO recommendation(cycle_id, ts, symbol, action, ref_price, target_qty, "

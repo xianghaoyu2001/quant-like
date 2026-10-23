@@ -1,0 +1,20 @@
+paths:
+  data_dir: E:/ai-quant/research/_audit_F/fixture
+  db_file: fx.db
+paper:
+  initial_capital: 1000000.0
+profiles:
+  star:
+    enabled: true
+    label: 科创板
+    boards: ["688", "689"]
+    account_name: 模拟盘-科创
+    initial_capital: 300000.0
+    risk_rules: {max_positions: 4, stop_loss_pct: 0.12, trailing_stop_pct: 0.15}
+  main:
+    enabled: true
+    label: 普通A股
+    boards: ["600", "601", "603", "605", "000", "001", "002", "003", "300", "301"]
+    account_name: 模拟盘-主板
+    initial_capital: 700000.0
+    risk_rules: {max_positions: 8, stop_loss_pct: 0.08, trailing_stop_pct: 0.10}

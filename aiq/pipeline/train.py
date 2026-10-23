@@ -208,7 +208,11 @@ def _quality_gate(metrics: dict, cfg: dict) -> str | None:
 
 def run_training(cfg: dict | None = None, start: str | None = None,
                  end: str | None = None, profile: str | None = None,
-                 boards: list[str] | None = None) -> str:
+                 boards: list[str] | None = None,
+                 horizon: int | None = None,
+                 base_version: str | None = None,
+                 version_suffix: str | None = None,
+                 collect: dict | None = None) -> str:
     """执行训练，返回 model_version。
 
     P0-6（2026-10-22，分轨模型注册）：
@@ -217,15 +221,61 @@ def run_training(cfg: dict | None = None, start: str | None = None,
       创建，import 会造成循环依赖/启动顺序耦合）。
     - `boards`：股票池前缀过滤（`symbol[:3] in boards`，如 ["688","689"] 训科创板
       轨）。非空时训练股票池只保留这些板块前缀。
+
+    多周期标签集成（2026-10-23，任务 A）新增四个参数，全部有默认值 → 旧调用
+    方（cli.py / scheduler/jobs.py）行为逐字节不变：
+    - `horizon`：覆盖 `cfg["ml"]["label_h"]` 作为本次训练的标签周期 h。用于让
+      同一个 `cfg` 依次训出 h=5/10/20 三个模型；缺省 None = 用配置值。
+    - `base_version`：复用同一个基础版本号（多周期三个模型共享一个时间戳前缀，
+      注册为 `<base>_h5/_h10/_h20`）；缺省 None = 每次新生成。
+    - `version_suffix`：追加在版本号尾部（如 "_h5"）。
+    - `collect`：可选字典，训练成功后写入该周期在 **held-out test 段**上的打分
+      （`{version: {horizon, test, target, metrics}}`），供 multi_horizon 组合
+      评估用。缺省 None = 不收集、零额外开销。
     """
     from aiq.common.task_lock import exclusive
-    return _run_training_impl(cfg, start, end, profile, boards)
+    return _run_training_impl(cfg, start=start, end=end, profile=profile,
+                              boards=boards, horizon=horizon,
+                              base_version=base_version,
+                              version_suffix=version_suffix, collect=collect)
+
+
+def _collect_test_predictions(collect: dict, version: str, art: ModelArtifact,
+                              test_df: pd.DataFrame, h: int,
+                              target_col: str) -> None:
+    """把 held-out test 段的打分收集进 `collect`（多周期组合评估用）。
+
+    为什么**重新 predict** 而不是向 lgb_model.train 要内部数组：① 不改
+    lgb_model 的私有返回结构；② 拿到的是**已落盘的部署模型**的分数（含多 seed
+    平均、blend、校准），组合评估与线上推理口径完全一致。代价是 test 段多一次
+    前向（test ≈ 15% 交易日），可忽略。
+    """
+    try:
+        scores = lgb_model.predict(art.path, test_df)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("多周期：%s 的 test 段重打分失败（该周期不参与组合评估）: %s",
+                       version, e)
+        return
+    frame = test_df[["symbol", "date"]].reset_index(drop=True).copy()
+    frame["date"] = frame["date"].astype(str)
+    frame["symbol"] = frame["symbol"].astype(str)
+    frame["score"] = pd.to_numeric(
+        pd.Series(np.asarray(scores)), errors="coerce").to_numpy()
+    tgt = (pd.to_numeric(test_df[target_col], errors="coerce").to_numpy()
+           if target_col in test_df.columns else None)
+    collect[version] = {"version": version, "horizon": int(h),
+                        "test": frame, "target": tgt,
+                        "metrics": dict(art.metrics or {})}
 
 
 @exclusive("train")
 def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                        profile: str | None = None,
-                       boards: list[str] | None = None) -> str:
+                       boards: list[str] | None = None,
+                       horizon: int | None = None,
+                       base_version: str | None = None,
+                       version_suffix: str | None = None,
+                       collect: dict | None = None) -> str:
     """执行训练，返回 model_version。"""
     from aiq.pipeline.progress import write_progress as _wp
     cfg = cfg or load_config()
@@ -511,7 +561,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # 新口径：valid 只做早停/树数选择/校准（"选择集"）；test 段不参与任何训练、
     # 早停、校准，只在训练结束后预测一次，写 ic_test/icir_test/test_days。
     # 比例 70/15/15（5 年窗口 ≈ valid/test 各 ~9 个月），边界各 purge h 日。
-    h = cfg["ml"]["label_h"]
+    # 多周期（2026-10-23）：h 由调用方 `horizon` 覆盖——每个 h 走**完整**的一套
+    # 切分/训练/注册（标签、purge 边界、test 段起止都随 h 变），不做跨 h 共享。
+    _cfg_h = int(cfg["ml"]["label_h"])
+    h = int(horizon or _cfg_h)
+    if h != _cfg_h:
+        logger.info("多周期训练：h=%d（覆盖配置 ml.label_h=%d）", h, _cfg_h)
     dates = sorted(labeled["date"].unique())
     _n_dates = len(dates)
     _cut1 = max(int(_n_dates * 0.70), 1)
@@ -558,7 +613,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # P0-6（2026-10-22）：分轨模型版本号后缀 `_<profile>`（如 lgb_20261023_star）。
     # profile 只用于注册标记，**不 import aiq.profiles**（该模块由另一任务创建，
     # 避免循环依赖/启动顺序耦合）。
-    model_version = registry.gen_model_version(profile)
+    # 多周期（2026-10-23）：base_version 让 h=5/10/20 共享同一时间戳前缀，
+    # version_suffix 追加 "_h5" 之类 → 三个模型在 DB/文件名上互为兄弟，可人读检索。
+    model_version = base_version or registry.gen_model_version(profile)
+    if version_suffix:
+        model_version = f"{model_version}{version_suffix}"
     model_dir = Path(cfg["paths"]["data_dir"]) / "models"
 
     # Purged 时序 walk-forward 评估（不落盘；结果附加到注册 metrics，P1-6）
@@ -641,6 +700,20 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         metrics_json.setdefault("fit_labels", fit_labels_final)
         metrics_json.setdefault("label_col", _auc_label_col)
         metrics_json["label_industry_neutral"] = bool(_label_ind_neutral)
+        # 多周期（2026-10-23）：horizon = 本模型学的前向周期；horizons = 本次配置
+        # 的完整周期集合。推理侧 multi_horizon.latest_horizon_models 就是靠
+        # metrics.label_h / horizon 把模型归到各自周期的（DB 层可判定，不解析文件名）。
+        metrics_json.setdefault("horizon", h)
+        _hs_cfg = []
+        for _x in (cfg.get("ml", {}).get("horizons") or []):
+            try:
+                _v = int(_x)
+            except (TypeError, ValueError):
+                continue
+            if _v > 0 and _v not in _hs_cfg:
+                _hs_cfg.append(_v)
+        if _hs_cfg:
+            metrics_json.setdefault("horizons", sorted(_hs_cfg))
         if cv_report:
             metrics_json["cv"] = cv_report
         store.register_model({
@@ -752,7 +825,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 del full_df
             else:
                 logger.warning("模型 %s 无 best_iteration，跳过回灌（注册选择模型）", version)
-        _register(version, art, regime)
+        _ok = _register(version, art, regime)
+        # 多周期（2026-10-23）：把本周期在 held-out test 段上的打分交给调用方，
+        # 供 multi_horizon 做"各周期分数 rank 平均 → 组合 ic_test"的验收评估。
+        # 只在真的注册成功时收集（被质量门拒的周期不该进组合）。
+        if collect is not None and _ok and tst is not None and not tst.empty:
+            _collect_test_predictions(collect, version, art, tst, h, _target_col)
 
     # 1) 全量单模型（保底；neutral 推理用）。用完整 train_df/valid_df，含 f_mkt_regime。
     _train_register(train_df, valid_df, test_df, model_version, None)

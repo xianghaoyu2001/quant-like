@@ -25,26 +25,72 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 
 
-def dropna_cols(df: pd.DataFrame) -> list[str]:
-    """按样本量>阈值筛选特征列（避免全空列）。
+# ---------------------------------------------------------------------------
+# 覆盖率门槛：按"缺失语义"分三档（P0，2026-10-23 审计 B 修复）
+# ---------------------------------------------------------------------------
+# 旧实现只有两条判断：前缀 ("f_zt_", "f_lhb_") → 0.05%，f_cu_mom_ → 5%，
+# 其余 50%。三处缺陷：
+#   ① `f_is_zt` 的名字以 `f_is_` 开头 → 两条低门槛分支都匹配不到 → 走 50%
+#      门槛 → 覆盖率 0.06% 的事件列永世不入模（且拿不到 fill=0）；
+#   ② `f_cu_mom_*` 的门槛 5% 与"设计上只覆盖有色系"自相矛盾——生产实测
+#      主板轨行覆盖 1.87%、科创轨 0.29%（科创只有 1 只有色成分股）→ 恒被剔除，
+#      该族自 2026-08-24 上线起从未进入任何模型；
+#   ③ 门槛只按前缀字面量判断，新增同类列必然重犯 ①。
+# 现改为"显式语义集合 + 每档独立阈值"，并抽成 is_event_col/is_design_sparse_col
+# 供 `dropna_cols` 与 `fillers` 共用（fillers 侧原本也要靠前缀判断，同样漏了
+# `f_is_zt`）。
+#
+# 阈值依据（生产实测，2026-10-23，train_df 口径 = 前 80% 减去 purge）：
+#   f_lhb_*           主板 0.499% / 科创 0.205%  → 0.05% 门槛下已稳定通过
+#   f_is_zt / f_zt_*  主板 0.063% / 科创 0.010%  → 见 dropna_cols 文档（数据史问题）
+#   f_cu_mom_*        主板 2.87% / 科创 0.29%    → 门槛必须 ≤0.29%，取 0.1%
+_EVENT_COV_MIN = 0.0005          # 事件列：缺失 = 无事件（fill 0）
+_DESIGN_SPARSE_COV_MIN = 0.001   # 设计性稀疏：只覆盖特定行业（fill = 训练均值）
+_DEFAULT_COV_MIN = 0.5           # 常规列：缺失 = 无观测（fill = 训练均值）
 
-    情绪事件类列（f_zt_*/f_lhb_*，覆盖率天然低——龙虎榜每天仅 ~30 只/全市场，
-    历史 624 天约 0.35%）放宽到 0.05%：缺失=无事件（fill 0），
-    否则这些列永远进不了模型。
+# 事件列前缀（缺失语义 = 该日没有这个事件）
+_EVENT_COL_PREFIXES: tuple[str, ...] = ("f_zt_", "f_lhb_")
+# 语义同属事件列、但名字不在上面的前缀里——显式列出，避免再靠"碰巧前缀一致"
+_EVENT_COLS_EXTRA: frozenset[str] = frozenset({"f_is_zt"})
+# 设计性稀疏列前缀（值只在特定行业存在，不是数据缺失）
+_DESIGN_SPARSE_PREFIXES: tuple[str, ...] = ("f_cu_mom_",)
+
+
+def is_event_col(name: str) -> bool:
+    """是否"缺失 = 无事件"类特征（低覆盖门槛 + fill 0）。"""
+    return name.startswith(_EVENT_COL_PREFIXES) or name in _EVENT_COLS_EXTRA
+
+
+def is_design_sparse_col(name: str) -> bool:
+    """是否"设计上只覆盖部分标的"类特征（低覆盖门槛，fill 用训练均值）。"""
+    return name.startswith(_DESIGN_SPARSE_PREFIXES)
+
+
+def coverage_gate(name: str) -> float:
+    """该列进入模型所需的最低非空覆盖率（供 dropna_cols 与测试共用）。"""
+    if is_event_col(name):
+        return _EVENT_COV_MIN
+    if is_design_sparse_col(name):
+        return _DESIGN_SPARSE_COV_MIN
+    return _DEFAULT_COV_MIN
+
+
+def dropna_cols(df: pd.DataFrame) -> list[str]:
+    """按覆盖率门槛筛选特征列（避免全空列 / 单点哑变量）。
+
+    三档门槛见模块级常量：事件列 0.05%（缺失=无事件）、设计性稀疏 0.1%
+    （只覆盖特定行业）、常规 50%。分档语义与 fill 策略必须一致——事件列
+    缺失填 0（缩放空间），其它列填训练均值。
+
+    已知数据史限制（不是门槛问题，调门槛解决不了）：`limit_up_pool` 只有
+    2026-07-20 起的 47 个交易日，而 `train_df` 是训练窗口**前 80%** 段
+    （当前 ≈ 2021-09 ~ 2025-08）→ 涨停族在该段**零行**、覆盖率恒 0。
+    因此本次前缀修复只保证"门槛判定正确 + fill 语义正确"，该族要真正入模
+    还需涨停池历史回填（数据层，另有人负责）。
     """
-    cols = feature_columns(df)
     keep = []
-    for c in cols:
-        cov = df[c].notna().mean()
-        if c.startswith(("f_zt_", "f_lhb_")):
-            if cov >= 0.0005:
-                keep.append(c)
-        elif c.startswith("f_cu_mom_"):
-            # P（2026-08-25）：铜动量仅广播有色系（覆盖率 ~10% 是设计使然
-            # 而非数据缺失）——低门槛保留，同事件列惯例
-            if cov >= 0.05:
-                keep.append(c)
-        elif cov >= 0.5:
+    for c in feature_columns(df):
+        if df[c].notna().mean() >= coverage_gate(c):
             keep.append(c)
     return keep
 
@@ -348,11 +394,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         median_group_meta = {**median_group_meta,
                              "valid_fallback_share": _meta_va["fallback_share"]}
 
-    # 情绪事件类列缺失=无事件：fill 0（与 dropna_cols 的 1% 阈值配套）
+    # 事件类列缺失=无事件：fill 0（缩放空间）；与 dropna_cols 的 _EVENT_COV_MIN
+    # 配套。判断走 is_event_col()——旧实现直接写前缀元组，漏了 f_is_zt（P0，
+    # 2026-10-23 审计 B），导致它即使入模也会被填成"涨停"对应的缩放值。
     fillers = {}
     for c in cols:
         if train_x[c].isna().any():
-            if c.startswith(("f_zt_", "f_lhb_")):
+            if is_event_col(c):
                 fillers[c] = 0.0
             else:
                 fillers[c] = float(train_x[c].mean())
