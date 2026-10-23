@@ -36,9 +36,19 @@ def main() -> int:
           f"label_mode={ml.get('label_mode')}  n_seeds={ml.get('n_seeds')}  "
           f"feature_workers={ml.get('feature_workers')}", flush=True)
 
+    # ⚠️ **必须显式传 boards**：`run_training` 的 boards 为空时不按板块过滤
+    # （train.py:363 `symbols_track = list(symbols_all)`），即 profile 只影响
+    # 注册表标签、不影响样本！2026-10-24 实盘踩到：只传 profile='star' 导致
+    # 用全部 5,509 只训练却注册成科创模型（日志: 训练 3,438,708 行 而科创应 686,625）。
+    boards = None
+    if a.profile:
+        from aiq.profiles import profile_spec
+        boards = [str(b) for b in (profile_spec(cfg, a.profile).get("boards") or [])] or None
+    print(f"[retrain] boards={boards}")
+
     t0 = time.time()
     try:
-        ver = run_training(cfg, profile=a.profile)
+        ver = run_training(cfg, profile=a.profile, boards=boards)
     except Exception as e:  # noqa: BLE001
         print(f"[retrain] ✗ 训练异常: {type(e).__name__}: {e}", flush=True)
         traceback.print_exc()
