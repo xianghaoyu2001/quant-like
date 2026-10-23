@@ -441,10 +441,18 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
         if _ok:
             syms = [r["symbol"] for r in new_signals]
             ph = ",".join("?" * len(syms))
+            # P0（2026-10-23）：push_channel 必须记录**真正送达**的通道。
+            # 旧实现硬编码 'weixin'——微信失败、邮件兜底成功时仍写 weixin，
+            # 导致事后排查（面板/审计/我自己）误判"邮件没在发"。真实通道从
+            # push_log 里取（push_with_fallback 会为每条通道各写一行 status）。
+            _ch_rows = store.query(
+                "SELECT channel FROM push_log WHERE title=? AND status='ok' "
+                "ORDER BY id DESC LIMIT 1", (title,))
+            _channel = _ch_rows[0]["channel"] if _ch_rows else "unknown"
             store.execute(
-                f"UPDATE recommendation SET pushed_flag=1, push_channel='weixin' "
+                f"UPDATE recommendation SET pushed_flag=1, push_channel=? "
                 f"WHERE cycle_id=? AND symbol IN ({ph})",
-                (cycle_id, *syms))
+                (_channel, cycle_id, *syms))
         # P2 多通道：配置 push.webhook_url 时同步推送（钉钉/企业微信/Server酱）
         try:
             from aiq.notify.webhook import push_webhook
