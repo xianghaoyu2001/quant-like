@@ -302,14 +302,126 @@ def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
+                          parts: int = 5, lookback_days: int = 12,
+                          delay_s: float = 0.0, symbols: list[str] | None = None,
+                          data_version: str | None = None,
+                          source: str = "baostock_qfq") -> dict:
+    """把日线**逐步收敛到前复权**：每天用 baostock 前复权重写 1/parts 市场。
+
+    为什么需要（A 审计 P0-2）：2026-08-07 东财封锁后，日更主力源变成新浪直连
+    `sina_raw`（**不复权**）——每天约 5,520 行不复权价，与 ≤08-06 的前复权价混在
+    同一条 close 序列里。实测两版同 (symbol,date) 收盘价比值 **15% ≠ 1、最大 1.023**：
+    这是 1~2.3% 的"水平漂移"，`|日收益|>21%` 指标**看不到**它（09-30 当天仅 1 行），
+    但它把跨 2026-09-30 的多日收益/均线/分位特征整体平移。
+
+    做法与资金流轮转同构（已验证）：
+    - 每天只碰 1/parts（约 1,107 只，实测 baostock 12 日窗口 ~0.24 s/只 ≈ **4.4 分钟**）；
+    - 每批回补 `lookback_days` 个自然日（≥8 个交易日）→ 5 天后"过去 5 个交易日的所有
+      股票"都已是前复权，之后每天新行也会在下一次轮转被覆盖；
+    - 写入 source=`baostock_qfq`；配合 `upsert_bars` 的「调整版优先」闸门，
+      **一旦某行变成前复权，之后再来的 `sina_raw` 就覆盖不了它**；
+    - 游标存 `app_state['bars_rotate_idx']`（跨进程、崩溃可续），失败只记日志并继续。
+
+    不可覆盖的例外：**北交所 331 只**（430/83x/87x/920）—— baostock 只接受 sh./sz.，
+    腾讯对 bj 代码也返回空（2026-10-23 实测），东财封锁 → 当前网络下没有可用的前复权源，
+    只能继续留 `sina_raw`。这些代码显式跳过并计数，不静默。北交所不在 `universe.boards`，
+    属休眠数据。
+
+    返回统计 dict（part/symbols/rows/failed/skipped_unsupported）。
+    """
+    from aiq.common.timezone import now as tz_now
+    from aiq.data.baostock_client import fetch_daily as _bs_daily
+    from aiq.data.baostock_client import supports_symbol
+
+    dv = data_version or _current_data_version()
+    stats = {"parts": parts, "part": None, "symbols": 0, "rows": 0, "failed": 0,
+             "skipped_unsupported": 0, "source": source}
+    if symbols is None:
+        symbols = [r["symbol"] for r in store.query(
+            "SELECT symbol FROM instrument WHERE status='active' "
+            "AND symbol != '000300' ORDER BY symbol")]
+    if not symbols:
+        return stats
+    supported = [s for s in symbols if supports_symbol(s)]
+    stats["skipped_unsupported"] = len(symbols) - len(supported)
+    if not supported:
+        return stats
+    cur = store.query_one("SELECT v FROM app_state WHERE k='bars_rotate_idx'") or {}
+    try:
+        idx = int(cur.get("v") or 0) % parts
+    except (TypeError, ValueError):
+        idx = 0
+    base, rem = divmod(len(supported), parts)
+    lo = idx * base + min(idx, rem)
+    hi = lo + base + (1 if idx < rem else 0)
+    batch = supported[lo:hi]
+    stats["part"], stats["symbols"] = idx, len(batch)
+    start = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    try:
+        st_symbols = {str(r["symbol"]) for r in store.query(
+            "SELECT symbol FROM instrument WHERE is_st=1")}
+    except Exception:  # noqa: BLE001
+        st_symbols = set()
+
+    for i, sym in enumerate(batch):
+        try:
+            df = _bs_daily(sym, start, today)
+            if df is None or df.empty:
+                stats["failed"] += 1
+                continue
+            _first = str(df["trade_date"].min())[:10]
+            _row = store.query_one(
+                "SELECT close FROM daily_bar WHERE symbol=? AND data_version=? "
+                "AND trade_date<? ORDER BY trade_date DESC LIMIT 1", (sym, dv, _first))
+            prev_close = {sym: (float(_row["close"]) if _row and _row["close"] else None)}
+            rows = _normalize_bars(df, prev_close=prev_close, st_symbols=st_symbols)
+            if rows is None or rows.empty:
+                stats["failed"] += 1
+                continue
+            store.upsert_bars(rows.to_dict("records"), dv, source=source)
+            stats["rows"] += len(rows)
+        except Exception as e:  # noqa: BLE001
+            stats["failed"] += 1
+            if stats["failed"] <= 3:
+                logger.warning("日线前复权轮转失败 %s: %s", sym, str(e)[:80])
+        if delay_s:
+            import time as _time
+            _time.sleep(delay_s)
+        if (i + 1) % 300 == 0:
+            logger.info("日线前复权轮转进度 %d/%d（已写 %d 行）",
+                        i + 1, len(batch), stats["rows"])
+
+    store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('bars_rotate_idx', ?)",
+                  (str((idx + 1) % parts),))
+    store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('bars_rotate_at', ?)",
+                  (f"{tz_now().isoformat()}|part={idx}|rows={stats['rows']}|src={source}",))
+    logger.info("日线前复权轮转完成：第 %d/%d 批 %d 只（跳过北交所 %d 只），写入 %d 行，"
+                "失败 %d 只（窗口 %s~%s，source=%s）",
+                idx + 1, parts, len(batch), stats["skipped_unsupported"],
+                stats["rows"], stats["failed"], start, today, source)
+    return stats
+
+
+def _current_data_version() -> str:
+    """当前生效 data_version（延迟 import，避免 data 层反向依赖 ml 层的模块级耦合）。"""
+    from aiq.ml import registry
+    return registry.current_data_version()
+
+
 def update_daily_bars(store: SqliteStore, provider: DataProvider,
                       symbols: list[str], data_version: str,
-                      lookback_days: int = 1830, workers: int = 3) -> int:
-    """增量补齐日线（线程池并发）。返回更新条数。
+                      lookback_days: int = 1830, workers: int = 3,
+                      rotate_qfq: bool = True) -> int:
+    """增量补齐日线（线程池并发）+ 每日 1/5 市场的前复权收敛轮转。返回更新条数。
 
     P（2026-08-26 限流治理）：默认并发 8→3——实测 8 线程 + 四级降级放大
     触发新浪/腾讯全链路反爬（HTTP 456/501），配合 provider._http_throttle
     全局节流闸将有效请求速率压到站点风控阈值之下。
+
+    P（2026-10-23 A 审计 P0-2）：增量缓存补完后追加
+    `rotate_daily_bars_qfq()`（每天 1/5 市场、12 日窗口），把 `sina_raw`（不复权）
+    逐段替换成 `baostock_qfq`（前复权）；失败不阻塞日更。
     """
     from aiq.common.timezone import now as tz_now
     from aiq.common.calendar import is_trade_date
@@ -376,6 +488,15 @@ def update_daily_bars(store: SqliteStore, provider: DataProvider,
             if done % 200 == 0:
                 logger.info("日线更新进度 %d/%d", done, len(symbols))
     logger.info("日线更新完成: %d 只 / %d 条", len(symbols), total)
+    # 1b) 前复权收敛轮转（P0-2）：每天 1/5 市场，把 sina_raw 逐段换成 baostock_qfq。
+    # 放在增量之后：新日期的首行仍需由 provider 提供（baostock 当日可能滞后），
+    # 随后由轮转在 ≤12 天内换成前复权；配合 upsert_bars 闸门，换过之后 raw 再也写不进去。
+    if rotate_qfq:
+        try:
+            stats = rotate_daily_bars_qfq(store, end, data_version=data_version)
+            logger.info("日线前复权轮转：%s", stats)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("日线前复权轮转失败（不阻塞日更）: %s", e)
     return total
 
 

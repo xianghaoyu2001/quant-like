@@ -9,6 +9,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
+# ---------------------------------------------------------------------------
+# 数据源「价格基」分类（日线覆盖闸门用；**显式集合，不做字符串启发式**）
+# ---------------------------------------------------------------------------
+# 前复权（调整版）：eastmoney=akshare 东财 qfq；sina=akshare 新浪 qfq；
+# tencent=ifzq qfq；baostock/baostock_qfq=baostock adjustflag=2（前复权）。
+# 不复权（原始版）：sina_raw=quotes.sina.cn 直连，**无复权**（provider 里显式标注）。
+# 未登记的源（未来新增）→ 两类都不属于，只允许"同源更新"，即安全默认。
+ADJUSTED_SOURCES = frozenset({"eastmoney", "sina", "tencent", "baostock", "baostock_qfq"})
+RAW_SOURCES = frozenset({"sina_raw"})
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS instrument(
     symbol TEXT PRIMARY KEY,
@@ -462,10 +472,34 @@ class SqliteStore:
     # ---------- 日线 ----------
     def upsert_bars(self, rows: list[dict], data_version: str,
                     source: str = "eastmoney") -> None:
-        """写入日线。source 标记数据来源（P0-6）：不同源的已存在行不被覆盖
-        （如 baostock 回填不覆盖东财数据，只补缺失窗口）；同源行正常更新。"""
+        """写入日线。`source` 标记数据来源，「调整版优先」闸门决定能否覆盖已存在行。
+
+        **闸门规则（P0-2 修复，2026-10-23）**
+
+        原实现 `WHERE daily_bar.source = excluded.source` 让**任何**跨源写入都失败 ——
+        包括"用前复权覆盖不复权"。结果 2026-08-07 东财封锁后，新浪直连（不复权，
+        `sina_raw`）成了日更主力源并把自己写死：每天约 5,520 行不复权价，与 ≤08-06 的
+        前复权价混在同一条 close 序列里，且**永远无法被后来的前复权数据纠正**
+        （实测：跨源切换点承载了全库 66% 的 |日收益|>21% 跳变）。
+
+        新规则（三档、显式集合，不做字符串启发式）：
+
+        | 写入源类别 | 已存在行类别 | 是否覆盖 |
+        |---|---|---|
+        | 同源（source 相同） | 同源 | ✅ 正常更新（原语义） |
+        | 前复权 `ADJUSTED_SOURCES` | 不复权 `RAW_SOURCES` | ✅ **本次修复的核心** |
+        | 前复权 | 前复权（不同源） | ❌ 拦住 —— 不同源的复权基准日不同，
+        |            |              |    互相覆盖会在序列里制造新的假跳变 |
+        | 不复权 | 前复权 | ❌ 拦住（不可用劣质口径降级覆盖） |
+        | 不复权 | 不复权（不同源） | ❌ 拦住（原语义：不复权源之间不互相覆盖） |
+        | 任何 | 行不存在 | ✅ INSERT（补缺失窗口，不变） |
+
+        `limit_up`/`limit_down` 的 COALESCE（未知不得覆盖已知）保持不变。
+        """
         if not rows:
             return
+        adjusted = ",".join(f"'{s}'" for s in sorted(ADJUSTED_SOURCES))
+        raw = ",".join(f"'{s}'" for s in sorted(RAW_SOURCES))
         sql = (
             "INSERT INTO daily_bar(symbol, trade_date, open, high, low, close, "
             "volume, amount, limit_up, limit_down, suspended, data_version, source) "
@@ -477,8 +511,11 @@ class SqliteStore:
             # （增量窗口首根 shift NaN 曾把最新交易日的参考价整体清成 NULL）
             "limit_up=COALESCE(excluded.limit_up, daily_bar.limit_up), "
             "limit_down=COALESCE(excluded.limit_down, daily_bar.limit_down), "
-            "suspended=excluded.suspended "
-            "WHERE daily_bar.source = excluded.source"
+            "suspended=excluded.suspended, "
+            # 覆盖后 source 必须跟着变成新源（否则闸门下次判断用的是旧标签）
+            "source=excluded.source "
+            "WHERE daily_bar.source = excluded.source "
+            f"   OR (excluded.source IN ({adjusted}) AND daily_bar.source IN ({raw}))"
         )
         self.executemany(sql, [
             (r["symbol"], r["trade_date"], r.get("open"), r.get("high"), r.get("low"),
