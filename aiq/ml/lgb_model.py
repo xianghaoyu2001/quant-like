@@ -745,9 +745,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             _lbl = (f"{fit_labels}→逐日截面中位数二值化"
                     f"（分组={'+'.join((_meta or {}).get('keys') or ['?'])}）")
         if _yv is not None and len(_yv) == len(pred_avg):
-            _m = np.isfinite(_yv)
+            # 必须同时屏蔽**预测分里的 NaN**：仅按标签过滤会让 roc_auc 收到
+            # 含 NaN 的 y_score 而抛 `ValueError: Input contains NaN`
+            # （2026-10-23 实测 main/rank_cont 因此整条训练失败）。
+            _pv = np.asarray(pred_avg, dtype=float)
+            _m = np.isfinite(_yv) & np.isfinite(_pv)
             if _m.sum() > 10 and len(np.unique(_yv[_m])) > 1:
-                metrics["auc_fit"] = float(roc_auc_score(_yv[_m], pred_avg[_m]))
+                metrics["auc_fit"] = float(roc_auc_score(_yv[_m], _pv[_m]))
                 metrics["auc_fit_label"] = _lbl
     except Exception as e:  # noqa: BLE001
         logger.warning("匹配标签 AUC 计算失败: %s", e)
