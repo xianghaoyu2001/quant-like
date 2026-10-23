@@ -479,6 +479,20 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 "命中" if Path(cache_file).exists() else "新建")
     if features.empty:
         raise RuntimeError("特征表为空")
+    # =====================================================================
+    # 额外因子（2026-10-23）：**缓存后置**增强，不改变缓存指纹
+    # =====================================================================
+    # 为什么不写进 features/pipeline.py：`feature_cache_path()` 的键含 pipeline.py
+    # 等源文件的 mtime，任何编辑都会让已建缓存（服务器上 ~1 小时）立刻作废。
+    # 放在这里可以由 `ml.extra_factors` 逐因子开关，在同一份缓存上做 A/B；
+    # 未配置时该函数**原样返回**（零成本、行为逐字节不变）。
+    _extra = (cfg.get("ml") or {}).get("extra_factors") or []
+    if _extra:
+        from aiq.features.extra_factors import add_extra_factors
+        _ncol_before = features.shape[1]
+        features = add_extra_factors(features, cfg, store)
+        logger.info("额外因子生效 %s：列数 %d → %d", _extra, _ncol_before,
+                    features.shape[1])
     # P0（2026-10-22，分轨训练缓存串味）：并集特征表只用于建缓存；**训练样本**
     # 在这里按轨过滤（含标签窗口外的行也一并裁掉），之后 make_labels/切分/训练
     # 全部只见本轨股票。

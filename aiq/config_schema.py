@@ -103,6 +103,15 @@ class MlConfig(BaseModel):
     # ⚠️ 仅在 `fit_labels=continuous` 下有意义：若仍用 binary_median，对秩再做
     #   中位数二值化等于只取符号，与 raw 二值化近乎等价（会在日志里告警）。
     label_transform: Literal["raw", "rank_pct"] = "raw"
+    # 缓存后置的额外因子（2026-10-23）：由 aiq/features/extra_factors.py 计算，
+    # **不改 features/pipeline.py**（那会让特征缓存指纹失效、已建缓存作废）。
+    # 空列表 = 关闭（默认，行为逐字节不变）。
+    # 现有可用因子：
+    #   float_ratio —— 流通市值/总市值（A 股"解禁压力"代理）。实测跨股票 0.736~0.997，
+    #                  与现有 107 列不共线（现有只有 f_market_cap_log 这个绝对水平）。
+    # 注意：dividend_yield / net_profit_yoy 两列在库里覆盖率 **0.00%**（空列），
+    #      不能靠现有数据补，需先抓取——不要把它们加进这里。
+    extra_factors: list[str] = []
     min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正
