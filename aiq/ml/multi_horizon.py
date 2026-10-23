@@ -308,6 +308,10 @@ def train_multi_horizon(cfg: dict | None = None, profile: str | None = None,
                                                "version": v}},
                 "note": "单周期（horizons 长度 < 2）：未做 rank 平均集成"}
 
+    # 版本号撞车保护需要 store 做存在性检查。注意：单周期分支里的 store 是在
+    # `try` 内定义的局部变量，多周期路径走不到 → 这里必须**单独打开**，
+    # 否则 UnboundLocalError（2026-10-23 由 test_train_multi_horizon 抓到）。
+    store = _open_store(cfg)
     base = registry.gen_model_version(profile, store=store)
     logger.info("多周期训练开始：h=%s 轨=%s（基础版本号 %s）", hs, profile or "-", base)
     collect: dict = {}
