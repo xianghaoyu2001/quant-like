@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# 服务器实验矩阵批量启动器（等缓存落盘 → 限并发投入）
+#
+# 设计要点
+# 1. **必须先有缓存**：第一个训练任务会把 features_*.pkl 写出来；在此之前并发启动
+#    会让 N 个进程同时构建缓存（各自吃 10GB+，且互相覆盖），是灾难。
+# 2. **限并发**：每个任务的峰值内存约 10~20GB（main 轨更大），并发数由参数控制，
+#    默认 6（6×20=120GB < 251GB）。
+# 3. **幂等**：已有 results/<track>__<name>.json 或 .pid 存活的任务自动跳过，
+#    因此可以反复跑这个脚本把漏掉的补上。
+#
+# 用法:
+#   bash scripts/server_grid_batch.sh [并发数] [只跑某轨 star|main]
+set -uo pipefail
+
+CONC="${1:-6}"
+ONLY="${2:-all}"
+ROOT="$HOME/ai-quant"
+OUT="$HOME/aiq-run"
+
+cd "$ROOT"
+
+# ---------- 1. 等缓存 ----------
+echo "[batch] 等待特征缓存落盘..."
+if ! bash scripts/server_wait_cache.sh 10800 1; then
+    echo "[batch] 缓存未就绪，退出（请先跑一个 base_bin 任务建缓存）"
+    exit 1
+fi
+echo "[batch] 缓存就绪，开始投放"
+
+# ---------- 2. 任务清单 ----------
+# 每个条目: track|name|threads|额外参数
+JOBS=()
+add() { JOBS+=("$1|$2|$3|$4"); }
+
+for T in star main; do
+    if [ "$ONLY" != "all" ] && [ "$ONLY" != "$T" ]; then continue; fi
+    # V1 生产基线：raw 目标 + 中位数二值化（现行）
+    add "$T" base_bin     8 ""
+    # V2 【A 方案】秩变换 + 连续回归（保留幅度、无肥尾）
+    add "$T" rank_cont    8 "--set ml.label_transform=rank_pct --set ml.fit_labels=continuous"
+    # V3 对照：连续回归但不做秩变换（区分"换损失"与"换目标"两个效应）
+    add "$T" raw_cont     8 "--set ml.fit_labels=continuous"
+    # V4 种子数 1（检验"3 seed 等权平均是否被小树成员稀释"）
+    add "$T" nseed1       8 "--set ml.n_seeds=1"
+    # V5 早停耐心 300→100（检验"耐心是否在选噪声"）
+    add "$T" es100        8 "--set ml.lgb_params.early_stopping_rounds=100"
+    # V6 三屏障标签（目标与真实退出规则对齐）
+    add "$T" tb           8 "--set ml.label_mode=triple_barrier"
+done
+
+# ---------- 3. 限并发投放 ----------
+running=0
+launched=0
+skipped=0
+for spec in "${JOBS[@]}"; do
+    IFS='|' read -r T N TH EXTRA <<< "$spec"
+    RES="$OUT/results/${T}__${N}.json"
+    PIDF="$OUT/${T}__${N}.pid"
+
+    if [ -f "$RES" ]; then
+        echo "  [skip] $T/$N 已有结果"; skipped=$((skipped+1)); continue
+    fi
+    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
+        echo "  [skip] $T/$N 已在运行 (pid $(cat "$PIDF"))"; skipped=$((skipped+1)); continue
+    fi
+
+    while [ "$running" -ge "$CONC" ]; do
+        sleep 20
+        running=$(pgrep -fc "server_grid.py --track" || true)
+        [ -z "$running" ] && running=0
+    done
+
+    echo "  [run ] $T/$N $EXTRA"
+    # shellcheck disable=SC2086
+    bash scripts/server_run.sh "$T" "$N" "$TH" $EXTRA
+    launched=$((launched+1))
+    sleep 25          # 错峰：避免同时读缓存造成 IO 尖峰
+    running=$(pgrep -fc "server_grid.py --track" || true)
+    [ -z "$running" ] && running=0
+done
+
+echo "[batch] 投放 $launched 个，跳过 $skipped 个"
+echo "[batch] 进度: ls $OUT/results/"
+ls -1 "$OUT/results/" 2>/dev/null | sed 's/^/  /'
