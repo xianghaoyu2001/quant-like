@@ -112,6 +112,20 @@ class MlConfig(BaseModel):
     # 注意：dividend_yield / net_profit_yoy 两列在库里覆盖率 **0.00%**（空列），
     #      不能靠现有数据补，需先抓取——不要把它们加进这里。
     extra_factors: list[str] = []
+    # 额外裁剪的特征（2026-10-23）：与 `drop_features` 分开，因为**轨级配置会覆盖**
+    # `ml.drop_features`（科创轨已配 [f_cu_mom_20, f_cu_mom_60]），而这里需要
+    # "在轨配置之上再裁几列"。两者在训练前合并生效，作用于**缓存之后**，
+    # 因此不改变缓存指纹、可对同一份缓存做 A/B。
+    #
+    # 2026-10-23 实测（109 列模型，逐日截面秩相关，|ρ|>0.9999 且比较 gain）：
+    #   轨内常数（零信息）：f_is_688（主板恒 0 / 科创恒 1）、科创轨 f_is_300（恒 0）
+    #                      —— 它们是"并集单模型"时代的板块哑变量，分轨后无意义
+    #   真重复：f_gap_1（≡f_gap，gain 0.00）、f_vol_skew（≡f_vol_change，0.08%）、
+    #           f_limit_streak（≡f_limit_up_flag，0.11%）
+    # 建议值（两轨通用）：
+    #   [f_is_688, f_is_300, f_gap_1, f_vol_skew, f_limit_streak]
+    # 在 SNR≈1% 的截面问题上，减少无信息维度比增加容量更重要。
+    drop_features_extra: list[str] = []
     # ===== 评估口径 / 部署口径分离（2026-10-23 第一性原理，最高优先级架构改动）=====
     #
     # 问题：`refit_excludes_test=True` 让**部署模型永远不看最近 15%（约 11 个月）**——

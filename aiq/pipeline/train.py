@@ -597,6 +597,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # "列存在才生效"自适应，推理 predict 按模型 cols 容错——无需配套改动。
     _drop = [c for c in (cfg.get("ml", {}).get("drop_features") or [])
              if c in labeled.columns]
+    # 2026-10-23：额外裁剪（轨配置之外再裁）。与 drop_features 分开是因为
+    # **轨级配置会覆盖 ml.drop_features**（科创轨已配 cu_mom 两列），而这里要的是
+    # "在轨配置之上再裁几列"。作用于缓存之后 → 不改缓存指纹，可同缓存 A/B。
+    _extra_drop = [c for c in (cfg.get("ml", {}).get("drop_features_extra") or [])
+                   if c in labeled.columns and c not in _drop]
+    if _extra_drop:
+        _drop = _drop + _extra_drop
+        logger.info("drop_features_extra 生效，额外剔除 %d 列: %s",
+                    len(_extra_drop), ",".join(_extra_drop))
     if _drop:
         labeled = labeled.drop(columns=_drop)
         logger.info("drop_features 生效，剔除 %d 列: %s", len(_drop), ",".join(_drop))

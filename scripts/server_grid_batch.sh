@@ -57,6 +57,12 @@ for T in star main; do
     #    walk_forward_median 的稳健性正依赖折数——2 折的"中位数"只是两个估计值
     #    的均值，噪声明显更大。这一变体检验"树数选择是否被 2 折劣化"。
     add "$T" cv4          8 "--set ml.cv_folds=4"
+    # V9 冗余维度裁剪（第一性原理：SNR≈1% 时减少噪声维度 > 增加容量）
+    #    实测 109 列里 5 列为"轨内常数或完全重复"：
+    #      f_is_688 / f_is_300（分轨后是常数）、f_gap_1（≡f_gap）、
+    #      f_vol_skew（≡f_vol_change）、f_limit_streak（≡f_limit_up_flag）
+    #    后置裁剪（缓存之后），不改缓存指纹。
+    add "$T" dedup        8 "--set ml.drop_features_extra=[f_is_688,f_is_300,f_gap_1,f_vol_skew,f_limit_streak]"
 done
 
 # ---------- 3. 限并发投放 ----------
