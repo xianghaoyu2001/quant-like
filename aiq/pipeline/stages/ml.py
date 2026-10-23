@@ -221,7 +221,8 @@ class MlStage(Stage):
               "score": float(sc), "rank": 0}
              for s, d, sc in zip(ctx.features["symbol"],
                                  ctx.features["date"], scores)],
-            model_version=ctx.model_version, ts=ctx.now.isoformat())
+            model_version=ctx.model_version, ts=ctx.now.isoformat(),
+            profile=ctx.profile)
         # P（2026-08-07 HuntPipeline #4）：top_ensured 接线——AgentStage 的
         # 深度池（完整 5 角色链）依赖 ctx.top_ensured 但此前从未赋值（恒空，
         # deep_dive_top_n 配置静默失效）。预测分 top-N 作为候选排序的近似

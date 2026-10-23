@@ -636,8 +636,28 @@ class SqliteStore:
             params.append(end)
         return self.query(sql, params)
 
-    def save_prediction(self, rows: list[dict], model_version: str, ts: str) -> None:
+    def save_prediction(self, rows: list[dict], model_version: str, ts: str,
+                        profile: str | None = None) -> None:
+        """落库预测分。
+
+        profile（2026-10-23 板块双轨）：非空且表有该列时一并写入，使 `prediction`
+        可按轨查询（否则只能靠 model_version 的 `_star`/`_main` 后缀推断）。
+        """
         if not rows:
+            return
+        _has_pf = False
+        if profile:
+            try:
+                _has_pf = any((r.get("name") if isinstance(r, dict) else r[1]) == "profile"
+                              for r in self.query('PRAGMA table_info("prediction")'))
+            except Exception:  # noqa: BLE001
+                _has_pf = False
+        if profile and _has_pf:
+            self.executemany(
+                "INSERT OR REPLACE INTO prediction(symbol, date, model_version, prob_buy, "
+                "score, rank, ts, profile) VALUES(?,?,?,?,?,?,?,?)",
+                [(r["symbol"], r["date"], model_version, r.get("prob_buy"), r.get("score"),
+                  r.get("rank"), ts, profile) for r in rows])
             return
         sql = ("INSERT OR REPLACE INTO prediction(symbol, date, model_version, prob_buy, "
                "score, rank, ts) VALUES(?,?,?,?,?,?,?)")

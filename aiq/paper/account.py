@@ -121,28 +121,47 @@ class PaperAccount:
         rows = []
         for p in self.broker.positions.values():
             meta = self._pos_meta.get(p.symbol, {})
-            rows.append({"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
-                         "avg_cost": p.avg_cost,
-                         # P：last_price 用最近一次 mark_to_market 的市价（原写 avg_cost，
-                         # 面板浮动盈亏恒为 0 且风控止损按成本误判）
-                         "last_price": (self._last_prices.get(p.symbol) or p.avg_cost),
-                         "realized_pnl": p.realized_pnl,
-                         "buy_date": meta.get("buy_date"),
-                         "peak_price": meta.get("peak_price")})
+            _row = {"symbol": p.symbol, "qty": p.qty, "available_qty": p.available_qty,
+                    "avg_cost": p.avg_cost,
+                    # P：last_price 用最近一次 mark_to_market 的市价（原写 avg_cost，
+                    # 面板浮动盈亏恒为 0 且风控止损按成本误判）
+                    "last_price": (self._last_prices.get(p.symbol) or p.avg_cost),
+                    "realized_pnl": p.realized_pnl,
+                    "buy_date": meta.get("buy_date"),
+                    "peak_price": meta.get("peak_price")}
+            if self._has_profile_col:
+                _row["profile"] = self.profile
+            rows.append(_row)
         with self.store.transaction():
-            self.store.execute("DELETE FROM paper_position")
-            if rows:
-                self.store.executemany(
-                    "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
-                    "realized_pnl, buy_date, peak_price) "
-                    "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
-                    ":realized_pnl,:buy_date,:peak_price)", rows)
+            # 双轨：DELETE/INSERT 都必须带 profile —— 否则一个轨的"全表重写"
+            # 会把另一个轨的持仓整个删掉（2026-10-23 生产实证：科创 2 只持仓
+            # 被主板的持久化抹掉）。
+            if self._has_profile_col:
+                self.store.execute("DELETE FROM paper_position WHERE profile=?",
+                                   (self.profile,))
+                if rows:
+                    self.store.executemany(
+                        "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, "
+                        "last_price, realized_pnl, buy_date, peak_price, profile) "
+                        "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
+                        ":realized_pnl,:buy_date,:peak_price,:profile)", rows)
+            else:
+                self.store.execute("DELETE FROM paper_position")
+                if rows:
+                    self.store.executemany(
+                        "INSERT INTO paper_position(symbol, qty, available_qty, avg_cost, last_price, "
+                        "realized_pnl, buy_date, peak_price) "
+                        "VALUES(:symbol,:qty,:available_qty,:avg_cost,:last_price,"
+                        ":realized_pnl,:buy_date,:peak_price)", rows)
 
     def _load_pos_meta(self) -> None:
         """持仓附加元信息（buy_date/peak_price）——风险规则（P0-4）需要。"""
         self._pos_meta: dict[str, dict] = {}
         try:
-            for r in self.store.query("SELECT symbol, buy_date, peak_price FROM paper_position"):
+            where, params = self._pos_where()
+            for r in self.store.query(
+                    f"SELECT symbol, buy_date, peak_price FROM paper_position {where}",
+                    params):
                 self._pos_meta[r["symbol"]] = {"buy_date": r.get("buy_date"),
                                                 "peak_price": r.get("peak_price")}
         except Exception:  # noqa: BLE001
@@ -161,22 +180,40 @@ class PaperAccount:
             self.broker.next_day()
             self._last_settle_date = d
             self.store.execute(
-                "INSERT OR REPLACE INTO app_state(k, v) VALUES('paper_last_settle', ?)", (d,))
+                "INSERT OR REPLACE INTO app_state(k, v) VALUES(?, ?)",
+                (self._state_key("paper_last_settle"), d))
             self._persist_positions()
 
     def _save_account(self, market_value: float) -> None:
-        self.store.execute(
-            "UPDATE paper_account SET cash=?, market_value=?, total_asset=?, updated_at=? WHERE id=1",
-            (self.broker.cash, market_value, self.broker.cash + market_value, now().isoformat()))
+        # 双轨：必须按 profile 更新——旧实现恒 WHERE id=1，导致主板账户把数字
+        # 写进科创板账户行（2026-10-23 生产实证：科创现金变成主板的 452,062）。
+        if self._has_profile_col:
+            self.store.execute(
+                "UPDATE paper_account SET cash=?, market_value=?, total_asset=?, updated_at=? "
+                "WHERE profile=?",
+                (self.broker.cash, market_value, self.broker.cash + market_value,
+                 now().isoformat(), self.profile))
+        else:
+            self.store.execute(
+                "UPDATE paper_account SET cash=?, market_value=?, total_asset=?, updated_at=? WHERE id=1",
+                (self.broker.cash, market_value, self.broker.cash + market_value,
+                 now().isoformat()))
 
     def record_trade(self, trade, cycle_id: str) -> None:
         # 事务：成交记录与持仓快照一致（P3-1，中途异常不回留下半成品）
         with self.store.transaction():
-            self.store.execute(
-                "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, realized_pnl, cycle_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (trade.ts, trade.symbol, trade.side, trade.price, trade.qty, trade.fee,
-                 trade.cash_after, trade.pnl, cycle_id))
+            if self._has_profile_col:
+                self.store.execute(
+                    "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
+                    "realized_pnl, cycle_id, profile) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (trade.ts, trade.symbol, trade.side, trade.price, trade.qty, trade.fee,
+                     trade.cash_after, trade.pnl, cycle_id, self.profile))
+            else:
+                self.store.execute(
+                    "INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, realized_pnl, cycle_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (trade.ts, trade.symbol, trade.side, trade.price, trade.qty, trade.fee,
+                     trade.cash_after, trade.pnl, cycle_id))
             if trade.side == "buy":
                 meta = self._pos_meta.setdefault(trade.symbol, {})
                 meta["buy_date"] = meta.get("buy_date") or str(trade.ts)[:10]
@@ -199,10 +236,17 @@ class PaperAccount:
         with self.store.transaction():  # P3-1：账户/持仓/权益历史一致
             self._save_account(mv)
             self._persist_positions()
-            self.store.execute(
-                "INSERT OR REPLACE INTO paper_equity(ts, cash, market_value, total_asset) "
-                "VALUES(?,?,?,?)",
-                (ts, self.broker.cash, mv, self.broker.cash + mv))
+            # 双轨：paper_equity 主键已迁移为 (ts, profile)，两轨同刻各写一行
+            if self._has_profile_col:
+                self.store.execute(
+                    "INSERT OR REPLACE INTO paper_equity(ts, cash, market_value, total_asset, profile) "
+                    "VALUES(?,?,?,?,?)",
+                    (ts, self.broker.cash, mv, self.broker.cash + mv, self.profile))
+            else:
+                self.store.execute(
+                    "INSERT OR REPLACE INTO paper_equity(ts, cash, market_value, total_asset) "
+                    "VALUES(?,?,?,?)",
+                    (ts, self.broker.cash, mv, self.broker.cash + mv))
         return PaperSnapshot(cash=self.broker.cash, market_value=mv,
                              total_asset=self.broker.cash + mv,
                              positions=[{"symbol": p.symbol, "qty": p.qty,
