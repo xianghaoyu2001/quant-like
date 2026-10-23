@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS fund_flow_daily(
     trade_date TEXT NOT NULL, symbol TEXT NOT NULL,
     main_net REAL, super_large_net REAL, large_net REAL,
     change_pct REAL, turnover_rate REAL, amount REAL,
+    source TEXT DEFAULT 'sina',
     PRIMARY KEY(trade_date, symbol)
 );
 CREATE TABLE IF NOT EXISTS limit_up_pool(
@@ -286,6 +287,20 @@ class SqliteStore:
                 try:
                     self._conn.execute(
                         "ALTER TABLE daily_valuation ADD COLUMN market_cap REAL")
+                except sqlite3.OperationalError:
+                    pass  # 表尚不存在或并发已加
+            # 兼容旧库：fund_flow_daily 补 source 列（口径来源标记：'sina'=新浪主力净额
+            # r0+r1 / 'ths'=同花顺总净额）。
+            # P（2026-10-23 A 审计 P1-3）：两个口径曾混写同一列 main_net 且无任何标记 ——
+            # 2026-09-14 日更切到同花顺后，super_large_net 覆盖率从 100% 掉到 0%，
+            # 跨期口径断裂只能靠翻代码猜。加列后写入方必须显式标注来源。
+            # DEFAULT 'sina'：截至 2026-10-23 全表已统一为新浪口径（见 A_fixes.md §5），
+            # `ADD COLUMN ... DEFAULT` 在 SQLite 里是纯元数据操作（630 万行也秒级，不重写行）。
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(fund_flow_daily)")}
+            if "source" not in cols:
+                try:
+                    self._conn.execute(
+                        "ALTER TABLE fund_flow_daily ADD COLUMN source TEXT DEFAULT 'sina'")
                 except sqlite3.OperationalError:
                     pass  # 表尚不存在或并发已加
             # ---- P0（2026-10-23 面板 team 反馈）板块双轨的库级迁移 ----

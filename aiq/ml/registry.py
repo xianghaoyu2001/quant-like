@@ -40,6 +40,26 @@ def gen_feature_version() -> str:
 
 
 def current_data_version() -> str:
+    """当前使用的日线数据版本（2026-10-23 起可切换）。
+
+    背景：`daily_bar` 历史上混装两种复权基（东财前复权 + 新浪不复权，2026-08 起
+    切换），实测 93% 的 |日收益|>50% 跳变落在源切换点。修复方式是重建一份**统一
+    前复权**的影子版本（`baostock`，adjustflag=2）写成 `data_version='v2'`，
+    验证通过后把这里切到 v2 —— 旧 v1 原样保留，可随时切回。
+
+    优先级：环境变量 `AIQ_DATA_VERSION` > 配置 `paths.data_version` > 常量默认。
+    """
+    import os
+    _env = os.environ.get("AIQ_DATA_VERSION")
+    if _env:
+        return str(_env)
+    try:
+        from aiq.config import load_config
+        _v = (load_config().get("paths") or {}).get("data_version")
+        if _v:
+            return str(_v)
+    except Exception:  # noqa: BLE001
+        pass
     return DATA_VERSION
 
 

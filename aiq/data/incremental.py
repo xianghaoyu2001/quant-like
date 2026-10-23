@@ -476,16 +476,91 @@ def update_fundamentals_sina(store: SqliteStore, symbols: list[str],
     return total
 
 
+def rotate_fund_flow_sina(store: SqliteStore, today: str, *, parts: int = 5,
+                          lookback_days: int = 12, delay_s: float = 0.2,
+                          symbols: list[str] | None = None,
+                          session=None) -> dict:
+    """资金流**口径收敛**：每天用新浪（主力净额 r0+r1）重写 1/parts 市场。
+
+    为什么需要（A 审计 P1-3）：`main_net` 有两个不可互换的口径 ——
+    新浪 `r0_net+r1_net`（主力净额，2021-07 起的历史）与同花顺 `净额`（总净额，
+    2026-09-14 起的日更）。两者量级不同，混在一列会让 `f_main_net_ratio` 在切换日
+    出现截面跳变。全市场新浪直连要 ~30 分钟（5,534 只 × 0.3s），塞不进 15:30 窗口，
+    因此改为**按 symbol 轮转**：每天 1/parts（约 1,100 只、约 5.6 分钟），
+    每次回补 `lookback_days` 个自然日 —— 于是 5 天后**过去 5 个交易日的所有股票**
+    都已是新浪口径，之后每天新产生的那一行也必然被轮转覆盖到。
+
+    游标存 `app_state['fund_flow_rotate_idx']`（跨进程、崩溃可续）。
+    单只失败只记日志不中断（轮转下一轮会再来）。返回统计 dict。
+    """
+    from aiq.common.timezone import now as tz_now
+    from aiq.data.sentiment_sources import (FUND_FLOW_COLUMNS, FUND_FLOW_UPSERT_SQL,
+                                            fetch_fund_flow_sina)
+
+    stats = {"parts": parts, "part": None, "symbols": 0, "rows": 0, "failed": 0}
+    if symbols is None:
+        symbols = [r["symbol"] for r in store.query(
+            "SELECT symbol FROM instrument WHERE status='active' "
+            "AND symbol != '000300' ORDER BY symbol")]
+    if not symbols:
+        return stats
+    cur = store.query_one(
+        "SELECT v FROM app_state WHERE k='fund_flow_rotate_idx'") or {}
+    try:
+        idx = int(cur.get("v") or 0) % parts
+    except (TypeError, ValueError):
+        idx = 0
+    # 均分（余数分给前 rem 批）—— 不能用 n//parts+1：那样最后几批会空转。
+    base, rem = divmod(len(symbols), parts)
+    lo = idx * base + min(idx, rem)
+    hi = lo + base + (1 if idx < rem else 0)
+    batch = symbols[lo:hi]
+    stats["part"], stats["symbols"] = idx, len(batch)
+    start = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+
+    rows: list[tuple] = []
+    for i, sym in enumerate(batch):
+        try:
+            df = fetch_fund_flow_sina(sym, start, session=session)
+            if df is not None and not df.empty:
+                rows.extend(df[FUND_FLOW_COLUMNS].itertuples(index=False, name=None))
+        except Exception as e:  # noqa: BLE001
+            stats["failed"] += 1
+            if stats["failed"] <= 3:
+                logger.warning("轮转资金流失败 %s: %s", sym, str(e)[:80])
+        if delay_s:
+            import time as _time
+            _time.sleep(delay_s)
+        if (i + 1) % 300 == 0:
+            logger.info("资金流轮转进度 %d/%d（已取 %d 行）", i + 1, len(batch), len(rows))
+
+    if rows:
+        store.executemany(FUND_FLOW_UPSERT_SQL, rows)
+        stats["rows"] = len(rows)
+    store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('fund_flow_rotate_idx', ?)",
+                  (str((idx + 1) % parts),))
+    store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('fund_flow_rotate_at', ?)",
+                  (f"{tz_now().isoformat()}|part={idx}|rows={stats['rows']}",))
+    logger.info("资金流轮转完成：第 %d/%d 批 %d 只，写入 %d 行，失败 %d 只（起点 %s）",
+                idx + 1, parts, len(batch), stats["rows"], stats["failed"], start)
+    return stats
+
+
 def update_sentiment_data(store: SqliteStore, date: str | None = None) -> int:
-    """盘后增量：资金流即时 + 涨停板池 + 近 5 日龙虎榜。
+    """盘后增量：资金流（同花顺即时 + 新浪轮转收敛）+ 涨停板池 + 近 5 日龙虎榜。
 
     资金流/涨停池只有"当日即时"快照（历史接口被东财封锁），每日收盘累计；
     龙虎榜支持区间查询，回补近 5 个自然日（含周末，防止停牌/节假漏数据）。
     date 缺省为今天；传历史日期时回填该日涨停池与龙虎榜（资金流仅即时，
     历史不可用，P1-10 回填脚本按日调用）。返回写入总条数。
+
+    P（2026-10-23 A 审计 P1-3）：写入改为共用 `FUND_FLOW_UPSERT_SQL`（`source` 标注
+    + `COALESCE` 保护 turnover/amount），并在此串上**新浪轮转**：同花顺先写全市场
+    （拿到换手/成交额），随后新浪重写 1/5 市场的 main_net/超大单/大单（口径收敛）。
+    顺序不能反 —— 反了新浪的主力净额会被同花顺的总净额覆盖。
     """
-    from aiq.data.sentiment_sources import (fetch_fund_flow, fetch_lhb,
-                                            fetch_limit_up_pool)
+    from aiq.data.sentiment_sources import (FUND_FLOW_UPSERT_SQL, fetch_fund_flow,
+                                            fetch_lhb, fetch_limit_up_pool)
     from aiq.common.timezone import now as tz_now
 
     today = date or tz_now().strftime("%Y-%m-%d")
@@ -498,14 +573,27 @@ def update_sentiment_data(store: SqliteStore, date: str | None = None) -> int:
             if not ff.empty:
                 rows = [{"trade_date": today, **r} for r in ff.to_dict("records")]
                 store.executemany(
-                    "INSERT OR REPLACE INTO fund_flow_daily(trade_date, symbol, main_net, "
-                    "super_large_net, large_net, change_pct, turnover_rate, amount) "
+                    "INSERT INTO fund_flow_daily(trade_date, symbol, main_net, "
+                    "super_large_net, large_net, change_pct, turnover_rate, amount, source) "
                     "VALUES(:trade_date,:symbol,:main_net,:super_large_net,:large_net,"
-                    ":change_pct,:turnover_rate,:amount)", rows)
+                    ":change_pct,:turnover_rate,:amount,:source) "
+                    "ON CONFLICT(trade_date, symbol) DO UPDATE SET "
+                    "main_net=excluded.main_net, super_large_net=excluded.super_large_net, "
+                    "large_net=excluded.large_net, "
+                    "change_pct=COALESCE(excluded.change_pct, fund_flow_daily.change_pct), "
+                    "turnover_rate=COALESCE(excluded.turnover_rate, fund_flow_daily.turnover_rate), "
+                    "amount=COALESCE(excluded.amount, fund_flow_daily.amount), "
+                    "source=excluded.source", rows)
                 total += len(rows)
                 logger.info("资金流即时更新 %d 条 (%s)", len(rows), today)
         except Exception as e:  # noqa: BLE001
             logger.warning("资金流更新失败: %s", e)
+        # 1b) 新浪口径轮转（1/5 市场/天，5 天全库收敛）
+        try:
+            rotate_fund_flow_sina(store, today)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("资金流口径轮转失败（不阻塞日更）: %s", e)
+
 
     # 2) 涨停板池
     try:

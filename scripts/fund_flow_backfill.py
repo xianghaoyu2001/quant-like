@@ -33,6 +33,12 @@ from pathlib import Path
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# P（2026-10-23）：写入 SQL 与 AIQ 数据层共用一份（`source` 标注 + COALESCE 保列），
+# 避免脚本与日更两套语义漂移。
+from aiq.data.sentiment_sources import FUND_FLOW_UPSERT_SQL as UPSERT_SQL  # noqa: E402
+
 URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
        "MoneyFlow.ssl_qsfx_lscjfb")
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -116,7 +122,7 @@ def fetch_history(session: requests.Session, sym: str, start: str,
                 r1 = float(x.get("r1_net") or 0)
                 chg = x.get("changeratio")
                 out.append((d, sym, r0 + r1, r0, r1,
-                            float(chg) * 100 if chg not in (None, "") else None))
+                            float(chg) * 100 if chg not in (None, "") else None, "sina"))
             except (TypeError, ValueError):
                 continue
         oldest = min((x.get("opendate") or "9999") for x in rows)
@@ -155,17 +161,7 @@ def _acquire_lock(db: str) -> str:
 # 旧实现 `INSERT OR REPLACE ... turnover_rate, amount = NULL` 是**整行替换**：
 # 会把每日增量（同花顺口径）写入的 turnover_rate/amount 一并清成 NULL。
 # 新浪回填只负责 main_net/super_large_net/large_net/change_pct（r0+r1 主力口径），
-# turnover/amount 用 COALESCE 保留已有值（与 sqlite_store.upsert_valuation 同思路）。
-UPSERT_SQL = (
-    "INSERT INTO fund_flow_daily(trade_date, symbol, main_net, super_large_net, "
-    "large_net, change_pct, turnover_rate, amount) VALUES(?,?,?,?,?,?,NULL,NULL) "
-    "ON CONFLICT(trade_date, symbol) DO UPDATE SET "
-    "main_net=excluded.main_net, super_large_net=excluded.super_large_net, "
-    "large_net=excluded.large_net, "
-    "change_pct=COALESCE(excluded.change_pct, fund_flow_daily.change_pct), "
-    "turnover_rate=COALESCE(excluded.turnover_rate, fund_flow_daily.turnover_rate), "
-    "amount=COALESCE(excluded.amount, fund_flow_daily.amount)"
-)
+# turnover/amount 用 COALESCE 保留已有值 —— 统一实现见模块顶部的 UPSERT_SQL 引入。
 
 
 def main() -> int:

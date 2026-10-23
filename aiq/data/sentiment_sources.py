@@ -75,12 +75,18 @@ def _parse_pct(v) -> float | None:
 
 
 def fetch_fund_flow() -> pd.DataFrame:
-    """全市场个股资金流即时快照 → 规范化 DataFrame。
+    """全市场个股资金流即时快照（**同花顺口径**）→ 规范化 DataFrame。
 
     注意：本机 akshare 版本的 stock_fund_flow_individual(symbol="即时") 返回
     ["序号","股票代码","股票简称","最新价","涨跌幅","换手率","流入资金","流出资金",
-     "净额","成交额"]（无主力/超大单/大单细分），净额即当日资金净流入。
-    列名带 "-净额" 细分的版本仅在特定 akshare 版本存在——做双列名兼容。
+     "净额","成交额"]（无主力/超大单/大单细分），净额即当日资金净流入（**总净额**，
+     `source='ths'`）。列名带 "-净额" 细分的版本仅在特定 akshare 版本存在——做双列名兼容。
+
+    P（2026-10-23 A 审计 P1-3）：本函数写出的 `main_net` 是**总净额**，与历史
+    （2021-07 起，新浪 `r0_net+r1_net` = 主力净额）不是同一口径。2026-09-14 起
+    日更切到本函数后，`super_large_net`/`large_net` 覆盖率从 100% 掉到 0%，形成
+    跨期口径断裂。现在每行带 `source` 标注来源，并有 `fetch_fund_flow_sina()`
+    作为同口径（主力）通道；日更按 1/5 市场轮转把全库逐步收敛到新浪口径。
     """
     import akshare as ak
     df = _retry(ak.stock_fund_flow_individual, symbol="即时")
@@ -111,7 +117,95 @@ def fetch_fund_flow() -> pd.DataFrame:
         "turnover_rate": _col("换手率").map(_parse_pct),
         "amount": _col("成交额").map(_parse_amount),
     })
+    out["source"] = "ths"
     return out.dropna(subset=["symbol"])
+
+
+# ---------------------------------------------------------------------------
+# 新浪资金流（主力口径，与 2021-07 起的库内历史同源）
+# ---------------------------------------------------------------------------
+_SINA_SESSION = None  # 复用连接（轮转日更 1/5 市场，避免每次建 TLS）
+FUND_FLOW_SINA_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+                      "json_v2.php/MoneyFlow.ssl_qsfx_lscjfb")
+FUND_FLOW_COLUMNS = ["trade_date", "symbol", "main_net", "super_large_net",
+                     "large_net", "change_pct", "source"]
+
+# 四写点（日更同花顺 / 日更轮转新浪 / 回填脚本 / 新浪深历史脚本）共用同一写入语义：
+#   - main_net/super_large_net/large_net/change_pct/source 由本次写入覆盖；
+#   - turnover_rate/amount 用 COALESCE 保留其它源已填的值（同花顺独家提供这两列）。
+FUND_FLOW_UPSERT_SQL = (
+    "INSERT INTO fund_flow_daily(trade_date, symbol, main_net, super_large_net, "
+    "large_net, change_pct, turnover_rate, amount, source) "
+    "VALUES(?,?,?,?,?,?,NULL,NULL,?) "
+    "ON CONFLICT(trade_date, symbol) DO UPDATE SET "
+    "main_net=excluded.main_net, super_large_net=excluded.super_large_net, "
+    "large_net=excluded.large_net, "
+    "change_pct=COALESCE(excluded.change_pct, fund_flow_daily.change_pct), "
+    "turnover_rate=COALESCE(excluded.turnover_rate, fund_flow_daily.turnover_rate), "
+    "amount=COALESCE(excluded.amount, fund_flow_daily.amount), "
+    "source=excluded.source"
+)
+
+
+def _sina_daima(symbol: str) -> str:
+    """新浪 `daima` 参数：sh/sz/**bj** 前缀。
+
+    920xxx（北交所）必须以 `bj` 开头 —— 旧实现用 `startswith(("6","9"))` 判沪市，
+    把 920 当成 `sh920000`，新浪返回 504/空，331 只北交所静默失败（2026-10-23 实测）。
+    """
+    s = str(symbol)
+    if s.startswith(("4", "8", "920")):
+        return "bj" + s
+    if s.startswith(("6", "9")):
+        return "sh" + s
+    return "sz" + s
+
+
+def fetch_fund_flow_sina(symbol: str, start: str, *, num: int = 60,
+                         timeout: int = 25, session=None) -> pd.DataFrame:
+    """单只股票的资金流历史（新浪 `ssl_qsfx_lscjfb`）→ 规范化 DataFrame。
+
+    口径（与库内 2021-07 起的历史一致）：`main_net = r0_net + r1_net`（主力净额 =
+    特大单 + 大单），`super_large_net = r0_net`、`large_net = r1_net`，
+    `change_pct = changeratio × 100`。**不提供** turnover_rate / amount。
+
+    返回列：`FUND_FLOW_COLUMNS`（trade_date/symbol/main_net/super_large_net/
+    large_net/change_pct/source），按日期升序、只含 `>= start` 的行。
+    """
+    import json as _json
+
+    global _SINA_SESSION
+    sess = session
+    if sess is None:
+        import requests
+        sess = _SINA_SESSION or requests.Session()
+        _SINA_SESSION = sess
+    r = sess.get(FUND_FLOW_SINA_URL,
+                 params={"page": 1, "num": num, "sort": "opendate", "asc": "0",
+                         "daima": _sina_daima(symbol)},
+                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                          "Referer": "https://finance.sina.com.cn"},
+                 timeout=timeout)
+    if r.status_code != 200 or not r.text.startswith("["):
+        raise RuntimeError(f"新浪资金流 HTTP {r.status_code} / 非JSON响应")
+    rows = _json.loads(r.text) or []
+    out: list[tuple] = []
+    for x in rows:
+        d = x.get("opendate") or ""
+        if d < start:
+            continue
+        try:
+            r0 = float(x.get("r0_net") or 0)
+            r1 = float(x.get("r1_net") or 0)
+            chg = x.get("changeratio")
+            out.append((d, symbol, r0 + r1, r0, r1,
+                        float(chg) * 100 if chg not in (None, "") else None, "sina"))
+        except (TypeError, ValueError):
+            continue
+    if not out:
+        return pd.DataFrame(columns=FUND_FLOW_COLUMNS)
+    return pd.DataFrame(sorted(out), columns=FUND_FLOW_COLUMNS)
+
 
 
 def fetch_limit_up_pool(date: str | None = None) -> pd.DataFrame:

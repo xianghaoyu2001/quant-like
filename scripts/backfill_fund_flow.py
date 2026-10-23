@@ -107,10 +107,16 @@ def main():
                       f"预计剩余 {(el / i * (len(todo) - i)):.0f}s", flush=True)
             time.sleep(args.sleep)
     if buf:
-        c.executemany("INSERT OR REPLACE INTO fund_flow_daily"
+        c.executemany("INSERT INTO fund_flow_daily"
                       "(trade_date, symbol, main_net, super_large_net,"
-                      " large_net, change_pct, turnover_rate, amount)"
-                      " VALUES(?,?,?,?,?,?,NULL,NULL)", buf)
+                      " large_net, change_pct, turnover_rate, amount, source)"
+                      " VALUES(?,?,?,?,?,?,NULL,NULL,'sina')"
+                      " ON CONFLICT(trade_date, symbol) DO UPDATE SET"
+                      " main_net=excluded.main_net,"
+                      " super_large_net=excluded.super_large_net,"
+                      " large_net=excluded.large_net,"
+                      " change_pct=COALESCE(excluded.change_pct, fund_flow_daily.change_pct),"
+                      " source='sina'", buf)
         c.commit()
     n = c.execute("SELECT COUNT(*), MIN(trade_date), MAX(trade_date) "
                   "FROM fund_flow_daily").fetchone()

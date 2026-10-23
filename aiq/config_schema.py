@@ -17,6 +17,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class PathsConfig(BaseModel):
     data_dir: str = "./data"
     db_file: str = "aiq.db"
+    # 日线数据版本（2026-10-23）：v1 = 原始混装复权基；v2 = baostock 统一前复权
+    # 影子版本（scripts/rebuild_bars_v2.py 生成）。留空 = 用 registry.DATA_VERSION。
+    # 切换前请先跑校验：两版本日收益相关性、|收益|>21% 行数、2026-08 源切换点连续性。
+    data_version: str | None = None
 
 
 class UniverseConfig(BaseModel):
