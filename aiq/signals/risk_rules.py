@@ -71,6 +71,62 @@ def _tech_asof(bars: pd.DataFrame | None) -> tuple[float | None, float | None, f
     return rsi14, bias, mom5, mom20
 
 
+def _sigma_daily_map(bars_lookup: dict[str, pd.DataFrame] | None,
+                     symbols, rules: dict) -> dict[str, float | None]:
+    """{symbol: σ_daily}（bars 现算；缺数据/样本不足 → None）。"""
+    from aiq.portfolio.rules import sigma_daily_from_bars
+
+    win = int((rules or {}).get("sigma_window_days", 60) or 60)
+    out: dict[str, float | None] = {}
+    for s in symbols:
+        sym = str(s).zfill(6)
+        out[sym] = sigma_daily_from_bars((bars_lookup or {}).get(sym), win)
+    return out
+
+
+def holdings_sigma_h(bars_lookup: dict[str, pd.DataFrame] | None,
+                     symbols, rules: dict) -> dict[str, float | None]:
+    """持有期波动 σ_h = σ_daily·√h 的**共用入口**（实盘风控 / 回测钩子）。
+
+    T1（2026-10-23 波动率归一化）：σ **由 bars 现算**（60 日收益标准差），
+    不依赖特征列 `f_volatility_20`——该列在实盘可能因门槛/版本被剔除，风控
+    不能因此静默失效。
+    bars_lookup: {symbol: as-of 日线}。**调用方必须截断到决策日**（含未来 bar
+    会把 σ 低估）；本函数只做排序兜底，救不了未来数据。
+    rules: config risk_rules 段（sigma_window_days=60、stop_sigma_horizon=20）。
+    缺数据/样本不足 → 该只返回 None（调用方回退固定百分比止损）。
+    """
+    from aiq.portfolio.rules import sigma_horizon
+
+    rules = rules or {}
+    horizon = int(rules.get("stop_sigma_horizon", 20) or 20)
+    return {s: sigma_horizon(sd, horizon)
+            for s, sd in _sigma_daily_map(bars_lookup, symbols, rules).items()}
+
+
+def holdings_sigma_ann(bars_lookup: dict[str, pd.DataFrame] | None,
+                       symbols, rules: dict) -> dict[str, float | None]:
+    """年化波动 σ_ann = σ_daily·√252（等风险仓位归一化用，见 portfolio.rules 的
+    sigma_position_fracs）。同样由 bars 现算，不依赖特征列。"""
+    return {s: (sd * (252 ** 0.5) if sd else None)
+            for s, sd in _sigma_daily_map(bars_lookup, symbols, rules).items()}
+
+
+def sigma_sizing_fracs(bars_lookup: dict[str, pd.DataFrame] | None,
+                       symbols, base_frac: float, rules: dict) -> dict[str, float]:
+    """仓位 ∝1/σ 的一体化入口：{symbol: position_frac}（默认关闭 → base_frac）。
+
+    接线点（调用方，如 AggregateStage 计算 target_qty 之前）：
+        fracs = sigma_sizing_fracs(bars_map, buy_syms, position_frac, rules_cfg)
+        tq = round_buy_qty(sym, capital * fracs.get(sym, position_frac) / price)
+    rules.position_risk_target<=0 时返回全 base_frac（与旧行为逐字一致）。
+    """
+    from aiq.portfolio.rules import sigma_position_fracs
+
+    ann = holdings_sigma_ann(bars_lookup, symbols, rules)
+    return sigma_position_fracs(ann, base_frac, rules or {})
+
+
 def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
                      bars_lookup: dict[str, pd.DataFrame] | None,
                      news_scores: dict[str, float],
@@ -79,14 +135,30 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
 
     recs: combine() 输出（含 symbol/action/confidence/reasons）。
     holdings_meta: {symbol: {buy_date, avg_cost, last_price, peak_price}}。
-    bars_lookup: {symbol: as-of 日线}（技术止损用；缺省跳过 MA 规则）。
+    bars_lookup: {symbol: as-of 日线}（技术止损/σ 止损用；缺省跳过 MA 规则、
+    σ 止损回退固定百分比）。
     news_scores: {symbol: 当日新闻情绪 [-1,1]}（事件止损用）。
     cfg_rules: config.yaml → risk_rules 段。
+
+    T1：`risk_rules.stop_loss_sigma>0` 时成本止损线改为 k·σ_h（σ_h 由 bars 现算，
+    见 holdings_sigma_h）；默认 0 = 走原固定 stop_loss_pct，行为逐字不变。
     """
     rules = cfg_rules or {}
     if not rules.get("enabled", True):
         return recs
     ma_period = int(rules.get("ma_stop_period", 20))
+    stop_sigma_k = float(rules.get("stop_loss_sigma", 0.0) or 0.0)
+    # σ 只对持仓股算（候选股不参与退出规则）；关闭时不产生任何开销
+    sigmas: dict[str, float | None] = {}
+    if stop_sigma_k > 0 and holdings_meta:
+        sigmas = holdings_sigma_h(bars_lookup, list(holdings_meta), rules)
+        _missing = [s for s, v in sigmas.items() if not v]
+        if _missing:
+            logger.warning(
+                "σ 止损已开启但 %d 只持仓 σ 不可用（%s）→ 回退固定 stop_loss_pct=%.0f%%",
+                len(_missing), ",".join(_missing[:5]), float(rules.get("stop_loss_pct", 0)) * 100)
+
+    from aiq.portfolio.rules import exit_reasons
 
     out: list[dict] = []
     for r in recs:
@@ -116,7 +188,6 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         # P（2026-08-15 高位抛售）：as-of 技术指标传入 exit_reasons（默认关）
         _rsi, _bias, _m5, _m20 = _tech_asof(bars_lookup.get(sym)) \
             if bars_lookup is not None else (None, None, None, None)
-        from aiq.portfolio.rules import exit_reasons
         reasons = exit_reasons(
             close=float(last) if last else 0.0,
             avg_cost=float(avg_cost) if avg_cost else None,
@@ -124,7 +195,8 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
             days_held=days, bought_today=bought_today,
             ma20=ma, ma20_prev=ma_prev,
             news_score=news_scores.get(sym), rules=rules,
-            rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20)
+            rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20,
+            sigma_h=sigmas.get(sym))
         if not reasons:
             out.append(r)
             continue

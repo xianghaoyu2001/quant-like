@@ -261,6 +261,26 @@ class RiskRulesConfig(BaseModel):
     sell_high_bias: float = 0.0     # 乖离率 |close/MA20-1| 超阈值抛售（0=关）
     sell_high_mom: bool = False     # 动量衰竭：5日收益<0 且 20日收益>10% 抛售
     circuit_breaker_drawdown: float = 0.10  # 组合峰值回撤 >10% → 减半仓（0=关闭）
+    # ---- T1（2026-10-23 波动率归一化）：σ 止损 + 仓位∝1/σ，**默认全关** ----
+    # 依据（225 笔历史买入实测）：固定 -8%/-12% ≈ 0.46σ（20 日持有期波动），
+    # 89.8% 的持仓止损距离 <1σ、0% 超过 2σ；零漂移下 0.46σ 的噪声触发概率
+    # ≈32%，与实测主板止损触发率 29% 吻合；个股年化波动跨度 7.8 倍（17%~134%）。
+    # 止损 = k·σ_h，σ_h = σ_daily·√h，σ 由 bars 现算（不依赖 f_volatility_20）。
+    # stop_loss_sigma=0 → 走原 stop_loss_pct（行为逐字不变，防止静默改实盘）。
+    # T5 生产面板复算（2026-10-23，164/124 笔）：σ_h 中位 main 21% / star 27%，
+    # 所以 k=1.5~2.5 的止损线是 31%~68%——几乎永不触发（2σ 实测 0~1 次）；
+    # k=1.0 也会弱于固定 8%（−1.0pp，WEAK_WORSE）。**两项均不启用**。
+    # 若将来要试 σ 止损，k 应在 0.3~0.6（与固定 8%/12% 同风险量级），不是 1.5~2.5。
+    stop_loss_sigma: float = 0.0    # k（0=关；实测 1.5~2.5 基本不触发，保持关）
+    stop_sigma_horizon: int = 20    # σ_h 的持有期（交易日；默认对齐 ml.label_h）
+    sigma_window_days: int = 60     # σ_daily 估计窗口（交易日）
+    # 等风险仓位：position_frac_i = position_risk_target / σ_ann_i，上下限截断。
+    # 0=关闭（走 signals.position_frac）。σ 不可用 → 该只用基础仓位（保守）。
+    # T5 生产面板（h=20，生产退出语义）：逆波动率 vs 等权 Δ=+0.22pp（main，
+    # t=0.48）/ +0.05pp（star，t=0.30），均 SAME——**不启用**。
+    position_risk_target: float = 0.0    # 每只年化风险预算（0=关；实测不显著）
+    position_sigma_floor_mult: float = 0.5  # 单只仓位下限 = 基础仓位 × 此倍率
+    position_sigma_cap_mult: float = 2.0    # 单只仓位上限 = 基础仓位 × 此倍率
 
 
 class BacktestConfig(BaseModel):

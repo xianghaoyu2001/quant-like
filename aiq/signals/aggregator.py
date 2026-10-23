@@ -40,11 +40,16 @@ def rank_normalize(scores: dict[str, float]) -> dict[str, float]:
 def _normalize_pool(scores: dict[str, float],
                     holdings: set[str] | None = None,
                     top_k: int = 5,
-                    board_map: dict[str, str] | None = None) -> dict[str, float]:
+                    board_map: dict[str, str] | None = None,
+                    pool_extra: set[str] | None = None) -> dict[str, float]:
     """池内分位归一化：仅 top-K + 持仓 池内 rank(pct)，池外给中性 0.5。
 
     8-3 事故修复：全市场归一化分随整体分布漂移（605566 归一化 0.998→0.006
     而原始分 0.2529 不变）；池内归一化让分数语义稳定。board_map 时按板块分池。
+
+    pool_extra（2026-10-23 T4 行业暴露）：额外进入池内的标的。`combine` 在
+    开启行业上限时用它把"行业补位候选"纳入池——否则补位股落在池外拿 0.0 分，
+    落库后成"分 0.00 的买入"，面板/推送/评估全部失真。
     """
     if not scores:
         return {}
@@ -65,7 +70,7 @@ def _normalize_pool(scores: dict[str, float],
             out.update(_normalize_pool(sub, holdings, top_k, None))
         return out
     ranked = sorted(scores, key=lambda s: scores[s], reverse=True)
-    pool = set(ranked[:top_k]) | (holdings or set())
+    pool = set(ranked[:top_k]) | (holdings or set()) | (pool_extra or set())
     vals = np.array([scores[s] for s in ranked if s in pool], dtype=float)
     if len(vals) == 0:
         return {s: 0.5 for s in scores}
@@ -91,12 +96,61 @@ def _normalize_pool(scores: dict[str, float],
     return out
 
 
+def _industry_capped_picks(scores: dict[str, float], k: int,
+                           industry_map: dict[str, str],
+                           max_per_industry: int,
+                           exclude: set[str] | None = None) -> list[str]:
+    """行业感知 top-K：按原始分降序选 k 只，同一行业最多 max_per_industry 只。
+
+    为什么不是"先选 top-K 再降级"（现行 `risk_rules.enforce_topk_industry_cap`）：
+    降级会把名额丢掉——top-4 里 3 只同行业，却只有 2 只留 buy，组合永远少一只
+    （现金拖累；星轨 4 个仓位，丢 1 只 = 25% 资金闲置）。本函数在**选择阶段**
+    带上行业上限，名额从下一个行业的次优候选补满。
+
+    生产实测（2026-10-23，prediction 40 个决策日 × 星轨全截面）：
+      - 原始 top-4 出现同行业 ≥3 只的日数 10/40 = 25%（主板 top-5 为 21%）；
+      - 改成"行业上限 2 + 补位"后，星轨毛 alpha +2.26%→+2.53%（+0.27pp，
+        t 1.27→1.50），行业中性 alpha +3.04%→+3.58%；主板 +0.86%→+0.94%。
+      见 research/_audit_E/t4_panel.py。
+
+    exclude：不参与选股（持仓股——`decision` 随后会用"已持仓，不加仓"把 buy
+    降级，先排除才能保证 k 个名额全部落到可买标的上）。
+    industry_map 缺失的标的**不设上限**（无法归因时不误杀），但会在日志计数。
+    """
+    if k <= 0 or not scores:
+        return []
+    cap = max(1, int(max_per_industry))
+    ex = exclude or set()
+    picks: list[str] = []
+    cnt: dict[str, int] = {}
+    unknown = 0
+    for sym, _sc in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0])):
+        if len(picks) >= k:
+            break
+        if sym in ex:
+            continue
+        ind = industry_map.get(sym)
+        if ind:
+            if cnt.get(ind, 0) >= cap:
+                continue
+            cnt[ind] = cnt.get(ind, 0) + 1
+        else:
+            unknown += 1
+        picks.append(sym)
+    if unknown:
+        logger.info("行业上限选股：%d/%d 只无行业映射，未计入行业上限",
+                    unknown, len(picks))
+    return picks
+
+
 def combine(ml_scores: dict[str, float],
             news_scores: dict[str, float] | None = None,
             agent_verdicts: dict[str, dict] | None = None,
             top_k_recommend: int = 5,
             holdings: set[str] | None = None,
-            board_map: dict[str, str] | None = None) -> list[dict]:
+            board_map: dict[str, str] | None = None,
+            industry_map: dict[str, str] | None = None,
+            max_per_industry: int = 0) -> list[dict]:
     """（2026-08-04 第一性原理重写 + 2026-08-13 死参数清理）信号融合。
 
     否决制（明确）：final = ML 池内分位（唯一决策量）——news/agent 只进
@@ -105,8 +159,20 @@ def combine(ml_scores: dict[str, float],
     news_clamp 四个参数从未被函数体使用（否决制下无绝对阈值、无新闻加权）——
     此前 docstring 声称"已删"但签名仍保留，属屎山残留；现从签名彻底删除。
     买入 = ML 排名前 top_k_recommend；卖出 = 仅由风控硬规则在 stages 层触发。
+
+    行业暴露约束（2026-10-23 T4，默认关闭 = 与旧行为逐位一致）：
+      industry_map + max_per_industry>0 时改走 `_industry_capped_picks`：
+      选择阶段就限制"每行业最多 N 只"，并从次优候选补满 k 个名额
+      （池外补位股通过 `pool_extra` 保留有效 final_score，不会落库成 0 分买入）。
     """
-    ml_norm = _normalize_pool(ml_scores, holdings, top_k_recommend, board_map)
+    picks: list[str] | None = None
+    if industry_map and int(max_per_industry or 0) > 0:
+        picks = _industry_capped_picks(ml_scores, top_k_recommend, industry_map,
+                                       int(max_per_industry), exclude=holdings)
+        logger.info("行业上限选股: k=%d cap=%d/行业 → %s",
+                    top_k_recommend, int(max_per_industry), picks)
+    ml_norm = _normalize_pool(ml_scores, holdings, top_k_recommend, board_map,
+                              pool_extra=set(picks) if picks else None)
     news_scores = news_scores or {}
     agent_verdicts = agent_verdicts or {}
 
@@ -130,6 +196,25 @@ def combine(ml_scores: dict[str, float],
             "reasons": reasons, "is_candidate": False,
         })
     ranked = sorted(out, key=lambda x: x["final_score"], reverse=True)
+    if picks:
+        keep = set(picks)
+        # 原始分（=池内名次序）排名，用于标注"补位"
+        raw_order = {s: i for i, s in enumerate(
+            sorted(ml_scores, key=lambda s: -ml_scores[s]))}
+        for r in ranked:
+            if r["symbol"] not in keep:
+                continue
+            r["action"] = "buy"
+            r["is_candidate"] = True
+            r["confidence"] = max(r["confidence"], 0.4)
+            if raw_order.get(r["symbol"], 0) >= top_k_recommend:
+                r["reasons"].append(
+                    f"行业补位：原始排名 {raw_order.get(r['symbol'], 0) + 1}"
+                    f"（行业上限 {int(max_per_industry)} 只/行业）")
+            else:
+                r["reasons"].append(
+                    f"ML 排名前 K（行业上限 {int(max_per_industry)} 只/行业）")
+        return ranked
     for i, r in enumerate(ranked):
         if i < top_k_recommend:
             r["action"] = "buy"
@@ -137,3 +222,4 @@ def combine(ml_scores: dict[str, float],
             r["confidence"] = max(r["confidence"], 0.4)
             r["reasons"].append("ML 排名前 K")
     return ranked
+

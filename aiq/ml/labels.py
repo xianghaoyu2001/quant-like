@@ -435,3 +435,142 @@ def triple_barrier_labels(
         barrier[rows_ok] = sym_tag[inv]
 
     return ret, label, barrier
+
+
+# ---------------------------------------------------------------------------
+# 三屏障标签族 → 训练目标（2026-10-23，task-13 接线）
+# ---------------------------------------------------------------------------
+
+def triple_barrier_target(
+    df: pd.DataFrame,
+    bars_by_symbol: dict[str, pd.DataFrame],
+    h: int,
+    up: float,
+    dn: float,
+    cost_rate: float = 0.0,
+    industry_neutral: bool = False,
+    industry_col: str = "f_industry_code",
+    top_quantile: float = 0.8,
+) -> tuple[str, dict]:
+    """在 `df` 上**就地**生成三屏障标签族，返回 (训练目标列名, 口径元信息)。
+
+    生成列（命名与 make_labels 的前向标签族一一对应）：
+
+    ==================  ====================================================
+    `ret_tb`            三屏障实现收益（扣成本；NaN=无效样本）
+    `ret_tb_excess`     `ret_tb` − 当日全市场等权均值（同 `ret_fwd_excess`）
+    `ret_tb_ind_neutral` （`industry_neutral` 且行业列存在时）再减 (日期,行业) 均值
+    `label_tb`          int8 三类：+1 先触上轨 / −1 先触下轨(含同日双触) / 0 未触轨
+    `barrier_tb`        object 结局：{"up","dn","both","time","none"}
+    `y_buy_q_tb`        float32：`ret_tb` 的当日截面 top-(1−top_quantile)
+    ==================  ====================================================
+
+    ## 为什么训练目标仍是「连续 ret_tb_* + binary_median 二值化」，而不是三类 label_tb
+
+    1. **一次只改一个变量**。`fit_labels=binary_median` 是生产已验证的目标形态
+       （逐日 IC +27% vs 回归）。改用三分类要同时改 `lgb_model.train` 的
+       objective、`predict_proba` 路径、早停 feval、以及质量门的 `auc_fit`
+       ——A/B 的差异就无法归因到"退出规则"这一个因素上。
+    2. **`auc_fit` 的同源约束自动成立**。质量门用"模型真正拟合的那个二值标签"
+       算 AUC（2026-10-23 误拒 6 小时重训的教训）。保持二值化 → `auc_fit`
+       仍是同源标签的 AUC；三分类则要引入多分类 AUC，门的语义得重新定义。
+    3. **三类信息已被二值标签部分编码**。`ret_tb` 的左尾被 −dn 截断、右尾被
+       +up 截断，二值化阈值落在 `ret_tb` 分布中位附近 → "先触下轨"的样本几乎
+       不可能高于同(行业)中位数。二值化在这里不是信息损失，而是把三类压成
+       "这一笔是否优于同行"，与选股目标一致。
+
+    `label_tb` / `barrier_tb` 仍**照常产出**（供 meta-labeling(t-14)、三分类实验
+    与诊断复用，不必重算路径），并被 `_quality_gate` 之外的注册 metrics 记录分布。
+
+    参数
+    ----
+    industry_neutral : 与 `ml.label_industry_neutral` 同义——**必须与实盘退出规则
+                       无关、只与"要不要剥离行业 beta"有关**，所以沿用它而不是
+                       新增开关。
+    top_quantile      : `y_buy_q_tb` 的分位阈值（0.8 → top 20%，对齐 y_buy_q）。
+
+    返回的 meta 直接进注册 metrics（`triple_barrier` 字段），使 DB 层可回答
+    "这个模型是用哪种标签、什么屏障参数训的"。**注意 meta 里不含任何
+    numpy/pandas 对象**（要能 `json.dumps`）。
+    """
+    if "date" not in df.columns or "symbol" not in df.columns:
+        raise ValueError("triple_barrier_target：df 必须含 symbol/date 两列")
+    ret, lab, bar = triple_barrier_labels(
+        bars_by_symbol, df, int(h), float(up), float(dn), cost_rate=cost_rate)
+
+    n = len(df)
+    ok = np.isfinite(ret)
+    df["ret_tb"] = ret.astype("float32")
+    df["label_tb"] = lab.astype(np.int8)
+    # barrier 用 category 而不是 object：全市场 500 万行时 object 数组是指针+字符串
+    # 常量（~32MB 指针），category 只需 ~4MB 的 int8 code，且取值域固定 5 个。
+    df["barrier_tb"] = pd.Categorical(bar, categories=list(TRIPLE_BARRIER_TAGS))
+
+    # 分组统计一律走"临时小帧 + 位置对齐"（不依赖 df.index 唯一性）：本函数在
+    # train.py 里于 reset_index 之前调用，用 Series.groupby(by=另一 Series) 的
+    # 索引对齐版本会在重复索引上报 "cannot reindex on an axis with duplicate labels"。
+    _tmp = pd.DataFrame({"date": df["date"].to_numpy(), "ret": ret})
+
+    # 超额：减当日全市场等权均值——与 make_labels 的 ret_fwd_excess 完全同一约定，
+    # 保证两种模式的目标只差"原始收益口径"这一件事。
+    _date_mean = _tmp.groupby("date")["ret"].transform("mean").to_numpy(dtype=float)
+    df["ret_tb_excess"] = np.where(
+        ok, ret - _date_mean, np.nan).astype("float32")
+
+    target_col = "ret_tb_excess"
+    ind_applied = False
+    if industry_neutral and industry_col in df.columns:
+        _tmp["ex"] = df["ret_tb_excess"].to_numpy(dtype=float)
+        _tmp["ind"] = df[industry_col].to_numpy()
+        _ind_mean = (_tmp.groupby(["date", "ind"])["ex"]
+                     .transform("mean").to_numpy(dtype=float))
+        df["ret_tb_ind_neutral"] = (_tmp["ex"].to_numpy(dtype=float) - _ind_mean)\
+            .astype("float32")
+        target_col = "ret_tb_ind_neutral"
+        ind_applied = True
+
+    # 辅助 AUC 标签（与目标同源族：由 ret_tb 而非 ret_fwd 决定）。
+    # 为什么需要：质量门主门是 auc_fit（同源二值），但 auc_y_buy 作为诊断字段
+    # 若仍按前向绝对收益算，两种模式之间会看到一个与训练目标无关的数。
+    _pct = _tmp.groupby("date")["ret"].rank(pct=True).to_numpy(dtype=float)
+    df["y_buy_q_tb"] = np.where(
+        ok, (_pct > float(top_quantile)).astype(float), np.nan).astype("float32")
+
+    def _share(mask, values) -> dict:
+        if not mask.any():
+            return {}
+        vc = pd.Series(values[mask]).value_counts(normalize=True)
+        return {str(k): float(v) for k, v in vc.items()}
+
+    # 质量点占比：触轨样本的收益恒等于 ±屏障（扣除成本），在连续目标上形成质量点。
+    # 二值化/排序对这批样本的分辨力必然下降（同样触 +up 的两只股票标签相同）；
+    # 把它量化出来，免得将来有人把"IC 偏低"误判成模型问题。
+    _tie = 0
+    if ok.any():
+        _up_lvl = float(up) - float(cost_rate)
+        _dn_lvl = -float(dn) - float(cost_rate)
+        _r = ret[ok]
+        _tie = int(((np.abs(_r - _up_lvl) < 1e-9)
+                    | (np.abs(_r - _dn_lvl) < 1e-9)).sum())
+
+    meta = {
+        "mode": "triple_barrier",
+        "h": int(h),
+        "up": float(up),
+        "dn": float(dn),
+        "cost_rate": float(cost_rate),
+        # 名义"持有 h 天"实际跨 h+1 根 bar（入场 open[p+1] → 时间止损 close[p+1+h]）
+        "hold_bars": int(h) + 1,
+        "industry_neutral": bool(ind_applied),
+        "target_col": target_col,
+        "n_rows": int(n),
+        "n_valid": int(ok.sum()),
+        "valid_share": float(ok.mean()) if n else 0.0,
+        "n_none": int((bar == "none").sum()),
+        "barrier_share": _share(ok, bar),
+        "label_share": _share(ok, lab),
+        # 质量点：ret_tb 恰等于 +(up−cost) / −(dn+cost) 的行占比（见上方注释）
+        "n_barrier_pinned": _tie,
+        "barrier_pinned_share": float(_tie / int(ok.sum())) if ok.any() else 0.0,
+    }
+    return target_col, meta

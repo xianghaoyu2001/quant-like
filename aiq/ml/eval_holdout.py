@@ -385,6 +385,8 @@ def _paired(a: Sequence[Sequence], b: Sequence[Sequence]) -> dict:
     diffs = [float(da[d]) - float(db[d]) for d in common]
     n = len(diffs)
     mean, std = _mean_std(diffs)
+    if n >= 1 and max(abs(x) for x in diffs) < 1e-15:
+        return {"n": n, "diff_mean": 0.0, "se": 0.0, "t": 0.0}   # 逐日完全相同
     if n < 3:
         return {"n": n, "diff_mean": mean, "se": None, "t": None}
     if std is None or std <= EPS_STD:
@@ -474,3 +476,353 @@ def compare_reports(rep_a: dict, rep_b: dict, *,
             "paired": pa, "in_sample": in_sample,
             "primary": {"a": na, "b": nb},
             "secondary": {"icir_a": icir_a, "icir_b": icir_b}}
+
+
+# ===========================================================================
+# 7) 规则反事实评估：逐日 Top-K × 退出规则网格
+#
+# 为什么需要这一段（T5 的方法论动机）
+# ---------------------------------------------------------------------------
+# 现有风控结论基于「recommendation 表里 214 笔推荐」——那是**经过 11 层过滤器
+# 选择后**才产生的样本：能被推荐的标的本身就是"模型高分 + 未持仓 + 过了冷却/
+# 趋势/利空/LLM/行业配额"的交集。用它评估"止损 8% 好还是 12% 好"，样本既小
+# （214 笔、41 个日期）又带选择偏差（被推荐者天然是当日最强的一小撮）。
+#
+# 正确做法：拿**生产预测的逐日全截面**（prediction 表，每日 3700+ 主轨 / 555
+# 科创）构造"每决策日买 top-K"的反事实组合，在同一批标的上比较不同退出规则。
+# 这样 ① 候选集不受推荐环节筛选；② 规则之间是**同标的配对**，差异只来自退出
+# 时点；③ 样本量按天 × K 扩张一个数量级。
+#
+# 三条必须守住的口径纪律
+# ---------------------------------------------------------------------------
+# 1. **逐日截面**：`top_k_by_day` 只在单日字典内排序，绝不跨日混池（跨日混池会
+#    把"某天模型整体分数偏高"当成选股能力）。
+# 2. **重叠窗口不算独立样本**：相邻决策日的 h=20 持有期高度重叠，故**绝对水平**
+#    的显著性被高估（朴素 t 不可当 p 值用）；但**同日同标的的配对差**在重叠结构
+#    上相互抵消，配对 t 才是这里唯一可信的推断工具。本模块因此只报配对 t，
+#    不报"复利净值曲线"（会把重叠窗口错当连续收益复合）。
+# 3. **买不到的不计入**：买入日一字涨停（open ≥ limit_up）或停牌 → 该标的不进
+#    当日组合（由调用方过滤），避免用"买不到的价"算收益。
+
+RULE_DEFAULTS = {
+    "hold": 20,          # 持有交易日数（= 退出 close 相对入场日的索引偏移）
+    "stop_loss": None,   # 成本止损（正数，如 0.08）；None=关
+    "stop_sigma": None,  # σ 止损（k·σ_h，如 2.0）；None=关；优先于 stop_loss
+    "take_profit": None, # 固定止盈（如 0.15）；None=关
+    "trailing": None,    # 移动止盈（收盘价峰值回撤，如 0.10）；None=关
+    "ma_stop": None,     # 均线止损周期（如 20）；None=关
+    "ma_slope_ok": True, # 均线止损是否要求"均线走平/向上"（生产 exit_reasons 语义）
+    "ma_min_day": 2,     # 均线类规则的最小持有日（生产 days_held>=2）
+    "min_hold_day": 1,   # T+1 硬约束：最早入场次日卖出（设 0 也按下限 1 处理）
+    # ---- 生产语义开关（默认 False/fixed = 保留"理想盘中止损"的反事实口径）----
+    # 生产 `portfolio.rules.exit_reasons` 是**收盘价**判止损、移动止盈只在浮盈时
+    # 启用且线随浮盈收紧（dynamic）、峰值用日内 high 维护。若直接用理想口径的
+    # 结论去改实盘参数，会系统性高估止损/移动止盈的触发率（T4 实证触发率差 2~3x）。
+    "stop_on_close": False,        # True=仅收盘价触发；False=盘中止损(low)/跳空(open)
+    "trailing_mode": "fixed",      # "fixed"=固定比例；"dynamic"=生产动态收紧
+    "trailing_profit_only": False, # True=仅 close>entry 时启用移动止盈（生产）
+    "peak_from_high": False,       # True=峰值用 high 维护（生产）
+}
+
+
+def normalize_rule(rule: dict | None = None) -> dict:
+    """补齐默认值并做取值校验（CLI 与测试共用同一套语义）。"""
+    r = dict(RULE_DEFAULTS)
+    r.update({k: v for k, v in (rule or {}).items() if k in RULE_DEFAULTS})
+    if not isinstance(r["hold"], (int, float)) or r["hold"] < 1:
+        raise ValueError("rule.hold 必须是 >=1 的交易日数")
+    r["hold"] = int(r["hold"])
+    for k in ("stop_loss", "take_profit", "trailing"):
+        v = r[k]
+        if v is not None and not (0 < float(v) < 1):
+            raise ValueError(f"rule.{k} 必须是 (0,1) 或 None")
+        r[k] = (float(v) if v is not None else None)
+    if r["stop_sigma"] is not None:
+        if float(r["stop_sigma"]) <= 0:
+            raise ValueError("rule.stop_sigma 必须是 >0 的 σ 倍数或 None")
+        r["stop_sigma"] = float(r["stop_sigma"])
+    if r["trailing_mode"] not in ("fixed", "dynamic"):
+        raise ValueError("rule.trailing_mode 必须是 fixed 或 dynamic")
+    for k in ("stop_on_close", "trailing_profit_only", "peak_from_high"):
+        r[k] = bool(r[k])
+    r["ma_stop"] = (int(r["ma_stop"]) if r["ma_stop"] else None)
+    r["ma_min_day"] = int(r["ma_min_day"])
+    r["min_hold_day"] = int(r["min_hold_day"])
+    r["ma_slope_ok"] = bool(r["ma_slope_ok"])
+    return r
+
+
+def top_k_by_day(scores_by_day: dict, k: int) -> dict:
+    """{day: {symbol: score}} → {day: [symbol,...]}（逐日截面 top-K）。
+
+    逐日**独立**排序：只在单日字典内比较，结构上不可能跨日混池。
+    分值并列时按 symbol 升序（确定性，不依赖 dict 插入序）。
+    """
+    if k is None or int(k) <= 0:
+        raise ValueError("k 必须为正整数")
+    out: dict[str, list[str]] = {}
+    for day in sorted(scores_by_day):
+        sc = scores_by_day[day] or {}
+        clean = [(s, float(v)) for s, v in sc.items()
+                 if v is not None and np.isfinite(v)]
+        clean.sort(key=lambda kv: (-kv[1], kv[0]))
+        out[str(day)] = [s for s, _v in clean[:int(k)]]
+    return out
+
+
+def simulate_holding(path: dict, rule: dict | None = None,
+                     cost_rate: float = 0.0) -> dict:
+    """单标的一条持有路径 → 退出时点/价格/原因/净收益（纯函数）。
+
+    path: {"open": [...], "high": [...], "low": [...], "close": [...],
+           "ma": [...]?}，**索引 0 = 入场日（T+1）**，长度必须 > rule["hold"]。
+    `ma` 为与 path 对齐的 as-of 均线（可含 NaN）。
+
+    退出优先级（同日内）：成本止损 → 固定止盈 → 移动止盈 → 均线止损 → 到期。
+    买入日（index 0）不可卖（T+1），故退出规则从 `min_hold_day` 起生效。
+
+    **两种口径**：
+    - 默认（stop_on_close=False/trailing_mode=fixed）= 理想反事实：盘中止损、
+      固定比例移动止盈。用于研究"规则本身有没有信息"。
+    - 生产语义（stop_on_close=True/trailing_mode=dynamic/trailing_profit_only=True/
+      peak_from_high=True）= 复刻 `portfolio.rules.exit_reasons`：收盘价判止损、
+      仅浮盈时启用移动止盈且线随浮盈收紧、峰值用日内 high。**要回答"实盘参数
+      该不该改"，必须用这套口径**；理想口径会高估止损/止盈触发率。
+
+    返回 {entry, exit_idx, exit_price, reason, gross_ret, net_ret, triggered}
+    """
+    r = normalize_rule(rule)
+    o = np.asarray(path["open"], dtype="float64")
+    h = np.asarray(path["high"], dtype="float64")
+    l = np.asarray(path["low"], dtype="float64")
+    c = np.asarray(path["close"], dtype="float64")
+    hold = int(r["hold"])
+    if len(c) <= hold:
+        raise ValueError(f"路径长度 {len(c)} 不足 hold+1={hold + 1}")
+    entry = float(o[0])
+    if not np.isfinite(entry) or entry <= 0:
+        raise ValueError("入场价非法")
+    # 生产语义：峰值从**入场价**起、用日内 high 维护；理想口径用首日收盘。
+    peak = float(entry if r["peak_from_high"] else c[0])
+    first = max(1, int(r["min_hold_day"]))
+    # 均线周期必须与规则一致：path 可同时带 ma10/ma20（多规则共用一条路径）。
+    _ma_key = f"ma{int(r['ma_stop'])}" if r["ma_stop"] is not None else "ma"
+    _ma_raw = path.get(_ma_key) if path.get(_ma_key) is not None else path.get("ma")
+    ma = np.asarray(_ma_raw, dtype="float64") if _ma_raw is not None else None
+
+    exit_idx, exit_price, reason = hold, float(c[hold]), "到期"
+    # 成本止损线：σ 模式优先（k·σ_h，来自 path["sigma_h"]），缺 σ → 回退固定
+    # 百分比（与生产 exit_reasons 的"风控不得因缺数据静默失效"一致）。
+    _stop_frac = None
+    _stop_tag = "成本止损"
+    _sigma_h = path.get("sigma_h")
+    if r["stop_sigma"] is not None and _sigma_h is not None:
+        try:
+            _sh = float(_sigma_h)
+        except (TypeError, ValueError):
+            _sh = float("nan")
+        if np.isfinite(_sh) and _sh > 0:
+            _stop_frac = float(r["stop_sigma"]) * _sh
+            _stop_tag = "σ止损"
+    if _stop_frac is None and r["stop_loss"] is not None:
+        _stop_frac = float(r["stop_loss"])
+        _stop_tag = "成本止损"
+    for j in range(first, hold + 1):
+        if _stop_frac is not None:
+            trig = entry * (1.0 - _stop_frac)
+            if r["stop_on_close"]:
+                # 生产 exit_reasons：只看收盘价（不做盘中止损/跳空分支）
+                if np.isfinite(c[j]) and c[j] <= trig:
+                    exit_idx, exit_price, reason = j, float(c[j]), f"{_stop_tag}(收盘)"
+                    break
+            else:
+                if o[j] <= trig:
+                    exit_idx, exit_price, reason = j, float(o[j]), f"{_stop_tag}(跳空)"
+                    break
+                if l[j] <= trig:
+                    exit_idx, exit_price, reason = j, float(trig), _stop_tag
+                    break
+        if r["take_profit"] is not None:
+            trig = entry * (1.0 + r["take_profit"])
+            if o[j] >= trig:
+                exit_idx, exit_price, reason = j, float(o[j]), "止盈(跳空)"
+                break
+            if h[j] >= trig:
+                exit_idx, exit_price, reason = j, float(trig), "止盈"
+                break
+        if r["trailing"] is not None:
+            if r["peak_from_high"]:
+                peak = max(peak, float(h[j]) if np.isfinite(h[j]) else float(c[j]))
+            else:
+                peak = max(peak, float(c[j]))
+            if peak > 0 and np.isfinite(c[j]):
+                # 生产：只在浮盈时启用；线随浮盈收紧（pnl 40% 封顶 → 最紧 60%×trailing）
+                if not (r["trailing_profit_only"] and c[j] <= entry):
+                    pnl = c[j] / entry - 1.0
+                    if r["trailing_mode"] == "dynamic":
+                        thr = max(0.05, r["trailing"]
+                                  * (1.0 - min(max(pnl, 0.0), 0.4)))
+                    else:
+                        thr = r["trailing"]
+                    if (c[j] / peak - 1.0) <= -thr:
+                        exit_idx, exit_price, reason = j, float(c[j]), "移动止盈"
+                        break
+        if r["ma_stop"] is not None and ma is not None and j >= int(r["ma_min_day"]):
+            mj = ma[j] if j < len(ma) else np.nan
+            mp = ma[j - 1] if 0 <= j - 1 < len(ma) else np.nan
+            if np.isfinite(mj) and np.isfinite(c[j]) and c[j] < mj:
+                ok = True
+                if r["ma_slope_ok"]:
+                    ok = bool(np.isfinite(mp) and mj >= mp * 0.995)
+                if ok:
+                    exit_idx, exit_price, reason = j, float(c[j]), "均线止损"
+                    break
+    gross = exit_price / entry - 1.0
+    return {"entry": entry, "exit_idx": int(exit_idx),
+            "exit_price": float(exit_price), "reason": reason,
+            "gross_ret": float(gross),
+            "net_ret": float(gross - cost_rate),
+            "triggered": bool(exit_idx < hold)}
+
+
+def rule_panel_report(picks_by_day: dict, paths: dict, rule: dict | None = None,
+                      cost_rate: float = 0.0, min_names: int = 1) -> dict:
+    """逐日「等权买入 top-K + 统一退出规则」→ 组合收益序列与退出原因分布。
+
+    picks_by_day: {day: [symbol,...]}（`top_k_by_day` 的输出）
+    paths: {(day, symbol): path_dict}（缺该键 = 当日买不到/无行情 → 跳过该标的）
+    min_names: 当日有效标的少于此数则整天跳过（避免单票日主导）
+
+    返回 {rule, n_days, n_trades, n_skipped, daily_net:[[day,ret]],
+          mean_net, std_net, hit_rate, avg_exit_idx, reason_mix, reason_share}
+    """
+    r = normalize_rule(rule)
+    daily: list[list] = []
+    reasons: dict[str, int] = {}
+    exit_idxs: list[int] = []
+    n_skip = 0
+    for day in sorted(picks_by_day):
+        rets = []
+        day_reasons: dict[str, int] = {}
+        day_exits: list[int] = []
+        for sym in picks_by_day[day]:
+            p = paths.get((day, sym))
+            if not p:
+                n_skip += 1
+                continue
+            try:
+                sim = simulate_holding(p, r, cost_rate)
+            except ValueError:
+                n_skip += 1
+                continue
+            rets.append(sim["net_ret"])
+            day_reasons[sim["reason"]] = day_reasons.get(sim["reason"], 0) + 1
+            day_exits.append(sim["exit_idx"])
+        if len(rets) < max(1, int(min_names)):
+            continue
+        daily.append([str(day), float(np.mean(rets))])
+        # 只统计**进入面板**的交易日：min_names 剔除的日子不能算进 n_trades，
+        # 否则会出现 n_days=0 却 n_trades>0 的自相矛盾样本量。
+        for k, v in day_reasons.items():
+            reasons[k] = reasons.get(k, 0) + v
+        exit_idxs.extend(day_exits)
+    vals = [v for _d, v in daily]
+    mean, std = _mean_std(vals)
+    tot = sum(reasons.values())
+    den = tot or 1  # 仅用于比率为空时避免除零；n_trades 必须如实为 0
+    ordered = sorted(reasons.items(), key=lambda kv: -kv[1])
+    return {"rule": r, "n_days": len(daily), "n_trades": int(tot),
+            "n_skipped": n_skip, "daily_net": daily,
+            "mean_net": mean, "std_net": std,
+            "hit_rate": (float(np.mean([v > 0 for v in vals])) if vals else None),
+            "avg_exit_idx": (float(np.mean(exit_idxs)) if exit_idxs else None),
+            "reason_mix": dict(ordered),
+            "reason_share": {k: v / den for k, v in ordered}}
+
+
+def newey_west_t(series: Sequence[float], lags: int) -> dict:
+    """均值的 HAC(Newey-West) t —— 处理**重叠持有期**造成的自相关。
+
+    为什么必须做：相邻决策日的 h=20 持有期共享大部分日历区间，逐期收益序列
+    天然正自相关。此时朴素 t = mean/(std/√n) 把标准误低估，把"止损 12% 显著
+    更好"变成假象。HAC 用 Bartlett 核修正。
+
+    Var_NW = [γ0 + 2Σ_{j=1..L}(1 - j/(L+1))γ_j] / n，L = min(lags, n//2)
+    （L 与 n 同阶时 Bartlett 权重不稳，故对 n//2 截断，返回里说明实际用的 L）。
+
+    返回 {mean, se_nw, t_nw, lags_used, n, se_naive, t_naive}。
+    """
+    x = np.asarray([v for v in series if v is not None and np.isfinite(v)],
+                   dtype="float64")
+    n = x.size
+    if n < 3:
+        return {"mean": (float(x.mean()) if n else None), "se_nw": None,
+                "t_nw": None, "lags_used": 0, "n": int(n),
+                "se_naive": None, "t_naive": None}
+    m = float(x.mean())
+    e = x - m
+    L = int(max(0, min(int(lags), n // 2)))
+    # 自协方差统一用 1/(n-1)（与 _paired 的 ddof=1 同族）——这样 L=0 时
+    # t_nw 与 _paired 的朴素 t 完全相等，报表里两列可直接对照。
+    den = max(n - 1, 1)
+    gamma0 = float(np.dot(e, e) / den)
+    var = gamma0
+    for j in range(1, L + 1):
+        gj = float(np.dot(e[j:], e[:-j]) / den)
+        var += 2.0 * (1.0 - j / (L + 1.0)) * gj
+    var = var / n
+    # 零方差容差（常数序列的浮点残差 ~1e-18，不能当成"有方差"）
+    se_nw = float(math.sqrt(var)) if var > EPS_STD ** 2 else None
+    # 朴素标准误与 HAC 同族（γ0/n，γ0 用 ddof=1）→ L=0 时 t_nw ≡ t_naive，
+    # 也 ≡ _paired 的 t，"关闭修正"是连续端点而非另一套口径。
+    se_naive = float(math.sqrt(gamma0 / n)) if gamma0 > EPS_STD ** 2 else None
+    return {"mean": m, "se_nw": se_nw,
+            "t_nw": (m / se_nw) if se_nw else None,
+            "lags_used": L, "n": int(n), "se_naive": se_naive,
+            "t_naive": (m / se_naive) if se_naive else None}
+
+
+def _as_map(series: Sequence[Sequence]) -> dict:
+    """[[day, val], ...] → {day: val}（配对对齐用）。"""
+    return {str(d)[:10]: float(v) for d, v in series}
+
+
+def compare_variants(base: dict, var: dict, name_base: str = "baseline",
+                     name_var: str = "variant",
+                     hac_lags: int | None = None) -> dict:
+    """两个规则变体的同日配对比较（唯一可信的推断口径，见模块注释）。
+
+    hac_lags: Newey-West 滞后阶数；None 时取持有期（持有期长度≈重叠度）。
+    **判定用 HAC t**，朴素 t 一并返回供对照（两者差距大 = 重叠确实严重）。
+
+    返回 {paired, nw, verdict, meaning, base_mean, var_mean, delta, n_days}。
+    verdict：VAR_BETTER / VAR_WORSE / WEAK_* / SAME（|t|<1 视为无差异）。
+    """
+    # 方向：diff = var - base（t>0 ⇒ 变体更好）。方向写反会让整张表读反，务必保持。
+    pa = _paired(var["daily_net"], base["daily_net"])
+    da, db = _as_map(var["daily_net"]), _as_map(base["daily_net"])
+    common = sorted(set(da) & set(db))
+    series = [da[d] - db[d] for d in common]
+    L = int(hac_lags if hac_lags is not None
+            else ((var.get("rule") or {}).get("hold")
+                  or (base.get("rule") or {}).get("hold") or 0))
+    nw = newey_west_t(series, L) if series else None
+    t = (nw or {}).get("t_nw")
+    if t is None:
+        t = pa.get("t")
+    dm = pa.get("diff_mean")
+    if t is None:
+        verdict, meaning = "INCONCLUSIVE", "配对日期不足"
+    elif t >= T_CLEAR:
+        verdict, meaning = "VAR_BETTER", "变体更好（HAC t≥2，同日配对）"
+    elif t <= -T_CLEAR:
+        verdict, meaning = "VAR_WORSE", "变体更差（HAC t≤-2，同日配对）"
+    elif abs(t) >= T_WEAK:
+        verdict = "WEAK_BETTER" if t > 0 else "WEAK_WORSE"
+        meaning = "弱倾向（1≤|t|<2），加样本/加天数再判"
+    else:
+        verdict, meaning = "SAME", "无统计差异（|t|<1）"
+    return {"paired": pa, "nw": nw, "verdict": verdict, "meaning": meaning,
+            "base_mean": base.get("mean_net"), "var_mean": var.get("mean_net"),
+            "delta": dm, "n_days": pa.get("n"), "name_base": name_base,
+            "name_var": name_var}

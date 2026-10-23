@@ -43,6 +43,115 @@ def _asof_upper(now) -> str:
     return s
 
 
+def _selection_industry_map(store) -> dict[str, str] | None:
+    """决策期行业映射（申万）：只读 instrument.industry，**绝不触发网络抓取**。
+
+    直接用 SQL 而不是 `aiq.data.industry.load_industry_map`：后者在
+    instrument.industry 为空时会去东财抓取落库（决策路径里做网络 IO =
+    周期被拖慢/被墙时静默失效）。拿不到就返回 None（行业约束自动退化为
+    旧行为），不阻断周期。
+    """
+    if store is None:
+        return None
+    try:
+        rows = store.query(
+            "SELECT symbol, industry FROM instrument "
+            "WHERE industry IS NOT NULL AND industry != ''")
+        if not rows:
+            return None
+        return {str(r["symbol"]).zfill(6): str(r["industry"]) for r in rows}
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("行业映射加载失败（行业约束本次不生效）: %s", _e)
+        return None
+
+
+def _ret20_frame(features: pd.DataFrame | None) -> pd.DataFrame | None:
+    """{industry: 20 日动量中位}——用当日 as-of 特征的 f_ret_20 汇总。
+
+    f_ret_20 是特征层逐股 20 日收益（as-of 安全）；行业动量取行业内中位数，
+    比均值抗个别暴涨股。样本 <3 只的行业不给值（不参与比较）。
+    """
+    if features is None or "f_ret_20" not in features.columns:
+        return None
+    try:
+        f = features[["symbol", "f_ret_20"]].copy()
+        f["symbol"] = f["symbol"].astype(str).str.zfill(6)
+        f = f.dropna(subset=["f_ret_20"])
+        if f.empty:
+            return None
+        return f
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("行业动量特征整理失败: %s", _e)
+        return None
+
+
+def _industry_beta_gate(recs: list[dict], features: pd.DataFrame | None,
+                        industry_map: dict[str, str] | None,
+                        beta_cfg: dict, cycle_id: str = "") -> None:
+    """行业贝塔闸门（**默认关闭**，2026-10-23 T4）：组合行业动量过弱 → 降仓。
+
+    语义：把当前 buy 候选所在行业的 20 日动量中位（用当日 as-of f_ret_20 的
+    行业内中位数）与"全行业动量中位"比较；若相对值 < `min_rel_momentum`
+    （默认 -5%），按 `action` 处理：
+      - "skip"     ：本批 buy 全部降级 hold（当日不建仓）
+      - "downsize"：只保留 final_score 最高的 ceil(k/2) 只
+
+    ⚠️ 实测结论（2026-07-30~09-15，prediction 31 个决策日）：该规则**方向是反的**。
+    星轨"组合行业动量弱于市场"的日子，后续 top-4 毛 alpha 反而更高
+    （+3.55% vs 强动量组 -0.10%），Spearman(相对行业动量, 当日 alpha) = -0.408
+    (p=0.02)；主板 -0.265 (p=0.14)。机理：20 日行业动量在 20 日持有期上均值
+    回复，追强/避弱都会砍掉反弹段。因此默认关闭；只有在"降仓"被证明能改善
+    回撤（而非收益）时才建议在 bear/低宽度场景单独启用。
+    见 research/_audit_E/t4_beta_timing.py。
+    """
+    if not recs or not industry_map or not beta_cfg.get("enabled", False):
+        return
+    f = _ret20_frame(features)
+    if f is None:
+        logger.info("行业贝塔闸门跳过：无 f_ret_20 特征")
+        return
+    f["industry"] = f["symbol"].map(industry_map)
+    f = f.dropna(subset=["industry"])
+    if f.empty:
+        return
+    per_ind = f.groupby("industry")["f_ret_20"].median()
+    if len(per_ind) < 5:
+        logger.info("行业贝塔闸门跳过：行业样本 %d < 5", len(per_ind))
+        return
+    mkt_med = float(per_ind.median())
+    buys = [r for r in recs if r["action"] == "buy"]
+    if not buys:
+        return
+    basket = per_ind.reindex([industry_map.get(str(r["symbol"]).zfill(6), "")
+                              for r in buys]).dropna()
+    if basket.empty:
+        return
+    rel = float(basket.median()) - mkt_med
+    thr = float(beta_cfg.get("min_rel_momentum", -0.05))
+    logger.info("[%s] 行业贝塔：组合行业中位动量 %+.2f%% vs 全行业 %+.2f%% "
+                "→ 相对 %+.2f%%（阈值 %+.2f%%）", cycle_id,
+                float(basket.median()) * 100, mkt_med * 100, rel * 100, thr * 100)
+    if rel >= thr:
+        return
+    action = str(beta_cfg.get("action", "downsize") or "downsize")
+    if action == "skip":
+        for r in buys:
+            r["action"] = "hold"
+            r["is_candidate"] = False
+            r["reasons"].append(
+                f"行业贝塔闸门：组合行业中位动量 {rel:+.1%} 弱于市场 "
+                f"{thr:+.1%}，本批空仓")
+        return
+    keep_n = max(1, (len(buys) + 1) // 2)
+    buys.sort(key=lambda r: -float(r.get("final_score") or 0))
+    for r in buys[keep_n:]:
+        r["action"] = "hold"
+        r["is_candidate"] = False
+        r["reasons"].append(
+            f"行业贝塔闸门：组合行业中位动量 {rel:+.1%} 弱于市场，降仓至 {keep_n} 只")
+
+
+
 def _adaptive_trend_filter(recs: list[dict],
                            bars_map: dict[str, pd.DataFrame | None],
                            regime: str | None = None,
@@ -225,9 +334,31 @@ def build_decision_chain(cfg: dict,
     # **分板块双轨（sleeve，见 docs/audit_20261022/D_signals.md §6）后应保持
     # 关闭**——双轨后每轨内部天然同板、单池即是正确口径，再分池 = 轨内二次扭曲。
     _pool_bm = board_map if bool(sig.get("board_pool_normalize", False)) else None
+    # ---- P（2026-10-23 T4 行业暴露）：行业感知选股（默认沿用 max_per_industry_topk）----
+    # 背景：行业约束原先只在选完 top-K 之后由 risk_rules.enforce_topk_industry_cap
+    # 事后降级——top-K 里同行业超配的候选被改 hold，**名额直接丢掉**（星轨只有
+    # 4 个仓位，丢 1 只 = 25% 资金闲置）。改成选择阶段就带行业上限 + 次优补位：
+    # 名额始终填满，行业暴露同样受限。
+    # 兼容：signals.industry_selection.enabled 显式 false 可回退旧行为；
+    # 未配置 max_per_industry 时沿用 signals.max_per_industry_topk（现网=2）。
+    _ind_cfg = sig.get("industry_selection") or {}
+    _ind_cap = int(_ind_cfg.get("max_per_industry")
+                   or sig.get("max_per_industry_topk", 2) or 0)
+    _ind_on = bool(_ind_cfg.get("enabled", _ind_cap > 0)) and _ind_cap > 0
+    # 行业映射有**两个**消费方：选股阶段（_ind_on）和漏斗末端的行业贝塔闸门。
+    # 旧实现只在 _ind_on 时加载，导致"选股关、贝塔开"时闸门拿到 None 静默空转
+    # （test_chain_beta_gate_only_when_enabled 暴露）。
+    _beta_cfg = sig.get("industry_beta") or {}
+    _need_ind = _ind_on or bool(_beta_cfg.get("enabled", False))
+    _ind_map = _selection_industry_map(store) if _need_ind else None
+    if _ind_on and _ind_map is None:
+        logger.warning("[%s] 行业约束开启但无行业映射（instrument.industry 空），"
+                       "本次退化为纯分数选股", cycle_id)
     recs = combine(ml_scores_adj, news_scores, agent_verdicts,
                    holdings=holdings_set, board_map=_pool_bm,
-                   top_k_recommend=int(sig.get("top_k_recommend", 5)))
+                   top_k_recommend=int(sig.get("top_k_recommend", 5)),
+                   industry_map=_ind_map,
+                   max_per_industry=_ind_cap if _ind_on else 0)
     # P（2026-08-26 可观测性）：combine 漏斗起点打点
     logger.info("[%s] combine: ml_scores=%d -> recs=%d (top_k=%d)",
                 cycle_id, len(ml_scores_adj or {}), len(recs),
@@ -401,5 +532,11 @@ def build_decision_chain(cfg: dict,
             for r in _bs[_max_low:]:
                 r["action"] = "hold"
                 r["reasons"].append(f"低宽度建仓平滑：仅保留前 {_max_low} 只")
+
+    # ---- P（2026-10-23 T4）：行业贝塔闸门（默认关闭）----
+    # 放在漏斗最后 = 作用于**最终买入篮子**（前面各层已过滤完）。
+    # 实测该规则方向为负（见 `_industry_beta_gate` docstring），默认关。
+    if _beta_cfg.get("enabled", False):
+        _industry_beta_gate(recs, features, _ind_map, _beta_cfg, cycle_id)
 
     return recs, regime

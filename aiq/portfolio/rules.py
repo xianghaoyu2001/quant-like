@@ -15,12 +15,22 @@ def exit_reasons(*, close: float, avg_cost: float | None, peak: float | None,
                  rsi14: float | None = None,
                  bias_ma20: float | None = None,
                  mom5: float | None = None,
-                 mom20: float | None = None) -> list[str]:
+                 mom20: float | None = None,
+                 sigma_h: float | None = None) -> list[str]:
     """持仓退出规则——唯一实现。返回触发理由列表（空=不卖）。
 
     rules 键：time_stop_days / stop_loss_pct / trailing_stop_pct /
     ma_stop_period / event_sell_threshold（与 config risk_rules 同名）。
     语义对齐实盘 apply_risk_rules 原有行为（逐条搬移，非新设计）。
+
+    T1（2026-10-23 波动率归一化）：**σ 止损**（与固定百分比并存、可切换）
+      - stop_loss_sigma: float  止损线 = k·σ_h（0=关闭，走 stop_loss_pct）
+      - sigma_h: float | None   持有期 h 日的波动（σ_daily·√h），调用方现算传入；
+                                为 None 时**回退固定 stop_loss_pct**——风控不得
+                                因缺数据而静默失效。
+      动因（225 笔实测）：固定 -8%/-12% ≈ 0.46σ（20 日），89.8% 的持仓止损
+      距离 <1σ；零漂移下 0.46σ 的噪声触发概率 ≈32%，与实测主板 29% 触发率
+      吻合——固定线主要在给噪声买单（个股年化波动跨度 7.8 倍）。
 
     P（2026-08-15 高位抛售，默认关）：进攻型退出——高位主动了结，非防守。
       - sell_high_rsi: bool      RSI(14)>阈值（默认75）→ 超买抛售
@@ -31,18 +41,29 @@ def exit_reasons(*, close: float, avg_cost: float | None, peak: float | None,
     """
     time_stop = int(rules.get("time_stop_days", 15))
     stop_loss = float(rules.get("stop_loss_pct", 0.08))
+    stop_sigma_k = float(rules.get("stop_loss_sigma", 0.0) or 0.0)
     trailing = float(rules.get("trailing_stop_pct", 0.10))
     event_thr = float(rules.get("event_sell_threshold", -0.4))
     reasons: list[str] = []
+
+    # 成本止损线：σ 模式优先（k·σ_h），σ 不可用 → 回退固定百分比（不静默失效）
+    stop_line = 0.0
+    stop_desc = ""
+    if stop_sigma_k > 0 and sigma_h is not None and sigma_h > 0:
+        stop_line = stop_sigma_k * float(sigma_h)
+        stop_desc = f"{stop_sigma_k:g}σ×{float(sigma_h):.1%}"
+    elif stop_loss > 0:
+        stop_line = stop_loss
+        stop_desc = f"-{stop_loss:.0%}"
 
     # 时间止损：持有过久强制复核（当日买入冷却期内不触发）
     if not bought_today and days_held >= time_stop:
         reasons.append(f"持有 {days_held} 交易日强制复核")
     # 成本止损
-    if avg_cost and avg_cost > 0:
+    if stop_line > 0 and avg_cost and avg_cost > 0:
         pnl_pct = close / avg_cost - 1.0
-        if pnl_pct <= -stop_loss:
-            reasons.append(f"跌破成本 {pnl_pct:.1%}（止损线 -{stop_loss:.0%}）")
+        if pnl_pct <= -stop_line:
+            reasons.append(f"跌破成本 {pnl_pct:.1%}（止损线 -{stop_line:.1%} {stop_desc}）")
     # 动态止盈：峰值回撤（盈利越厚线越紧）
     # P（2026-08-15 A/B）：trailing_fixed=true 时用 backtrader/vnpy 式固定比例
     # 移动止损（stop = peak×(1-trailing)，dd<=-trailing 触发）——对比"浮盈越厚线越紧"
@@ -103,3 +124,84 @@ def free_slots(n_hold: int, n_sell: int, max_positions: int) -> int:
     if max_positions <= 0:
         return 1 << 30  # 不限制
     return max(0, max_positions - n_hold + n_sell)
+
+
+# ---------------------------------------------------------------------------
+# T1（2026-10-23 波动率归一化）：σ 估计 / 等风险仓位
+# ---------------------------------------------------------------------------
+
+def sigma_daily_from_bars(bars, window: int = 60) -> float | None:
+    """日频收益标准差 σ_daily（**现算**，不依赖特征列 f_volatility_20）。
+
+    bars: as-of 切片（只含决策日及之前、按 trade_date 升序的日线）；None/不足 →
+    None（调用方回退固定百分比止损——风控不得因缺数据静默失效）。
+
+    T1 动因：个股年化波动跨度 7.8 倍（17%~134%），固定 -8% 止损对不同标的
+    相当于 0.2σ~1.6σ，同一根线在不同标的上的风险语义完全不同。
+    坑：bars 未按 trade_date 排序时 pct_change 会把跨日**倒序**差当成一次跳变，
+    造出假 σ（实测踩过）——此处若发现 trade_date 非单调递增会重排兜底，但调用方
+    仍必须自己传 as-of 切片（重排救不了未来数据）。
+    """
+    if bars is None:
+        return None
+    try:
+        if "close" not in getattr(bars, "columns", ()) or len(bars) == 0:
+            return None
+        df = bars
+        if "trade_date" in df.columns and not df["trade_date"].is_monotonic_increasing:
+            df = df.sort_values("trade_date")
+        closes = df["close"].astype(float).tail(int(window) + 1)
+        if len(closes) < 21:
+            return None
+        rets = closes.pct_change().dropna()
+        rets = rets[rets.abs() < 1.0]          # 去 NaN/inf/脏数据（>100% 日收益）
+        if len(rets) < 20:
+            return None
+        sd = float(rets.std(ddof=1))
+        return sd if sd == sd and sd > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def sigma_horizon(sigma_daily: float | None, horizon: int = 20) -> float | None:
+    """持有期 h 日的波动 σ_h = σ_daily × √h（零漂移随机游走近似）。
+
+    h 应取模型的预测周期（ml.label_h，默认 20）——止损距离与持有期同尺度才可比。
+    """
+    if sigma_daily is None or not (sigma_daily > 0) or horizon <= 0:
+        return None
+    return float(sigma_daily) * float(horizon) ** 0.5
+
+
+def sigma_position_fracs(sigma_ann: dict[str, float | None], base_frac: float,
+                         rules: dict) -> dict[str, float]:
+    """等风险仓位：position_frac_i = target_risk / σ_ann_i，带上下限截断。
+
+    rules 键（config risk_rules 同名，全部默认关闭/宽松）：
+      position_risk_target: float      每只标的的年化风险预算（**0=关闭** → 全部 base_frac）
+      position_sigma_floor_mult: float 单只仓位下限 = base_frac × 此倍率（默认 0.5）
+      position_sigma_cap_mult: float   单只仓位上限 = base_frac × 此倍率（默认 2.0）
+
+    σ 不可用（None/≤0/NaN）→ 该只**用 base_frac**（不放大也不缩小，保守）。
+    关闭时返回 {sym: base_frac}，与旧行为逐字一致（默认不改变实盘）。
+    """
+    syms = list(sigma_ann)
+    if not syms:
+        return {}
+    target = float(rules.get("position_risk_target", 0.0) or 0.0)
+    if target <= 0 or base_frac <= 0:
+        return {s: float(base_frac) for s in syms}
+    lo = float(base_frac) * float(rules.get("position_sigma_floor_mult", 0.5) or 0.5)
+    hi = float(base_frac) * float(rules.get("position_sigma_cap_mult", 2.0) or 2.0)
+    out: dict[str, float] = {}
+    for s in syms:
+        sd = sigma_ann.get(s)
+        try:
+            sd = float(sd) if sd is not None else None
+        except (TypeError, ValueError):
+            sd = None
+        if sd is None or not (sd > 0) or sd != sd:
+            out[s] = float(base_frac)
+            continue
+        out[s] = min(max(target / sd, lo), hi)
+    return out

@@ -370,3 +370,437 @@ def test_outputs_are_json_serializable():
            "corr": pred_correlation(p, p, d),
            "oos": check_oos({"m": "2026-01-01"}, "2026-05-01")}
     json.dumps(rep)          # 不抛异常即合格
+
+# ===========================================================================
+# 7) 规则反事实评估（task-12 / T5）
+# ===========================================================================
+
+from aiq.ml.eval_holdout import (RULE_DEFAULTS, compare_variants, normalize_rule,
+                                rule_panel_report, simulate_holding, top_k_by_day)
+
+
+# ---- 构造器：索引 0 = 入场日（T+1） ----
+def _path(opens, highs=None, lows=None, closes=None, ma=None):
+    n = len(opens)
+    closes = closes if closes is not None else list(opens)
+    highs = highs if highs is not None else [max(o, c) for o, c in zip(opens, closes)]
+    lows = lows if lows is not None else [min(o, c) for o, c in zip(opens, closes)]
+    p = {"open": list(opens), "high": list(highs), "low": list(lows),
+         "close": list(closes)}
+    if ma is not None:
+        p["ma"] = list(ma)
+    return p
+
+
+def _flat(n=8, px=10.0):
+    return _path([px] * n)
+
+
+# ---- top_k_by_day：逐日截面纪律 ----
+def test_top_k_by_day_is_per_day_only():
+    """同一 symbol 在不同日的分数绝不互相影响（不跨日混池）。"""
+    scores = {"2026-08-03": {"A": 5.0, "B": 1.0, "C": 3.0},
+              "2026-08-04": {"A": 0.1, "B": 9.0, "C": 2.0}}
+    got = top_k_by_day(scores, k=2)
+    assert got["2026-08-03"] == ["A", "C"]
+    assert got["2026-08-04"] == ["B", "C"]      # A 是次日最高分但当日最低
+    assert got["2026-08-03"] != got["2026-08-04"]
+
+
+def test_top_k_by_day_ties_are_deterministic():
+    scores = {"d1": {"C": 1.0, "A": 1.0, "B": 1.0}}
+    assert top_k_by_day(scores, k=2)["d1"] == ["A", "B"]   # 并列按 symbol 升序
+    assert top_k_by_day(scores, k=99)["d1"] == ["A", "B", "C"]
+
+
+def test_top_k_by_day_filters_nonfinite_and_validates_k():
+    scores = {"d1": {"A": float("nan"), "B": 2.0, "C": None, "D": float("inf")}}
+    assert top_k_by_day(scores, k=5)["d1"] == ["B"]
+    with pytest.raises(ValueError):
+        top_k_by_day(scores, k=0)
+    with pytest.raises(ValueError):
+        top_k_by_day(scores, k=-1)
+
+
+def test_top_k_by_day_sorted_days():
+    got = top_k_by_day({"2026-08-05": {"A": 1.0}, "2026-08-03": {"B": 1.0}}, k=1)
+    assert list(got) == ["2026-08-03", "2026-08-05"]
+
+
+# ---- normalize_rule ----
+def test_normalize_rule_defaults_and_validation():
+    r = normalize_rule()
+    assert r["hold"] == RULE_DEFAULTS["hold"]
+    assert r["stop_loss"] is None and r["ma_stop"] is None
+    assert normalize_rule({"hold": 5, "stop_loss": 0.08})["hold"] == 5
+    assert normalize_rule({"stop_loss": None})["stop_loss"] is None
+    for bad in ({"hold": 0}, {"hold": -3}, {"stop_loss": 1.5},
+                {"stop_loss": 0}, {"take_profit": -0.1}):
+        with pytest.raises(ValueError):
+            normalize_rule(bad)
+
+
+# ---- simulate_holding：无规则 = 到期 ----
+def test_simulate_hold_to_expiry():
+    p = _path([10.0, 10.2, 10.4, 10.6, 10.8, 11.0])
+    s = simulate_holding(p, {"hold": 3}, cost_rate=0.0)
+    assert s["exit_idx"] == 3 and s["reason"] == "到期"
+    assert s["exit_price"] == pytest.approx(10.6)
+    assert s["gross_ret"] == pytest.approx(0.06)
+    assert s["triggered"] is False
+
+
+def test_simulate_applies_round_trip_cost():
+    p = _path([10.0, 10.5])
+    s = simulate_holding(p, {"hold": 1}, cost_rate=0.003)
+    assert s["gross_ret"] == pytest.approx(0.05)
+    assert s["net_ret"] == pytest.approx(0.047)
+
+
+def test_simulate_rejects_short_path():
+    with pytest.raises(ValueError):
+        simulate_holding(_path([10.0, 10.1]), {"hold": 5})
+    with pytest.raises(ValueError):
+        simulate_holding(_path([0.0] * 6), {"hold": 5})
+
+
+# ---- 成本止损 ----
+def test_simulate_stop_loss_intraday_fills_at_trigger():
+    """盘中跌破 -8% → 按触发价 9.2 成交（不是收盘价）。"""
+    p = _path(opens=[10.0, 10.0, 10.1, 9.6, 9.3, 9.3],
+              highs=[10.1, 10.2, 10.2, 9.7, 9.4, 9.3],
+              lows=[9.95, 9.9, 9.5, 9.1, 9.2, 9.3],
+              closes=[10.0, 10.1, 9.6, 9.3, 9.3, 9.3])
+    s = simulate_holding(p, {"hold": 5, "stop_loss": 0.08}, cost_rate=0.0)
+    assert s["exit_idx"] == 3 and s["reason"] == "成本止损"
+    assert s["exit_price"] == pytest.approx(9.2)
+    assert s["gross_ret"] == pytest.approx(-0.08)
+    assert s["triggered"] is True
+
+
+def test_simulate_stop_loss_gap_down_fills_at_open():
+    """跳空低开跌破止损 → 按开盘价 9.0 成交（比触发价更差，方向保守）。"""
+    p = _path(opens=[10.0, 10.0, 10.1, 9.0, 9.0, 9.0],
+              highs=[10.1, 10.2, 10.2, 9.1, 9.0, 9.0],
+              lows=[9.95, 9.9, 9.5, 8.9, 9.0, 9.0],
+              closes=[10.0, 10.1, 9.6, 9.0, 9.0, 9.0])
+    s = simulate_holding(p, {"hold": 5, "stop_loss": 0.08}, cost_rate=0.0)
+    assert s["reason"] == "成本止损(跳空)"
+    assert s["exit_price"] == pytest.approx(9.0)
+    assert s["gross_ret"] == pytest.approx(-0.10)
+
+
+def test_simulate_stop_loss_never_triggers_above_trigger():
+    p = _path(opens=[10.0, 9.5, 9.4, 9.3], highs=[10.0, 9.6, 9.5, 9.4],
+              lows=[9.5, 9.3, 9.3, 9.3], closes=[9.6, 9.5, 9.4, 9.3])
+    s = simulate_holding(p, {"hold": 3, "stop_loss": 0.08}, cost_rate=0.0)
+    assert s["reason"] == "到期"          # 最低 9.3 > 9.2 未触发
+
+
+# ---- 生产语义（T5 复核 T4：收盘判止损 / 动态+浮盈才启用的移动止盈）----
+def test_simulate_stop_on_close_ignores_intraday_breach():
+    """生产是收盘价判止损：盘中跌破但收盘收回 → 不卖（理想口径会卖）。"""
+    p = _path(opens=[10.0, 10.0, 10.0],
+              highs=[10.0, 10.0, 10.0],
+              lows=[10.0, 9.2, 9.2],
+              closes=[10.0, 9.6, 9.6])
+    ideal = simulate_holding(p, {"hold": 2, "stop_loss": 0.05})
+    assert ideal["reason"] == "成本止损" and ideal["exit_idx"] == 1
+    prod = simulate_holding(p, {"hold": 2, "stop_loss": 0.05,
+                                "stop_on_close": True})
+    assert prod["reason"] == "到期" and prod["exit_idx"] == 2
+
+
+def test_simulate_dynamic_trailing_tightens_with_profit():
+    """浮盈越厚线越紧：20% 参数在 +40% 后实际线 = 12%，固定 20% 不会触发。"""
+    p = _path(opens=[10.0, 11.0, 14.0, 11.5],
+              highs=[10.0, 11.0, 14.0, 11.5],
+              closes=[10.0, 11.0, 14.0, 11.5])
+    fixed = simulate_holding(p, {"hold": 3, "trailing": 0.20})
+    assert fixed["reason"] == "到期"
+    dyn = simulate_holding(p, {"hold": 3, "trailing": 0.20,
+                               "trailing_mode": "dynamic"})
+    assert dyn["reason"] == "移动止盈" and dyn["exit_idx"] == 3
+
+
+def test_simulate_trailing_profit_only_skips_underwater():
+    """生产移动止盈只在浮盈时启用：一路下跌不该被记成"移动止盈"。"""
+    p = _path(opens=[10.0, 9.5, 8.0], closes=[10.0, 9.5, 8.0])
+    ideal = simulate_holding(p, {"hold": 2, "trailing": 0.10})
+    assert ideal["reason"] == "移动止盈"
+    prod = simulate_holding(p, {"hold": 2, "trailing": 0.10,
+                                "trailing_profit_only": True})
+    assert prod["reason"] == "到期"
+
+
+def test_simulate_peak_from_high_triggers_earlier_than_close_peak():
+    """峰值用日内 high：冲高回落（收盘没创新高）也会按 high 算回撤。"""
+    p = _path(opens=[10.0, 10.0, 10.0],
+              highs=[10.0, 12.0, 12.0],
+              closes=[10.0, 10.1, 9.7])
+    close_peak = simulate_holding(p, {"hold": 2, "trailing": 0.10})
+    assert close_peak["reason"] == "到期"          # 收盘峰值 10.1，回撤仅 -4%
+    high_peak = simulate_holding(p, {"hold": 2, "trailing": 0.10,
+                                     "peak_from_high": True})
+    assert high_peak["reason"] == "移动止盈"       # 12 → 9.7 = -19.2%
+
+
+def test_simulate_sigma_stop_uses_path_sigma_and_falls_back():
+    """σ 止损 = k·σ_h；path 缺 σ_h 时回退固定 stop_loss（不得静默失效）。"""
+    p = _path(opens=[10.0, 10.0, 10.0], closes=[10.0, 8.9, 8.8])
+    p["sigma_h"] = 0.05                     # 2σ = 10% → 8.9 触发
+    s = simulate_holding(p, {"hold": 2, "stop_sigma": 2.0,
+                             "stop_on_close": True})
+    assert s["reason"] == "σ止损(收盘)" and s["exit_idx"] == 1
+    # 同一路径：缺 sigma_h → 回退固定 8%（8.9 也触发），reason 不同
+    p.pop("sigma_h")
+    s2 = simulate_holding(p, {"hold": 2, "stop_sigma": 2.0, "stop_loss": 0.08,
+                              "stop_on_close": True})
+    assert s2["reason"] == "成本止损(收盘)" and s2["exit_idx"] == 1
+
+
+# ---- 止盈 ----
+def test_simulate_take_profit_fills_at_trigger():
+    p = _path(opens=[10.0, 10.5, 11.0, 11.4, 11.2],
+              highs=[10.1, 10.6, 11.2, 12.0, 11.3],
+              lows=[9.9, 10.4, 10.9, 11.3, 11.1],
+              closes=[10.0, 10.6, 11.1, 11.8, 11.2])
+    s = simulate_holding(p, {"hold": 4, "take_profit": 0.15}, cost_rate=0.0)
+    assert s["reason"] == "止盈" and s["exit_price"] == pytest.approx(11.5)
+    assert s["gross_ret"] == pytest.approx(0.15)
+
+
+def test_simulate_take_profit_gap_up_fills_at_open():
+    p = _path(opens=[10.0, 11.8, 11.9], highs=[10.1, 12.0, 12.0],
+              lows=[9.9, 11.7, 11.8], closes=[10.0, 11.9, 11.9])
+    s = simulate_holding(p, {"hold": 2, "take_profit": 0.15}, cost_rate=0.0)
+    assert s["reason"] == "止盈(跳空)"
+    assert s["exit_price"] == pytest.approx(11.8)
+
+
+# ---- 移动止盈 ----
+def test_simulate_trailing_from_peak_close():
+    """收盘 10.0→11.0 后回撤到 9.8（-10.9%）→ 触发 -10% 移动止盈。"""
+    p = _path(opens=[10.0, 10.4, 10.9, 10.2, 9.9],
+              highs=[10.1, 10.5, 11.0, 10.3, 10.0],
+              lows=[9.9, 10.3, 10.8, 9.8, 9.8],
+              closes=[10.0, 10.5, 11.0, 9.8, 9.85])
+    s = simulate_holding(p, {"hold": 4, "trailing": 0.10}, cost_rate=0.0)
+    assert s["reason"] == "移动止盈" and s["exit_idx"] == 3
+    assert s["exit_price"] == pytest.approx(9.8)
+    assert s["gross_ret"] == pytest.approx(-0.02)
+
+
+def test_simulate_trailing_not_triggered_by_new_highs():
+    p = _flat(6, 10.0)
+    p["close"] = [10.0, 10.5, 11.0, 11.5, 12.0, 12.5]
+    p["high"] = [10.1, 10.6, 11.1, 11.6, 12.1, 12.6]
+    p["low"] = [9.9, 10.4, 10.9, 11.4, 11.9, 12.4]
+    s = simulate_holding(p, {"hold": 5, "trailing": 0.10}, cost_rate=0.0)
+    assert s["reason"] == "到期"          # 一路新高，回撤恒 0
+
+
+# ---- T+1：买入日不可卖 ----
+def test_simulate_t_plus_1_blocks_same_day_exit():
+    """入场日就跌破 -8% 也不能卖（T+1）；规则从次日生效。"""
+    p = _path(opens=[10.0, 10.0, 10.0], highs=[10.0, 10.0, 10.0],
+              lows=[8.0, 9.95, 9.95], closes=[9.0, 10.0, 10.0])
+    s = simulate_holding(p, {"hold": 2, "stop_loss": 0.08}, cost_rate=0.0)
+    assert s["reason"] == "到期" and s["exit_idx"] == 2
+    # T+1 是硬约束：即使 min_hold_day=0 也不允许当日卖出（防 T+0 前视）
+    s2 = simulate_holding(p, {"hold": 2, "stop_loss": 0.08, "min_hold_day": 0},
+                          cost_rate=0.0)
+    assert s2["exit_idx"] >= 1
+
+
+# ---- 均线止损 + 斜率条件（审计 P1-13 的编码化）----
+def test_simulate_ma_stop_requires_up_flat_slope():
+    """均线在下行 → 生产语义（要求走平/向上）下**不触发**；关掉该条件才触发。"""
+    p = _path(opens=[10.0, 9.9, 9.8, 9.6, 9.4],
+              highs=[10.1, 10.0, 9.9, 9.7, 9.5],
+              lows=[9.9, 9.8, 9.7, 9.5, 9.3],
+              closes=[10.0, 9.9, 9.8, 9.6, 9.4],
+              ma=[float("nan"), 10.0, 9.9, 9.8, 9.5])
+    s_on = simulate_holding(p, {"hold": 4, "ma_stop": 20, "ma_slope_ok": True},
+                            cost_rate=0.0)
+    assert s_on["reason"] == "到期"      # 均线一路下行 → 恒不满足 ≥prev*0.995
+    s_off = simulate_holding(p, {"hold": 4, "ma_stop": 20, "ma_slope_ok": False},
+                             cost_rate=0.0)
+    assert s_off["reason"] == "均线止损" and s_off["exit_idx"] == 2
+
+
+def test_simulate_ma_stop_fires_when_ma_flat_and_price_breaks():
+    p = _path(opens=[10.0, 10.0, 10.0, 9.5],
+              highs=[10.1, 10.1, 10.1, 9.6],
+              lows=[9.9, 9.9, 9.9, 9.3],
+              closes=[10.0, 10.0, 9.6, 9.4],
+              ma=[float("nan"), 10.0, 10.0, 10.0])
+    s = simulate_holding(p, {"hold": 3, "ma_stop": 20, "ma_slope_ok": True},
+                         cost_rate=0.0)
+    assert s["reason"] == "均线止损" and s["exit_idx"] == 2
+
+
+def test_simulate_ma_stop_respects_min_day():
+    """ma_min_day=2：第 1 天即使破线也不触发。"""
+    p = _path(opens=[10.0, 9.5, 9.4, 9.3],
+              highs=[10.1, 9.6, 9.5, 9.4],
+              lows=[9.9, 9.4, 9.3, 9.3],
+              closes=[10.0, 9.5, 9.4, 9.3],
+              ma=[10.0, 10.0, 10.0, 10.0])
+    s0 = simulate_holding(p, {"hold": 3, "ma_stop": 20, "ma_min_day": 0},
+                          cost_rate=0.0)
+    assert s0["exit_idx"] == 1
+    s2 = simulate_holding(p, {"hold": 3, "ma_stop": 20, "ma_min_day": 2},
+                          cost_rate=0.0)
+    assert s2["exit_idx"] == 2
+
+
+# ---- rule_panel_report ----
+def _two_day_picks():
+    picks = {"2026-08-03": ["A", "B"], "2026-08-04": ["C"]}
+    paths = {
+        ("2026-08-03", "A"): _path([10.0, 11.0]),        # +10%
+        ("2026-08-03", "B"): _path([10.0, 10.5]),        # +5%
+        ("2026-08-04", "C"): _path([10.0, 9.0]),         # -10%
+    }
+    return picks, paths
+
+
+def test_rule_panel_report_equal_weight_and_reasons():
+    picks, paths = _two_day_picks()
+    rep = rule_panel_report(picks, paths, {"hold": 1}, cost_rate=0.0)
+    by = dict(rep["daily_net"])
+    assert by["2026-08-03"] == pytest.approx(0.075)      # (10%+5%)/2
+    assert by["2026-08-04"] == pytest.approx(-0.10)
+    assert rep["n_days"] == 2 and rep["n_trades"] == 3
+    assert rep["reason_mix"] == {"到期": 3}
+    assert rep["mean_net"] == pytest.approx((0.075 - 0.10) / 2)
+    assert rep["hit_rate"] == pytest.approx(0.5)
+
+
+def test_rule_panel_report_applies_cost_per_trade():
+    picks, paths = _two_day_picks()
+    rep = rule_panel_report(picks, paths, {"hold": 1}, cost_rate=0.01)
+    by = dict(rep["daily_net"])
+    assert by["2026-08-03"] == pytest.approx(0.065)
+    assert by["2026-08-04"] == pytest.approx(-0.11)
+
+
+def test_rule_panel_report_skips_missing_paths_and_min_names():
+    picks, paths = _two_day_picks()
+    paths.pop(("2026-08-03", "B"))
+    rep = rule_panel_report(picks, paths, {"hold": 1}, cost_rate=0.0)
+    assert rep["n_skipped"] == 1
+    assert dict(rep["daily_net"])["2026-08-03"] == pytest.approx(0.10)
+    # 每天都只剩 1 只却要求 2 只 → 整张表为空（min_names 是逐日门槛）
+    rep2 = rule_panel_report(picks, paths, {"hold": 1}, cost_rate=0.0, min_names=2)
+    assert rep2["n_days"] == 0 and rep2["mean_net"] is None
+    # 空表必须如实报 0 笔（不能拿 1 做除零兜底后写进 n_trades）
+    assert rep2["n_trades"] == 0 and rep2["reason_share"] == {}
+
+
+def test_rule_panel_report_reason_mix_tracks_stops():
+    picks = {"d1": ["A"]}
+    paths = {("d1", "A"): _path(opens=[10.0, 9.6, 9.0],
+                                highs=[10.0, 9.7, 9.1],
+                                lows=[9.9, 9.4, 8.9],
+                                closes=[10.0, 9.5, 9.0])}
+    rep = rule_panel_report(picks, paths, {"hold": 2, "stop_loss": 0.05},
+                            cost_rate=0.0)
+    assert rep["reason_mix"] == {"成本止损": 1}
+    assert rep["avg_exit_idx"] == pytest.approx(1.0)
+
+
+# ---- compare_variants ----
+def test_compare_variants_identical_is_same():
+    picks = {f"d{i}": ["A"] for i in range(5)}
+    paths = {(f"d{i}", "A"): _path([10.0, 10.2]) for i in range(5)}
+    a = rule_panel_report(picks, paths, {"hold": 1})
+    b = rule_panel_report(picks, paths, {"hold": 1})
+    v = compare_variants(a, b)
+    assert v["verdict"] == "SAME" and v["delta"] == pytest.approx(0.0)
+
+
+def test_compare_variants_two_identical_days_still_same():
+    """逐日完全相同 → 即便只有 2 天也应判 SAME（不该说样本不足）。"""
+    picks, paths = _two_day_picks()
+    a = rule_panel_report(picks, paths, {"hold": 1})
+    v = compare_variants(a, a)
+    assert v["verdict"] == "SAME"        # 全零差 → t=0
+
+
+def test_compare_variants_detects_better_and_worse():
+    days = [f"d{i:02d}" for i in range(12)]
+    picks = {d: ["A"] for d in days}
+    paths = {(d, "A"): _path([10.0, 10.2]) for d in days}
+    base = rule_panel_report(picks, paths, {"hold": 1}, cost_rate=0.0)
+    paths_bad = {(d, "A"): _path([10.0, 9.8]) for d in days}
+    worse = rule_panel_report(picks, paths_bad, {"hold": 1}, cost_rate=0.0)
+    # 方向约定：diff = var - base（t>0 ⇒ 变体更好）
+    v = compare_variants(base, worse)
+    assert v["verdict"] == "VAR_WORSE"             # 变体（跌）更差
+    assert v["delta"] < 0
+    v2 = compare_variants(worse, base)
+    assert v2["verdict"] == "VAR_BETTER"           # 把好的当变体 → 更好
+    assert v2["paired"]["t"] > 2 and v2["delta"] > 0
+
+
+def test_compare_variants_insufficient_days():
+    """不同序列但只有 1 个配对日 → 无法判定（不等于"无差异"）。"""
+    picks = {"d1": ["A"]}
+    a = rule_panel_report(picks, {("d1", "A"): _path([10.0, 10.2])}, {"hold": 1})
+    b = rule_panel_report(picks, {("d1", "A"): _path([10.0, 9.8])}, {"hold": 1})
+    v = compare_variants(a, b)
+    assert v["verdict"] == "INCONCLUSIVE"
+
+
+# ---- Newey-West（重叠窗口修正）----
+from aiq.ml.eval_holdout import newey_west_t
+
+
+def test_newey_west_lag0_equals_naive():
+    rng = np.random.default_rng(3)
+    x = rng.normal(0.01, 0.3, 40)
+    r = newey_west_t(x, 0)
+    assert r["t_nw"] == pytest.approx(r["t_naive"], rel=1e-9)
+    assert r["lags_used"] == 0
+
+
+def test_newey_west_deflates_under_autocorrelation():
+    """正自相关序列（重叠持有期的典型形态）→ HAC t 必须比朴素 t 更保守。"""
+    rng = np.random.default_rng(0)
+    n, phi, e = 33, 0.9, np.zeros(33)
+    e[0] = rng.normal()
+    for i in range(1, n):
+        e[i] = phi * e[i - 1] + rng.normal(0, 0.3)
+    r = newey_west_t(0.01 + e, 20)
+    assert abs(r["t_nw"]) < abs(r["t_naive"])
+    assert r["lags_used"] == min(20, n // 2)
+    assert r["se_nw"] > r["se_naive"]
+
+
+def test_newey_west_short_and_degenerate():
+    r = newey_west_t([0.1, 0.2], 5)
+    assert r["n"] == 2 and r["t_nw"] is None and r["mean"] == pytest.approx(0.15)
+    flat = newey_west_t([0.01] * 10, 5)
+    assert flat["se_nw"] is None and flat["t_nw"] is None   # 零方差
+    assert flat["mean"] == pytest.approx(0.01)
+
+
+def test_compare_variants_reports_hac_and_naive():
+    """compare_variants 必须同时给 HAC t 与朴素 t，且方向为 var-base。"""
+    picks = {f"d{i:02d}": ["A"] for i in range(12)}
+    ok = {(d, "A"): _path([10.0, 10.0 + 0.01 * (i % 4), 10.0 + 0.02 * (i % 3)])
+          for i, d in enumerate(picks)}
+    bad = {(d, "A"): _path([10.0, 10.0 - 0.03 * (i % 2), 10.0 - 0.02 * (i % 3)])
+           for i, d in enumerate(picks)}
+    a = rule_panel_report(picks, ok, {"hold": 2})
+    b = rule_panel_report(picks, bad, {"hold": 2})
+    v = compare_variants(b, a)              # var=a（更好）
+    assert v["nw"] is not None and v["nw"]["n"] == 12
+    assert v["nw"]["lags_used"] == min(2, 12 // 2)
+    assert v["paired"]["t"] == pytest.approx(v["nw"]["t_naive"], rel=1e-9)
+    assert v["delta"] > 0                    # var - base > 0 ⇒ 变体更好
+    assert v["verdict"] == "VAR_BETTER"
+    # 反向对比必须给出相反的方向
+    assert compare_variants(a, b)["verdict"] == "VAR_WORSE"

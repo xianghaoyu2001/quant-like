@@ -240,27 +240,52 @@ def run_training(cfg: dict | None = None, start: str | None = None,
                               version_suffix=version_suffix, collect=collect)
 
 
+def _predict_on(art: ModelArtifact | None, frame: pd.DataFrame | None) -> np.ndarray | None:
+    """用**已落盘的部署模型**对任意帧重打分，返回与 frame 逐行对齐的分数数组。
+
+    为什么重新 predict 而不是向 lgb_model.train 要内部数组：① 不改 lgb_model 的
+    私有返回结构；② 拿到的是**线上真正会用的分数**（多 seed 平均 / blend /
+    校准都在 predict 里），下游评估与实盘口径完全一致。代价是这段时间多一次
+    前向（test 段 ≈ 15% 交易日 / collect 场景），可忽略。
+    """
+    if art is None or not getattr(art, "path", "") or frame is None or frame.empty:
+        return None
+    try:
+        scores = lgb_model.predict(art.path, frame)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("重打分失败（%s）: %s", art.path, e)
+        return None
+    return pd.to_numeric(pd.Series(np.asarray(scores)), errors="coerce").to_numpy()
+
+
+def _cross_label_ic(art: ModelArtifact | None, frame: pd.DataFrame | None,
+                    target_col: str) -> tuple:
+    """同一批 test 样本上，用**另一套标签**算 IC/ICIR/天数（口径可比用）。
+
+    task-13 要点 2：`ic_test` 在两种模式里各自对**自己的**目标算，跨模式不可直接
+    比较（目标分布不同：TB 的左右尾被屏障截断）。因此 TB 模型额外报一份"对**前向**
+    标签"的 IC —— 前向模型自己的 ic_test 就是这个口径，两者可以直接并列。
+    """
+    pred = _predict_on(art, frame)
+    if pred is None or target_col not in frame.columns:
+        return (None, None, 0)
+    return lgb_model._daily_ic_stats(  # noqa: SLF001（同包内的注册指标口径单点）
+        frame["date"], pred, frame[target_col].to_numpy())
+
+
 def _collect_test_predictions(collect: dict, version: str, art: ModelArtifact,
                               test_df: pd.DataFrame, h: int,
                               target_col: str) -> None:
-    """把 held-out test 段的打分收集进 `collect`（多周期组合评估用）。
-
-    为什么**重新 predict** 而不是向 lgb_model.train 要内部数组：① 不改
-    lgb_model 的私有返回结构；② 拿到的是**已落盘的部署模型**的分数（含多 seed
-    平均、blend、校准），组合评估与线上推理口径完全一致。代价是 test 段多一次
-    前向（test ≈ 15% 交易日），可忽略。
-    """
-    try:
-        scores = lgb_model.predict(art.path, test_df)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("多周期：%s 的 test 段重打分失败（该周期不参与组合评估）: %s",
-                       version, e)
+    """把 held-out test 段的打分收集进 `collect`（多周期组合评估用）。"""
+    scores = _predict_on(art, test_df)
+    if scores is None:
+        logger.warning("多周期：%s 的 test 段重打分失败（该周期不参与组合评估）",
+                       version)
         return
     frame = test_df[["symbol", "date"]].reset_index(drop=True).copy()
     frame["date"] = frame["date"].astype(str)
     frame["symbol"] = frame["symbol"].astype(str)
-    frame["score"] = pd.to_numeric(
-        pd.Series(np.asarray(scores)), errors="coerce").to_numpy()
+    frame["score"] = scores
     tgt = (pd.to_numeric(test_df[target_col], errors="coerce").to_numpy()
            if target_col in test_df.columns else None)
     collect[version] = {"version": version, "horizon": int(h),
@@ -469,7 +494,18 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
 
     bt = cfg["backtest"]
     cost_rate = 2 * bt["commission_rate"] + bt["stamp_tax_rate"] + 2 * bt["slippage"]
-    labeled = make_labels(features, track_bars, cfg["ml"]["label_h"],
+    # P1（2026-10-23 修复，多周期 wire 的一个真实缺陷）：标签周期必须与切分/
+    # purge/注册用的周期**同一个 h**。旧实现 `make_labels(..., cfg["ml"]["label_h"])`
+    # 恒用配置值，而切分用的是 `int(horizon or cfg["ml"]["label_h"])` —— 于是
+    # `run_training(horizon=5)` 训出来的 `_h5` 模型，标签其实还是 h=20 的
+    # （只有 purge 边界和注册 metrics.label_h 变成了 5）。后果：多周期
+    # [5,10,20] 实际是"同一个 20 日标签训三遍，只是切分边界不同"，且注册的
+    # label_h 会**谎报**周期。现在 h 只在这里算一次，下游全部复用它。
+    _cfg_h = int(cfg["ml"]["label_h"])
+    h = int(horizon or _cfg_h)
+    if h != _cfg_h:
+        logger.info("多周期训练：h=%d（覆盖配置 ml.label_h=%d）", h, _cfg_h)
+    labeled = make_labels(features, track_bars, h,
                           cfg["ml"]["label_threshold"], cost_rate=cost_rate)
     # P（2026-08-07 性能 + HuntPipeline 修复）：训练前释放特征大帧（5.9M×109
     # float32 ≈ 2.5GB）——训练峰值由分块 scaler + 后处理原地化控制后，features
@@ -477,7 +513,70 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     del features
     import gc as _gc
     _gc.collect()
-    labeled = labeled[labeled["ret_fwd_excess"].notna()].reset_index(drop=True)
+    # =====================================================================
+    # 标签模式（2026-10-23，task-13）：模型优化的目标必须与真实退出规则一致
+    # =====================================================================
+    # 现状错配：标签是"持有满 h 天不动"的收益，而实盘退出是"止损 + 20% 移动
+    # 止盈 + time_stop_days 时间止损"——真实持仓的右尾被止盈截断、左尾被止损
+    # 截断，模型在优化一个与可实现收益分布不同的目标。
+    #
+    # `ml.label_mode`：
+    #   forward（默认）→ 现行前向收益标签，**逐字节不变**（回归锁见
+    #                    tests/test_label_mode.py::test_forward_mode_byte_identical）；
+    #   triple_barrier → `labels.triple_barrier_target` 生成的三屏障实现收益。
+    #
+    # ## 二值化 vs 三分类：选择继续用 binary_median 二值化，三个理由
+    # ① **一次只改一个变量**（A/B 可归因）。fit_labels=binary_median 是生产已
+    #    验证形态（逐日 IC +27% vs 回归）。改用三类要同时改 lgb_model 的
+    #    objective / predict_proba / 早停 feval / 质量门 auc_fit 四处，届时无法
+    #    判断 IC 变化来自"退出规则"还是"目标形态"。
+    # ② **auc_fit 的同源约束自动成立**（今天刚踩过的坑：用绝对收益 AUC 去判
+    #    行业中性模型，误拒 6 小时重训）。保持二值化 → 质量门拿到的仍是"模型
+    #    真正拟合的那个二值标签"的 AUC；三分类则要换成多分类 AUC，门的语义要
+    #    重定，风险与收益不成比例。
+    # ③ **三类信息已被二值标签部分编码**：ret_tb 左右尾被屏障截断，二值化阈值
+    #    落在分布中位附近 → "先触下轨"的样本几乎不可能高于同(行业)中位数。
+    # 三类标签 label_tb / barrier_tb 仍照常产出并写入注册 metrics 的分布，留给
+    # meta-labeling（task-14）与将来的三分类实验复用，不必重算路径。
+    #
+    # ## 按轨屏障参数（在哪个键上覆盖）
+    # 屏障参数**只从 cfg["ml"] 读**——而 `_run_training_impl` 开头已经用
+    # `aiq.profiles.profile_cfg` 把 `profiles.<轨>.ml` 深合并进来了，所以按轨
+    # 覆盖的落点就是 config.yaml 里：
+    #     profiles:
+    #       star: {ml: {triple_barrier_up: 0.20, triple_barrier_dn: 0.12}}
+    #       main: {ml: {triple_barrier_up: 0.20, triple_barrier_dn: 0.08}}
+    # 与两轨风控的 stop_loss_pct（科创 12% / 主板 8%）对齐；上轨 20% 对应
+    # 移动止盈的幅度（注意：真实规则是**移动**止盈，三屏障是**固定**价位，属于
+    # 一阶近似——路径依赖的移动止盈不在本次范围内，已在报告里标注）。
+    _label_mode = str(cfg.get("ml", {}).get("label_mode", "forward") or "forward")
+    if _label_mode not in ("forward", "triple_barrier"):
+        logger.warning("未知 ml.label_mode=%r（回退 forward）", _label_mode)
+        _label_mode = "forward"
+    _tb_target_col: str | None = None
+    _tb_meta: dict | None = None
+    if _label_mode == "triple_barrier":
+        from aiq.ml.labels import triple_barrier_target
+        _tb_up = float(cfg["ml"].get("triple_barrier_up", 0.10))
+        _tb_dn = float(cfg["ml"].get("triple_barrier_dn", 0.08))
+        _tb_target_col, _tb_meta = triple_barrier_target(
+            labeled, track_bars, h=h, up=_tb_up, dn=_tb_dn,
+            cost_rate=cost_rate,
+            industry_neutral=bool(cfg["ml"].get("label_industry_neutral", False)))
+        logger.info(
+            "三屏障标签接线：up=%.2f dn=%.2f cost=%.4f h=%d → 目标列 %s"
+            "｜有效 %.1f%%（up/dn/both/time = %.1f%%/%.1f%%/%.2f%%/%.1f%%）"
+            "｜三类 label 分布 %s",
+            _tb_up, _tb_dn, cost_rate, h, _tb_target_col,
+            _tb_meta["valid_share"] * 100,
+            *[_tb_meta["barrier_share"].get(k, 0.0) * 100
+              for k in ("up", "dn", "both", "time")],
+            _tb_meta["label_share"])
+    # 行过滤：两种模式都要求"该模式的收益标签非空"。TB 模式额外会丢入场 bar
+    # 停牌、窗口内跳变的样本（与前向口径的丢弃集合只在"停牌入场"上不同）。
+    _row_filter_col = ("ret_tb_excess" if _label_mode == "triple_barrier"
+                       else "ret_fwd_excess")
+    labeled = labeled[labeled[_row_filter_col].notna()].reset_index(drop=True)
     # P（2026-08-24 行业编码实验）：ml.drop_features——训练前剔除指定特征列。
     # 背景：f_industry_code 以 17% gain 排第一，学到的是"训练窗口行业贝塔的
     # 过去式"（不可外推，主线切换期系统性看反）。cat_cols/scaler_cols 均按
@@ -491,8 +590,16 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # OLS（ret_fwd_excess ~ market_cap）残差作为训练目标。实证：原模型
     # 市值中性 IC=0.0000（全部预测力来自小市值暴露）——残差化后模型只能
     # 学市值外信息（真正 alpha 候选）。配置 ml.residual_neutral_size=true 启用。
-    _target_col = "ret_fwd_excess"
-    if bool(cfg.get("ml", {}).get("residual_neutral_size", False)) \
+    # task-13：TB 模式下 base 是 ret_tb_excess（不是 ret_fwd_excess），这条实验
+    # 是**前向标签**的伴随项——在 TB 模式下跳过并告警，避免把 TB 的收益分布
+    # 混进一个按前向收益标定的残差化里（两件事叠加会让 A/B 无法归因）。
+    _target_col = _tb_target_col or "ret_fwd_excess"
+    if _label_mode != "forward" and bool(
+            cfg.get("ml", {}).get("residual_neutral_size", False)):
+        logger.warning("label_mode=%s：residual_neutral_size 是前向标签的伴随实验，"
+                       "本模式跳过（避免两个变量叠加）", _label_mode)
+    if _label_mode == "forward" \
+            and bool(cfg.get("ml", {}).get("residual_neutral_size", False)) \
             and "f_market_cap" in labeled.columns:
         try:
             labeled["ret_fwd_neutral"] = np.nan
@@ -525,7 +632,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     #   - f_industry_code 保留（不再能拟合行业涨跌，只学行业内因子交互）
     #   - 行业轮动的暴露交给配额层（每行业≤2）+ 偏离监控，不写进标签
     # 单股行业 alpha≡0（无行业内信息，自然退化）；下游 top_k+配额零改动。
-    if bool(cfg.get("ml", {}).get("label_industry_neutral", False)) \
+    # task-13：TB 模式的中性化已在 `labels.triple_barrier_target` 内完成（同一个
+    # `label_industry_neutral` 开关、同一套 (date, 行业) 去均值口径），此处**必须
+    # 跳过**——否则会用 ret_fwd_excess 覆盖掉 TB 的目标（变成"TB 却没学 TB"）。
+    if _label_mode == "forward" \
+            and bool(cfg.get("ml", {}).get("label_industry_neutral", False)) \
             and "f_industry_code" in labeled.columns:
         _ind_grp = ["date", "f_industry_code"]
         labeled["ret_fwd_ind_neutral"] = (
@@ -535,6 +646,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         logger.info("行业中性标签生成: %d 行（占比 %.1f%%，目标列 ret_fwd_ind_neutral）",
                     _n_valid, _n_valid / max(len(labeled), 1) * 100)
         _target_col = "ret_fwd_ind_neutral"
+    if _label_mode == "triple_barrier":
+        assert _target_col in labeled.columns, (
+            f"TB 目标列 {_target_col} 不在样本表中（labels.triple_barrier_target 未生效）")
+        assert _target_col.startswith("ret_tb"), _target_col
     # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
     # exclude_st=true，训练含 ST 造成训练-推理分布不匹配（ST 涨跌停 5%、
     # 不可交易）；instrument.is_st 为历史静态标记（近似）。
@@ -642,11 +757,19 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     use_ranker = bool(cfg["ml"].get("use_ranker", False))
     fit_labels = str(cfg["ml"].get("fit_labels", "continuous"))
     # 标签定义快照（写入注册 metrics，DB 层可追溯 08-26 口径切换，P0-5）
-    _label_ind_neutral = (_target_col == "ret_fwd_ind_neutral")
+    # task-13：TB 模式的行业中性化目标是 ret_tb_ind_neutral，同样要标 True。
+    _label_ind_neutral = (
+        _target_col in ("ret_fwd_ind_neutral", "ret_tb_ind_neutral"))
     # P1-2（2026-10-22）：AUC 的 y 必须与训练目标同源——y_buy_q = 当日 ret_fwd
     # 截面 top 20%（无牛熊基率漂移）；旧 label_col=y_buy（绝对收益>3%）含市场/
     # 行业 beta，与行业中性目标不同源，min_auc 质量门对它无效。
-    _auc_label_col = "y_buy_q" if "y_buy_q" in labeled.columns else "y_buy"
+    # task-13：TB 模式下改用 y_buy_q_tb（由 ret_tb 而非 ret_fwd 决定的截面 top
+    # 20%）——否则 `auc_y_buy` 这个诊断字段在两种模式间不可比。**质量门不依赖
+    # 它**：门的主 AUC 是 lgb_model 内部用"模型真正拟合的二值标签"算的 auc_fit。
+    if _label_mode == "triple_barrier" and "y_buy_q_tb" in labeled.columns:
+        _auc_label_col = "y_buy_q_tb"
+    else:
+        _auc_label_col = "y_buy_q" if "y_buy_q" in labeled.columns else "y_buy"
     rank_tgt = "ret_fwd_risk_adj" if "ret_fwd_risk_adj" in labeled.columns else None
     # P（审查 P1 修复）：中性标签启用时 rank 目标与回归目标一致（原恒用
     # risk_adj——中性残差从未进入 LambdaRank 优化目标）
@@ -717,6 +840,14 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         metrics_json.setdefault("fit_labels", fit_labels_final)
         metrics_json.setdefault("label_col", _auc_label_col)
         metrics_json["label_industry_neutral"] = bool(_label_ind_neutral)
+        # task-13（要点 2/3）：**一眼看出这个模型是用哪种标签训的**。
+        # `label_mode` 是判别键（forward / triple_barrier），`triple_barrier`
+        # 子字典带全屏障参数与标签分布（up/dn/hold_bars/valid_share/barrier_share），
+        # 于是"回滚/对比/复现"都不需要翻日志。两个模式的 target_col 也不同名
+        # （ret_fwd_* vs ret_tb_*），跨模式比较 IC 时必须先看这个键。
+        metrics_json["label_mode"] = _label_mode
+        if _tb_meta:
+            metrics_json["triple_barrier"] = dict(_tb_meta)
         # 多周期（2026-10-23）：horizon = 本模型学的前向周期；horizons = 本次配置
         # 的完整周期集合。推理侧 multi_horizon.latest_horizon_models 就是靠
         # metrics.label_h / horizon 把模型归到各自周期的（DB 层可判定，不解析文件名）。
@@ -732,7 +863,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         if _hs_cfg:
             metrics_json.setdefault("horizons", sorted(_hs_cfg))
         if cv_report:
-            metrics_json["cv"] = cv_report
+            metrics_json["cv"] = {**cv_report, "label_mode": _label_mode}
         store.register_model({
             "model_version": v, "kind": "lgb", "path": art.path,
             "trained_at": now().isoformat(),
@@ -744,9 +875,9 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             "profile": profile,
         })
         trained.append(f"{regime or 'full'}{'@' + profile if profile else ''}")
-        logger.info("模型注册: %s（regime=%s profile=%s，IC_valid=%.3f "
+        logger.info("模型注册: %s（regime=%s profile=%s label_mode=%s，IC_valid=%.3f "
                     "IC_test=%s ICIR_test=%s%s）", v, regime or "全量",
-                    profile or "-",
+                    profile or "-", _label_mode,
                     art.metrics.get("ic_valid") or 0.0,
                     ("%.3f" % art.metrics["ic_test"]
                      if art.metrics.get("ic_test") is not None else "NA"),
@@ -842,6 +973,27 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 del full_df
             else:
                 logger.warning("模型 %s 无 best_iteration，跳过回灌（注册选择模型）", version)
+        # task-13 要点 2（口径可比）：TB 模式额外报一份"对**前向**标签"的诚实
+        # 样本外 IC。前向模型自己的 ic_test 就是这个口径 → 两侧可以并列比较：
+        #   forward 模型：ic_test（= 对前向标签）
+        #   TB 模型     ：ic_test（对 TB 标签，仅本模式内可比）
+        #                 ic_test_fwd（对前向标签，**跨模式可比**）
+        # 必须放在 _register 之前——_register 会把 art.metrics 序列化进 DB。
+        if _label_mode == "triple_barrier" and tst is not None and not tst.empty:
+            _alt_col = ("ret_fwd_ind_neutral" if "ret_fwd_ind_neutral" in tst.columns
+                        else ("ret_fwd_excess" if "ret_fwd_excess" in tst.columns
+                              else None))
+            if _alt_col:
+                _ic, _icir, _days = _cross_label_ic(art, tst, _alt_col)
+                if _ic is not None:
+                    art.metrics["ic_test_fwd"] = _ic
+                    art.metrics["icir_test_fwd"] = _icir
+                    art.metrics["ic_test_fwd_col"] = _alt_col
+                    art.metrics["ic_test_fwd_days"] = int(_days or 0)
+                    logger.info("模型 %s 跨口径对照：对 %s 的 test IC=%.4f"
+                                "（本模式 ic_test=%s）", version, _alt_col, _ic,
+                                ("%.4f" % art.metrics["ic_test"]
+                                 if art.metrics.get("ic_test") is not None else "NA"))
         _ok = _register(version, art, regime)
         # 多周期（2026-10-23）：把本周期在 held-out test 段上的打分交给调用方，
         # 供 multi_horizon 做"各周期分数 rank 平均 → 组合 ic_test"的验收评估。

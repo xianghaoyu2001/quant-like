@@ -239,8 +239,10 @@ profiles:
     risk_rules:
       max_positions: 4             # 4 × 25% = 满仓本轨 30 万
       stop_loss_pct: 0.12          # 20cm 板放宽止损，避免正常波动被扫出
-      trailing_stop_pct: 0.15
-      ma_stop_period: 10
+      # T4（2026-10-23 实测）：均线止损关闭（占退出 73%，配对 −1.98pp）；
+      # 移动止盈放宽到 20%（15% 在正常回撤里过早离场）。与生产 config 同步。
+      trailing_stop_pct: 0.20
+      ma_stop_period: 0
       time_stop_days: 20           # 对齐 label_h=20
     ml:
       # 科创轨样本 ~61 万行、行业内中位仅 4 只：行业中性组内去均值噪声大，
@@ -272,8 +274,11 @@ profiles:
     risk_rules:
       max_positions: 8             # 8 × 12% = 满仓本轨 70 万
       stop_loss_pct: 0.08
-      trailing_stop_pct: 0.10
-      ma_stop_period: 20
+      # T4（2026-10-23 实测）：均线止损关闭（占退出 44%，配对 −2.72pp）；
+      # 移动止盈 10%→20%（10% 被正常波动频繁触发，占退出 43%）。
+      # 与生产 config 同步——否则回测/开发用旧参数，与实盘漂移。
+      trailing_stop_pct: 0.20
+      ma_stop_period: 0
       time_stop_days: 20
     ml:
       label_min_group: 5
