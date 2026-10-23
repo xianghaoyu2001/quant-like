@@ -120,6 +120,13 @@ def main() -> int:
         else:
             from aiq.pipeline.train import run_training
             ver = run_training(cfg, profile=track, boards=boards)
+            # `@exclusive("train")` 在"已有 train 任务在运行"时会**跳过整次训练**
+            # 并返回 None。此时绝不能写结果文件——否则批量调度看到
+            # results/<track>__<name>.json 存在就永久跳过这个变体（2026-10-23 踩到）。
+            if not ver:
+                print("[grid][SKIP] 训练被跳过（已有 train 任务持锁）——不写结果文件",
+                      flush=True)
+                return 3
             from aiq.ml.registry import resolve_model_path
             from aiq.data.sqlite_store import SqliteStore
             store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
