@@ -146,7 +146,25 @@ def main() -> int:
 
     # ---------- 2) 净利润同比 ----------
     npy_rows = []
+    # 首选 `growth` 表（东财批量业绩报表，直接带 `净利润-同比增长`）
     if store.query_one(
+            "SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='growth'"
+    )["n"]:
+        g = pd.DataFrame(store.query(
+            "SELECT symbol, stat_date, net_profit_yoy FROM growth "
+            "WHERE net_profit_yoy IS NOT NULL"))
+        print(f"\n[净利润同比] growth 表 {len(g):,} 行 / "
+              f"{g['symbol'].nunique() if not g.empty else 0:,} 只（东财 yjbb）")
+        if not g.empty:
+            g["net_profit_yoy"] = pd.to_numeric(g["net_profit_yoy"], errors="coerce")
+            # 单位：东财给的是**百分数**（如 32.59 = +32.59%），与 revenue_yoy 一致
+            g = g[np.isfinite(g["net_profit_yoy"]) & (g["net_profit_yoy"].abs() < 5000)]
+            npy_rows = list(zip(g["net_profit_yoy"].astype(float), g["symbol"],
+                                g["stat_date"].astype(str)))
+            q = g["net_profit_yoy"].quantile([0.1, 0.5, 0.9]).to_numpy()
+            print(f"  可比 {len(npy_rows):,} 行  "
+                  f"同比 p10/50/90 = {q[0]:+.2f}% / {q[1]:+.2f}% / {q[2]:+.2f}%")
+    elif store.query_one(
             "SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='profit'"
     )["n"]:
         pf = pd.DataFrame(store.query(

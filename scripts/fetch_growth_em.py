@@ -59,6 +59,12 @@ def main() -> int:
         " symbol TEXT NOT NULL, stat_date TEXT NOT NULL, pub_date TEXT,"
         " net_profit_yoy REAL, revenue_yoy REAL, roe REAL, gross_margin REAL,"
         " source TEXT, PRIMARY KEY(symbol, stat_date))")
+    # 老库可能已有 growth（baostock 版本，列更少）→ 补列
+    _cols = {r[1] for r in store._conn.execute("PRAGMA table_info(growth)")}
+    for _c, _t in (("revenue_yoy", "REAL"), ("roe", "REAL"),
+                   ("gross_margin", "REAL"), ("source", "TEXT")):
+        if _c not in _cols:
+            store._conn.execute(f"ALTER TABLE growth ADD COLUMN {_c} {_t}")
     store._conn.commit()
 
     qs = quarters(a.start, a.end)
@@ -121,6 +127,8 @@ def main() -> int:
                     pub = None
             rows.append((sym, stat, pub or stat, num(c_yoy), num(c_rev),
                          num(c_roe), num(c_gm), "em_yjbb"))
+        # 老库 growth.net_profit_yoy 是 NOT NULL → 无该值的行跳过（因子只需要它）
+        rows = [r for r in rows if r[3] is not None]
         if rows:
             store._conn.executemany(
                 "INSERT OR REPLACE INTO growth(symbol, stat_date, pub_date, "
