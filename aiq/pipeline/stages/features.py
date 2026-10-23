@@ -173,10 +173,14 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
         # 在窗口尾部取值与全历史完全一致，只丢窗口头部的 NaN 段（本就不用于当日）。
         _pb_lo = _asof_lo(asof, 365 * _valuation_window_years(ctx.cfg))
         try:
+            # 同 daily_bar：daily_valuation 主键也含 data_version，一律显式过滤
+            # （2026-10-23 事故：v2 影子行让 pivot 抛 "duplicate entries" 后
+            # 整个特征块静默变 NaN）。当前只有 v1 行，但防御性统一。
             _pv = pd.DataFrame(ctx.store.query(
                 "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
-                "WHERE pb_mrq IS NOT NULL AND trade_date >= ? AND trade_date <= ?",
-                (_pb_lo, _hi)))
+                "WHERE pb_mrq IS NOT NULL AND trade_date >= ? AND trade_date <= ? "
+                "AND data_version = ?",
+                (_pb_lo, _hi, _dv)))
         except Exception:  # noqa: BLE001
             _pv = None
         try:

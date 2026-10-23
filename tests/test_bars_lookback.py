@@ -180,13 +180,26 @@ def test_ind_state_all_windows_bounded_by_asof():
     _sql, params = pb_sql[0]
     assert "trade_date >= ?" in _sql and "trade_date <= ?" in _sql, \
         f"pb 查询缺窗口（会全表进内存）：{_sql}"
-    assert params[-1] == hi, "pb 窗口上界必须是 asof"
-    assert params[-2] == (pd.Timestamp(hi) - pd.Timedelta(days=365 * 5)) \
+    # params 形如 (pb_lo, hi, dv)：用位置断言而不是 params[-1]，
+    # 因为 2026-10-23 起 data_version 被追加为最后一个参数。
+    assert params[1] == hi, "pb 窗口上界必须是 asof"
+    assert params[0] == (pd.Timestamp(hi) - pd.Timedelta(days=365 * 5)) \
         .strftime("%Y-%m-%d"), "pb 窗口下界未跟 ml.valuation_window_years"
-    # 其余三条（daily_bar / fund_flow_daily / commodity_daily）上界同样 = asof
+    # 其余三条（daily_bar / fund_flow_daily / commodity_daily）上界同样 = asof。
+    # ⚠️ 不能断言 `params[-1] == hi`：2026-10-23 起 daily_bar/daily_valuation 的
+    # 查询会把 data_version 追加为最后一个参数（见下一个断言），所以上界改用
+    # "hi 出现在参数里"来判定。
     for _q, _p in store.queries:
         if "trade_date <=" in _q:
-            assert _p[-1] == hi, f"窗口上界不是 asof：{_q} params={_p}"
+            assert hi in _p, f"窗口上界不是 asof：{_q} params={_p}"
+    # P0 回归锁（2026-10-23 实盘事故）：带 data_version 的表必须显式过滤，
+    # 否则 v1 与 v2（前复权影子版本）同 (symbol, trade_date) 两行会让
+    # build_industry_momentum/state 的 pivot 抛 "duplicate entries" →
+    # 8 个 f_ind_* 特征在实盘全 NaN（占模型 gain 7.05%）且**不报错**。
+    for _q, _p in store.queries:
+        if "FROM daily_bar" in _q or "FROM daily_valuation" in _q:
+            assert "data_version" in _q, \
+                f"该表主键含 data_version，查询必须过滤（否则特征静默全 NaN）：{_q}"
 
 
 def test_val_window_years_default_is_3():
