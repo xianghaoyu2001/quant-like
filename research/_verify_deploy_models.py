@@ -1,54 +1,56 @@
 # -*- coding: utf-8 -*-
-"""部署验证：明天的周期会用哪个模型？文件可加载？列集与推理路径匹配？
+"""部署就绪检查：走**生产代码路径**确认每个轨的模型可解析、可加载、可预测。
 
-走的是**生产代码路径**（pipeline.stages.ml.latest_model_for + lgb_model.predict），
-不是手工查库——这样才能发现"注册了但推理取不到"这类问题。
+要点：推理必须用 `aiq.ml.lgb_model.predict`（它把 f_industry_code 按训练时的
+category dtype + 显式 categories 重编码）。直接 `artifact["lgb_model"].predict()`
+会因 dtype 校验报 "categorical_feature do not match"——那是**测试脚本的错**，
+不是生产问题（这个误报浪费过一次排查时间）。
 """
+import json
 import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from aiq.config import load_config
 from aiq.data.sqlite_store import SqliteStore
+from aiq.ml.lgb_model import predict as lgb_predict
 from aiq.ml.registry import resolve_model_path
-from aiq.profiles import profile_names
+from aiq.pipeline.stages.ml import latest_model_for
 
 cfg = load_config()
-store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+data_dir = Path(cfg["paths"]["data_dir"])
+store = SqliteStore(data_dir / cfg["paths"]["db_file"])
+cache = data_dir / "cache"
 
-from aiq.pipeline.stages.ml import latest_model_for  # noqa: E402
-from aiq.ml.lgb_model import feature_columns  # noqa: E402
-
-for pf in profile_names(cfg):
+for pf in ("star", "main"):
     rec = latest_model_for(store, None, pf)
     if not rec:
-        print(f"轨 {pf}: ✗ 推理取不到模型")
+        print(f"轨 {pf}: X 生产路径取不到模型")
         continue
-    p = resolve_model_path(rec.get("path"), cfg["paths"]["data_dir"])
-    ok = bool(p) and Path(p).exists()
-    print(f"轨 {pf}: {rec['model_version']}  file={'OK' if ok else '缺失'}  {p}")
-    if not ok:
+    mv = rec["model_version"]
+    path = resolve_model_path(rec.get("path"), data_dir)
+    exists = bool(path) and Path(path).exists()
+    m = json.loads(rec.get("metrics_json") or "{}")
+    print(f"\n轨 {pf}: {mv}")
+    print(f"  file={'OK' if exists else '缺失'}  {path}")
+    print(f"  ic_test={m.get('ic_test')}  icir={m.get('icir_test')}  "
+          f"特征数={m.get('n_features')}  train_end={rec.get('train_end_date')}")
+    if not exists:
         continue
-
-    import joblib
-    art = joblib.load(p)
-    cols = list(art["cols"])
-    model = art.get("lgb_model") or art.get("model")
-    print(f"   特征数 {len(cols)}  类型 {type(model).__name__}"
-          f"  文件 {Path(p).stat().st_size // 1024}KB")
-    m = art.get("metrics") or {}
-    print(f"   ic_test={m.get('ic_test')}  train_end={m.get('train_end_date')}"
-          f"  label_transform={m.get('label_transform')}")
-    # 用真实特征列名构造一行哑数据，确认 predict 能吃该列集
-    frame = pd.DataFrame([{c: np.nan for c in cols}])
-    for c in cols[:5]:
-        frame.loc[0, c] = 0.0
+    panels = sorted(cache.glob(f"eval_panel_{pf}_100d*.pkl"))
+    if not panels:
+        print("  （无评估面板，跳过预测验证）")
+        continue
+    fr = joblib.load(panels[-1])["frame"]
     try:
-        pred = model.predict(frame[cols])
-        print(f"   哑数据 predict OK → {float(np.ravel(pred)[0]):.6f}")
-    except Exception as e:  # noqa: BLE001
-        print(f"   ✗ predict 失败: {type(e).__name__}: {e}")
+        pred = lgb_predict(path, fr)
+        arr = np.asarray(pred, dtype=float)
+        print(f"  OK predict OK  n={arr.size:,}  "
+              f"范围 [{np.nanmin(arr):+.5f}, {np.nanmax(arr):+.5f}]  "
+              f"非空 {np.isfinite(arr).mean():.1%}")
+    except Exception as e:
+        print(f"  X predict 失败: {type(e).__name__}: {e}")
