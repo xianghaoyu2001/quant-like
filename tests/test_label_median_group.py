@@ -211,6 +211,8 @@ def test_train_valid_use_same_grouping_and_metrics_record_it(tmp_path):
                          "min_child_samples": 5, "seed": 1},
                 "medgrp", tmp_path, target_col=TARGET, label_col=TARGET,
                 fit_labels="binary_median", categorical_feature=["f_industry_code"],
+                # 行业中性标签 → 二值化按 (日,行业) 分组（2026-10-23 修复后必须显式传）
+                label_industry_neutral=True,
                 test_df=te, save_artifact=False)
     m = art.metrics
     assert m["fit_labels"] == "binary_median"
@@ -219,6 +221,17 @@ def test_train_valid_use_same_grouping_and_metrics_record_it(tmp_path):
     assert m["median_group"]["min_group_size"] == MEDIAN_GROUP_MIN_SIZE
     assert m["median_group"]["fallback"] == "date"
     assert m["median_group"]["n_rows"] == len(tr)
+
+    # P0（2026-10-23）：市场中性标签 → 二值化**只按日**分组（分组键跟随标签口径）。
+    # 否则阈值变成"该股所在行业的中位数"，二值化这一步又把标签拉回行业相对，
+    # 市场中性实验被静默抵消。
+    art2 = train(tr, va, {"n_estimators": 10, "learning_rate": 0.1, "num_leaves": 4,
+                          "min_child_samples": 5, "seed": 1},
+                 "medgrp_mkt", tmp_path, target_col=TARGET, label_col=TARGET,
+                 fit_labels="binary_median", categorical_feature=["f_industry_code"],
+                 label_industry_neutral=False,
+                 test_df=te, save_artifact=False)
+    assert art2.metrics["median_group"]["keys"] == ["date"]
     # held-out test 段（P0-2）在 metrics 里，且与 valid 指标分开
     assert m["eval_protocol"] == "terminal_holdout"
     assert m["test_days"] is not None and m["test_days"] >= 1

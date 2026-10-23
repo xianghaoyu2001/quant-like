@@ -386,11 +386,20 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     median_group_meta = None
     if fit_labels == "binary_median":
         from aiq.ml.labels import binary_median_label
+        # P0（2026-10-23）：二值化的分组键必须**跟随标签口径**。
+        # 旧实现恒按 ["date","f_industry_code"] 分组（只要该列存在），于是当目标
+        # 是**市场中性**的 ret_fwd_excess 时，阈值变成"该股所在行业的中位数"——
+        # 等于在二值化这一步又把标签拉回行业相对，市场中性实验被静默抵消。
+        # 现在：行业中性标签 → (日,行业) 分组；市场中性标签 → 只按日分组。
+        _ind_col = ("f_industry_code" if label_industry_neutral
+                    else "__no_industry_group__")
         y_train, _thr_tr, median_group_meta = binary_median_label(
-            train_df, target_col, min_group_size=median_group_min_size)
+            train_df, target_col, industry_col=_ind_col,
+            min_group_size=median_group_min_size)
         y_valid_cont_for_feval = y_valid.copy()   # 连续版仅供早停/评估
         y_valid, _thr_va, _meta_va = binary_median_label(
-            valid_df, target_col, min_group_size=median_group_min_size)
+            valid_df, target_col, industry_col=_ind_col,
+            min_group_size=median_group_min_size)
         median_group_meta = {**median_group_meta,
                              "valid_fallback_share": _meta_va["fallback_share"]}
 

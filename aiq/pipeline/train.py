@@ -279,6 +279,23 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     """执行训练，返回 model_version。"""
     from aiq.pipeline.progress import write_progress as _wp
     cfg = cfg or load_config()
+    # P0（2026-10-23）：分轨训练必须应用该轨的配置覆盖——否则 profiles.<track>.ml
+    # 里的 label_industry_neutral / label_min_group / drop_features 全部不生效，
+    # 两轨会用同一套基础配置训练（实验被静默抹平，且注册的 metrics 会谎报口径）。
+    # 与实盘一致：实盘的子上下文 cfg 就是 profile_cfg(基础, 轨) 的结果。
+    if profile:
+        try:
+            from aiq.profiles import is_legacy, profile_cfg
+            if not is_legacy(cfg):
+                cfg = profile_cfg(cfg, profile)
+                logger.info("分轨配置已合并：profile=%s label_industry_neutral=%s "
+                            "label_min_group=%s drop_features=%s",
+                            profile,
+                            cfg.get("ml", {}).get("label_industry_neutral"),
+                            cfg.get("ml", {}).get("label_min_group"),
+                            cfg.get("ml", {}).get("drop_features"))
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("分轨配置合并失败（用基础配置训练）: %s", _e)
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = registry.current_data_version()
 

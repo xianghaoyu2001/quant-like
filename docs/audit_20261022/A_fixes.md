@@ -3,7 +3,7 @@
 > 基线：`5b2f4c4`（工作区干净）。本次**未 commit**。
 > 生产库全程 `E:\aiq-portable\data\aiq.db`；所有写操作前先备份受影响行到 `daily_bar_bak_<ts>_*`，
 > 回滚 SQL 见 §5。
-> 新增/改动测试：`tests/test_suspension_backfill.py`（17 项）。
+> 新增/改动测试：`tests/test_suspension_backfill.py`（18 项）。
 
 ---
 
@@ -215,8 +215,8 @@ UPDATE daily_bar SET limit_up=(SELECT b.limit_up FROM daily_bar_bak_<ts>_limit b
 
 ## 8. 测试与实盘影响
 
-- `pytest tests -q` → **362 passed, 0 failed**（171 秒）。其中本次新增
-  `tests/test_suspension_backfill.py` 17 项（档位四档 / 停牌规则 pandas≡SQL / 只补不覆盖 /
+- `pytest tests -q` → **363 passed, 0 failed**（170 秒）。其中本次新增
+  `tests/test_suspension_backfill.py` 18 项（档位四档 / 停牌规则 pandas≡SQL / 只补不覆盖 /
   COALESCE 不覆盖已有值 / BSE 30% 推导 / 幂等 / dry-run 不写）。
 - 实盘未受影响：停牌与参考价回填合计 9.1 + ~250 秒，事务均为 `BEGIN IMMEDIATE` 短块
   （单块 <1 秒），`cycle_log` 记录 09:35 / 10:35 两个周期均 `status=ok, n_recs=5`，

@@ -70,7 +70,18 @@ class Pacer:
 
 
 def _daima(sym: str) -> str:
-    return ("sh" if sym.startswith(("6", "9")) else "sz") + sym
+    """A 股代码 → 新浪 `daima` 参数（sh/sz/bj 前缀）。
+
+    P（2026-10-23）：原实现 `("sh" if startswith(("6","9")) else "sz")` 把
+    **920xxx（北交所）** 当成 `sh920000` —— 新浪返回 504/空，331 只北交所全部静默失败
+    （实测：`bj920000` 有数据）。"9" 本意是 900xxx 沪 B 股，必须先判北交所。
+    """
+    s = str(sym)
+    if s.startswith(("4", "8", "920")):
+        return "bj" + s
+    if s.startswith(("6", "9")):
+        return "sh" + s
+    return "sz" + s
 
 
 def fetch_history(session: requests.Session, sym: str, start: str,

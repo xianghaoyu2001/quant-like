@@ -35,12 +35,16 @@ def main() -> int:
     args = ap.parse_args()
 
     from aiq.config import load_config
+    from aiq.ml.multi_horizon import horizons_from_config, train_multi_horizon
     from aiq.pipeline.train import run_training
     from aiq.profiles import profile_names, profile_spec
 
     cfg = load_config()
     data_dir = cfg["paths"]["data_dir"]
     print(f"数据目录: {data_dir}")
+    _hz = horizons_from_config(cfg)
+    print(f"多周期 horizons: {_hz}"
+          f"{'（>1 → 走 train_multi_horizon，推理做横截面 rank 平均）' if len(_hz) > 1 else '（单周期）'}")
     names = profile_names(cfg)
     if args.only:
         names = [n for n in names if n == args.only]
@@ -58,12 +62,26 @@ def main() -> int:
         print("=" * 72, flush=True)
         t0 = time.time()
         try:
-            ver = run_training(cfg, start=args.start, end=args.end,
-                              profile=n, boards=boards or None)
-            dt = time.time() - t0
-            results[n] = {"model_version": ver, "seconds": round(dt, 1), "ok": True}
-            print(f"\n[OK] 轨 {n} 训练完成 model_version={ver} 用时 {dt/60:.1f} 分钟",
-                  flush=True)
+            if len(_hz) > 1:
+                res = train_multi_horizon(cfg, profile=n, boards=boards or None,
+                                          horizons=_hz,
+                                          start=args.start, end=args.end)
+                dt = time.time() - t0
+                results[n] = {"multi_horizon": res, "seconds": round(dt, 1), "ok": True}
+                print(f"\n[OK] 轨 {n} 多周期训练完成 用时 {dt/60:.1f} 分钟\n"
+                      f"     versions={res.get('versions')}\n"
+                      f"     combo_ic_test={res.get('combo_ic_test')} "
+                      f"combo_icir={res.get('combo_icir_test')}\n"
+                      f"     member_ic_vs_primary={res.get('member_ic_vs_primary')}\n"
+                      f"     score_corr={res.get('score_corr')} failed={res.get('failed')}",
+                      flush=True)
+            else:
+                ver = run_training(cfg, start=args.start, end=args.end,
+                                   profile=n, boards=boards or None)
+                dt = time.time() - t0
+                results[n] = {"model_version": ver, "seconds": round(dt, 1), "ok": True}
+                print(f"\n[OK] 轨 {n} 训练完成 model_version={ver} 用时 {dt/60:.1f} 分钟",
+                      flush=True)
         except Exception as e:  # noqa: BLE001
             results[n] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             print(f"\n[FAIL] 轨 {n} 训练失败: {e}", flush=True)

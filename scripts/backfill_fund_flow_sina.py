@@ -32,7 +32,13 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
 
 
 def daima(sym: str) -> str:
-    return ("sh" if sym.startswith(("6", "9")) else "sz") + sym
+    """sh/sz/bj 前缀（920xxx 属北交所 —— 原实现把它当 sh 导致 331 只静默失败）。"""
+    s = str(sym)
+    if s.startswith(("4", "8", "920")):
+        return "bj" + s
+    if s.startswith(("6", "9")):
+        return "sh" + s
+    return "sz" + s
 
 
 def fetch_page(session: requests.Session, sym: str, page: int,
