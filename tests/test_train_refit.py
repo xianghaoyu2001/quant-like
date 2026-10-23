@@ -189,20 +189,31 @@ def test_train_fixed_trees_without_early_stop(tmp_path):
 # ---------------- P1-1：质量门接上真实消费 ----------------
 
 def test_quality_gate_min_auc_and_min_best_iteration():
+    """质量门：AUC 只看**同源**的 auc_fit；缺失时不回退 auc_y_buy（2026-10-23 修复）。
+
+    历史坑：auc_y_buy 是"绝对收益截面 top20% 的 AUC"，对行业中性/秩目标恒≈0.5，
+    与模型好坏无关。旧实现缺失 auc_fit 时回退到它 → 任何回归标签的健康模型
+    都会被误拒（实测 star/rank_cont：valid rank_ic 0.11~0.13，却被 auc=0.4595 拒）。
+    """
     from aiq.pipeline.train import _quality_gate
 
     cfg = {"ml": {"min_auc": 0.50, "min_best_iteration": 2}}
-    assert _quality_gate({"auc_y_buy": 0.55, "best_iteration": 5}, cfg) is None
-    low_auc = _quality_gate({"auc_y_buy": 0.45, "best_iteration": 5}, cfg)
+    # 有 auc_fit 时正常判定
+    assert _quality_gate({"auc_fit": 0.55, "best_iteration": 5}, cfg) is None
+    low_auc = _quality_gate({"auc_fit": 0.45, "best_iteration": 5}, cfg)
     assert low_auc and "min_auc" in low_auc
-    low_it = _quality_gate({"auc_y_buy": 0.55, "best_iteration": 1}, cfg)
+    # 只有 auc_y_buy、没有 auc_fit → **不拦**（不再误用异构指标）
+    assert _quality_gate({"auc_y_buy": 0.45, "best_iteration": 5}, cfg) is None
+    assert _quality_gate({"auc_y_buy": 0.49}, {}) is None
+    # 树数门仍然生效
+    low_it = _quality_gate({"auc_fit": 0.55, "best_iteration": 1}, cfg)
     assert low_it and "min_best_iteration" in low_it
-    # 指标不可得（无标签列 / 无早停）→ 不拦
-    assert _quality_gate({"auc_y_buy": None, "best_iteration": 5}, cfg) is None
-    assert _quality_gate({"auc_y_buy": 0.55}, cfg) is None
-    # cfg 未配置时取 schema 默认：min_auc=0.50 / min_best_iteration=1
-    assert _quality_gate({"auc_y_buy": 0.49}, {}) is not None
-    assert _quality_gate({"auc_y_buy": 0.51}, {}) is None
+    # 指标不可得 → 不拦
+    assert _quality_gate({"auc_fit": None, "best_iteration": 5}, cfg) is None
+    assert _quality_gate({"auc_fit": 0.55}, cfg) is None
+    # cfg 未配置时取 schema 默认：min_auc=0.50
+    assert _quality_gate({"auc_fit": 0.49}, {}) is not None
+    assert _quality_gate({"auc_fit": 0.51}, {}) is None
 
 
 # ---------------- P0-5：分轨注册 / 退役 / profile 过滤 ----------------

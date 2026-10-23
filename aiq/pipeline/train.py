@@ -195,7 +195,12 @@ def _quality_gate(metrics: dict, cfg: dict) -> str | None:
     # ② 匹配标签 AUC（同源；auc_y_buy 不再参与判定）
     auc = metrics.get("auc_fit")
     if auc is None:
-        auc = metrics.get("auc_y_buy")      # 回退：旧模型没有 auc_fit 字段
+        # 2026-10-23 修复：**不再回退到 auc_y_buy**。该字段是"绝对收益截面
+        # top20% 的 AUC"，对行业中性/秩目标恒≈0.5，与模型好坏无关——正是
+        # P0 修复要摆脱的指标。缺失 auc_fit 时**跳过 AUC 门**，只由 IC 主门把关：
+        # 宁可少一道门，也不要一道判错的门（旧回退曾把 star/rank_cont 的
+        # valid rank_ic 0.11~0.13 的健康模型按 auc=0.4595 拒掉）。
+        auc = None
     if auc is not None and float(auc) < min_auc:
         reasons.append(f"auc={float(auc):.4f} < min_auc={min_auc:.2f}")
 

@@ -726,12 +726,29 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     # 训练成**故意不看 beta**，所以这个 AUC 恒在 0.5 附近，与模型好坏无关。
     # 正确做法：拿模型真正拟合的那个二值标签（binary_median 的 0/1）算 AUC。
     try:
+        _yv = None
         if fit_labels == "binary_median":
             _yv = np.asarray(y_valid, dtype=float)
+            _lbl = "binary_median(训练用二值标签)"
+        elif target_col in valid_df.columns:
+            # 2026-10-23 修复：**连续/秩目标也必须产出 auc_fit**。
+            # 旧实现只在 binary_median 下计算 → 回归模型没有 auc_fit →
+            # `_quality_gate` 回退到 auc_y_buy（对行业中性模型恒≈0.5，与好坏
+            # 无关）→ 任何回归标签的模型永远被拒（实测 star/rank_cont 被
+            # auc=0.4595 拒绝，而它的 valid rank_ic 是 0.11~0.13）。
+            # 口径：按**与训练同源的方式**——逐日截面中位数二值化——再算 AUC，
+            # 这样"模型能不能把它被要求排序的样本排对"在各标签模式下可比。
+            from aiq.ml.labels import binary_median_label
+            _b, _thr, _meta = binary_median_label(
+                valid_df, target_col, min_group_size=median_group_min_size)
+            _yv = np.asarray(_b, dtype=float)
+            _lbl = (f"{fit_labels}→逐日截面中位数二值化"
+                    f"（分组={'+'.join((_meta or {}).get('keys') or ['?'])}）")
+        if _yv is not None and len(_yv) == len(pred_avg):
             _m = np.isfinite(_yv)
             if _m.sum() > 10 and len(np.unique(_yv[_m])) > 1:
                 metrics["auc_fit"] = float(roc_auc_score(_yv[_m], pred_avg[_m]))
-                metrics["auc_fit_label"] = "binary_median(训练用二值标签)"
+                metrics["auc_fit_label"] = _lbl
     except Exception as e:  # noqa: BLE001
         logger.warning("匹配标签 AUC 计算失败: %s", e)
 
