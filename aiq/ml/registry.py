@@ -14,15 +14,37 @@ def gen_version(prefix: str) -> str:
     return f"{prefix}_{now().strftime('%Y%m%d_%H%M%S')}"
 
 
-def gen_model_version(profile: str | None = None) -> str:
+def gen_model_version(profile: str | None = None, store=None) -> str:
     """模型版本号；profile 非空时追加 `_<profile>` 后缀（分轨模型，2026-10-22）。
 
     例：lgb_20261023_014500（全市场）/ lgb_20261023_014500_star（科创板轨）。
     后缀只表达"这条模型属于哪个轨道"；轨道过滤本身走 model_registry.profile
     （见 SqliteStore.register_model/latest_model），版本号后缀便于人读与日志检索。
+
+    ## 撞车保护（2026-10-23 实测事故）
+
+    时间戳只到**秒**，两个训练进程同一秒启动会得到**完全相同**的版本号 →
+    模型文件互相覆盖、注册表行互相覆盖（实测 `star/cv4` 与 `star/dedup` 撞在
+    `lgb_20261023_214610_star`）。传入 store 时做存在性检查，撞车则追加 `_2`/`_3`
+    **在 profile 后缀之前**，保持 `_star`/`_main` 结尾不变（有下游按后缀判断轨道）。
+    不传 store 时行为与改造前完全一致。
     """
     ver = gen_version("lgb")
-    return f"{ver}_{profile}" if profile else ver
+    tag = f"_{profile}" if profile else ""
+    if store is None:
+        return f"{ver}{tag}"
+    cand, i = ver, 1
+    while True:
+        full = f"{cand}{tag}"
+        try:
+            hit = store.query_one(
+                "SELECT 1 AS x FROM model_registry WHERE model_version=?", (full,))
+        except Exception:  # noqa: BLE001
+            return full
+        if not hit:
+            return full
+        i += 1
+        cand = f"{ver}_{i}"
 
 
 def gen_run_id() -> str:

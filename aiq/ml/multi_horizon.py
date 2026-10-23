@@ -308,7 +308,7 @@ def train_multi_horizon(cfg: dict | None = None, profile: str | None = None,
                                                "version": v}},
                 "note": "单周期（horizons 长度 < 2）：未做 rank 平均集成"}
 
-    base = registry.gen_model_version(profile)
+    base = registry.gen_model_version(profile, store=store)
     logger.info("多周期训练开始：h=%s 轨=%s（基础版本号 %s）", hs, profile or "-", base)
     collect: dict = {}
     versions: dict[int, str] = {}

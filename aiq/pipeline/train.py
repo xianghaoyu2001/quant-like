@@ -818,7 +818,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # 避免循环依赖/启动顺序耦合）。
     # 多周期（2026-10-23）：base_version 让 h=5/10/20 共享同一时间戳前缀，
     # version_suffix 追加 "_h5" 之类 → 三个模型在 DB/文件名上互为兄弟，可人读检索。
-    model_version = base_version or registry.gen_model_version(profile)
+    model_version = base_version or registry.gen_model_version(profile, store=store)
     if version_suffix:
         model_version = f"{model_version}{version_suffix}"
     model_dir = Path(cfg["paths"]["data_dir"]) / "models"
