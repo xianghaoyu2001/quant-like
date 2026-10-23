@@ -61,10 +61,13 @@ def exit_reasons(*, close: float, avg_cost: float | None, peak: float | None,
                 reasons.append(
                     f"峰值回撤 {dd:.1%}（动态止盈 -{dyn_trail:.0%}，浮盈 {pnl_pct2:.0%}）")
     # 技术止损：跌破均线（当日买入冷却 + 最小持有期 2 交易日；仅均线走平/向上）
-    if not bought_today and days_held >= 2 \
+    # P0（2026-10-23）：ma_stop_period<=0 = 关闭该规则。此前这里没有门槛判断，
+    # 只有调用方在算 MA 时用 period，配置写 0 既不生效也不会报错（静默失效）。
+    _ma_p = int(rules.get("ma_stop_period", 20))
+    if _ma_p > 0 and not bought_today and days_held >= 2 \
             and ma20 is not None and ma20_prev is not None \
             and close < ma20 and ma20 >= ma20_prev * 0.995:
-        reasons.append(f"跌破 MA{rules.get('ma_stop_period', 20)}（{ma20:.2f}，均线走平/向上）")
+        reasons.append(f"跌破 MA{_ma_p}（{ma20:.2f}，均线走平/向上）")
     # 事件止损：强利空新闻
     if news_score is not None and news_score <= event_thr:
         reasons.append(f"新闻情绪 {news_score:.2f} 强利空")

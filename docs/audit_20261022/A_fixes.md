@@ -3,7 +3,7 @@
 > 基线：`5b2f4c4`（工作区干净）。本次**未 commit**。
 > 生产库全程 `E:\aiq-portable\data\aiq.db`；所有写操作前先备份受影响行到 `daily_bar_bak_<ts>_*`，
 > 回滚 SQL 见 §5。
-> 新增/改动测试：`tests/test_suspension_backfill.py`（18 项）。
+> 新增/改动测试：`tests/test_suspension_backfill.py`（18 项）+ `tests/test_fund_flow_rotation.py`（10 项）。
 
 ---
 
@@ -69,7 +69,13 @@ python scripts/backfill_suspension.py --fix-bse             # 真正重写（约
 ```
 
 语义：只挑北交所代码（430/83x/87x/920），用 30% 重算并**覆盖**已有值；`bracket` 校验
-不过的行**保持原值**（不会被清成 NULL）；写前备份到 `daily_bar_bak_<ts>_bse`（逐行原值）。
+不过的行**保持原值**（不会被清成 NULL）；写前备份到 **`daily_bar_bak_<ts>_bse`**（逐行原值，
+回滚 SQL 脚本会自动打印，格式同 §7）。
+
+> ⚠️ **执行时机（lead 2026-10-23 拍板）**：等**重训跑完**再执行 —— 重训（13:22 起，多周期 ×
+> 2 轨，2~4 小时）正在全量读 `daily_bar` 5509 只全历史，261k 行写操作即使在 30 秒内也可能
+> 让一次 3 小时的重训读写冲突/重试。北交所不在 `universe.boards`，错误是休眠的，不急。
+> 重训结束后由 lead 通知执行，或 lead 自行运行。
 测试：`test_fix_bse_overwrites_wrong_10pct`（验证 11.0→13.0 的覆盖 + 无昨收行保留 + 备份表留存旧值）。
 
 **未执行的理由**：北交所当前不在 `universe.boards`（`config.yaml:12`），这 26 万行属于
@@ -148,10 +154,35 @@ python scripts/backfill_suspension.py --fix-bse             # 真正重写（约
   把 **920xxx 当成 `sh920000`** → 331 只北交所静默失败（新浪返回 504/空）。
   改为 `bj` 前缀后 **331/331 成功**（`scripts/backfill_fund_flow_sina.py` 同 bug 一并修）。
 - 失败重试：全量跑有 354 只遇 504/连接错误；`--mode gap` 补跑 23 只 + 北交所 331 只，最终 0 缺口。
-- **遗留（需你决策）**：每日增量仍走同花顺 `净额`（`sentiment_sources.fetch_fund_flow`），
-  明天起会再次写入不同口径的行。要根治需把日更改成新浪（5,534 只 × 0.3s ≈ 30 分钟，
-  远超 15:30 窗口）→ 建议改为**分批轮转**（每天 1/5 市场，5 天一轮）或接受"日更最新一天为
-  同花顺口径、其余为新浪口径"并在特征侧只用 `main_net` 的日内截面 rank。
+
+### 5.4 每日增量口径收敛（③ source 列 + ① 轮转）——已实装
+
+**③ `fund_flow_daily.source` 列**
+- `_SCHEMA` 加列 + `SqliteStore.__init__` 幂等迁移
+  `ALTER TABLE fund_flow_daily ADD COLUMN source TEXT DEFAULT 'sina'`
+  （SQLite 元数据级操作，实测 630 万行 **0.0 秒**，不重写行）。
+- 生产库已迁：6,294,349 行**全部读作 `source='sina'`**（截至 2026-10-23 全表确已统一为
+  新浪主力口径，DEFAULT 只是如实标注历史）。
+- 三个写入点全部显式标注：`sentiment_sources.fetch_fund_flow` → `'ths'`；
+  `incremental.rotate_fund_flow_sina` 与 `scripts/fund_flow_backfill.py` / `backfill_fund_flow*.py`
+  → `'sina'`。四写点共用**一份** `FUND_FLOW_UPSERT_SQL`（`COALESCE` 保 turnover/amount）。
+
+**① 日更轮转（`incremental.rotate_fund_flow_sina`）**
+- 每天只碰 1/parts 市场（`parts=5`），游标 `app_state['fund_flow_rotate_idx']`（跨进程/崩溃可续），
+  另存 `fund_flow_rotate_at` 便于巡检。
+- 每批回补**最近 12 个自然日**（≥5 个交易日）→ 5 天后"过去 5 个交易日的所有股票"都是新浪口径，
+  之后每天新产生的那一行也必然在下一次轮转被覆盖。若只写"当天"，同一天会出现 1/5 新浪 +
+  4/5 同花顺的**截面混口径**（比跨期断裂更糟），所以必须带回看窗口。
+- 顺序：**同花顺先写全市场**（拿 turnover/amount）→ **新浪再重写 1/5**（覆盖 main_net/sl/lg）
+  → 反了就把主力净额覆盖成总净额。
+- 实测（生产库，20 只）：**0.288 s/只** → 1,107 只 **≈ 5.3 分钟/天**，落在 15:30 窗口内。
+  单只失败只记日志并继续；某天全失败也照样推进游标（否则一次故障会把轮转卡死）。
+- 测试：`tests/test_fund_flow_rotation.py` 10 项（列/前缀/游标 0→1→…→0/只碰 1/5/
+  COALESCE 保 turnover/同花顺标 `ths`/新浪解析/北交所前缀/失败不卡死）。
+
+**已知的收敛期行为（需知悉）**：上线后 ≤5 个交易日内，**最新一天**里尚未轮到的那 4/5 股票
+仍是同花顺总净额口径。修完之后 `f_super_large_net` 的 IC 会随收敛而变化（lead 早上诊断的
+−0.0135 正是断裂期该列近乎常数的结果）。
 
 ---
 
@@ -235,9 +266,11 @@ UPDATE daily_bar SET limit_up=(SELECT b.limit_up FROM daily_bar_bak_<ts>_limit b
 
 ## 8. 测试与实盘影响
 
-- `pytest tests -q` → **363 passed, 0 failed**（170 秒）。其中本次新增
+- `pytest tests -q` → **373 passed, 0 failed**（484 秒；与重训并发，空闲时 170 秒）。其中本次新增
   `tests/test_suspension_backfill.py` 18 项（档位四档 / 停牌规则 pandas≡SQL / 只补不覆盖 /
-  COALESCE 不覆盖已有值 / BSE 30% 推导 / 幂等 / dry-run 不写）。
+  COALESCE 不覆盖已有值 / BSE 30% 推导 / `--fix-bse` 覆盖 / 幂等 / dry-run 不写）
+  + `tests/test_fund_flow_rotation.py` 10 项（source 列 / bj 前缀 / 游标轮转 / COALESCE 保列 /
+  同花顺标 ths / 新浪解析 / 失败不卡游标）。
 - 实盘未受影响：停牌与参考价回填合计 9.1 + ~250 秒，事务均为 `BEGIN IMMEDIATE` 短块
   （单块 <1 秒），`cycle_log` 记录 09:35 / 10:35 两个周期均 `status=ok, n_recs=5`，
   无 `database is locked` 报错。

@@ -107,7 +107,10 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
         # aiq.portfolio.rules.exit_reasons（此前与 backtest.engine 风控钩子
         # 语义分叉 6 处）
         ma = ma_prev = None
-        if not bought_today and days >= 2 and bars_lookup is not None:
+        # P0（2026-10-23）：ma_stop_period<=0 = **关闭均线止损**（实测这是主要收益
+        # 破坏源：触发 73%/44% 的退出，把中位收益从 5.04% 砍到 1.79%、胜率 66%→57%，
+        # 配对 t=−3.06/−3.58）。关闭时必须真正跳过，否则 rolling(0) 会抛错/静默失效。
+        if ma_period > 0 and not bought_today and days >= 2 and bars_lookup is not None:
             ma = _ma(bars_lookup.get(sym), ma_period)
             ma_prev = _ma(bars_lookup.get(sym), ma_period, offset=1)
         # P（2026-08-15 高位抛售）：as-of 技术指标传入 exit_reasons（默认关）
