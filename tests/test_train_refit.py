@@ -412,3 +412,49 @@ def test_load_valuation_many_time_window(store):
     only_end = store.load_valuation_many(["600001"], DATA_VERSION, end="2025-01-02")
     assert len(only_end["600001"]) == 1
     assert store.load_valuation_many([], DATA_VERSION) == {}
+
+
+def test_label_transform_rank_pct_runs_end_to_end(train_store, tmp_path):
+    """rank_pct + 连续回归必须能真正跑通 run_training（2026-10-23 矩阵的前置校验）。
+
+    这条测试的目的不是精度，而是**在上服务器烧几小时之前**证明这条新路径不炸：
+    标签变换发生在 make_labels 之后、切分之前，任何列名/类型错误都会在这里暴露。
+    """
+    import json
+
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["label_transform"] = "rank_pct"
+    cfg["ml"]["fit_labels"] = "continuous"
+    cfg["ml"]["label_industry_neutral"] = False
+    # 合成正弦数据的 IC 符号不稳定 → 关掉 IC 门，只验证"能跑通且落库正确"
+    cfg["ml"]["min_ic"] = -1.0
+
+    ver = run_training(cfg)
+    assert ver, "rank_pct 路径未能产出模型"
+
+    row = train_store.query_one(
+        "SELECT metrics_json FROM model_registry WHERE model_version=?", (ver,))
+    m = json.loads(row["metrics_json"])
+    assert m["label_transform"] == "rank_pct"
+    assert m["label_transform_source_col"] == "ret_fwd_excess"
+    assert m["fit_labels"] == "continuous"
+    # 逐日 IC 序列必须落库（server_report 的配对检验依赖它）
+    assert isinstance(m.get("ic_test_series"), list)
+
+
+def test_label_transform_raw_is_default(train_store, tmp_path):
+    """默认 raw：不配置 label_transform 时行为与改造前一致（落库为 raw）。"""
+    import json
+
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["min_ic"] = -1.0
+    ver = run_training(cfg)
+    assert ver
+    row = train_store.query_one(
+        "SELECT metrics_json FROM model_registry WHERE model_version=?", (ver,))
+    m = json.loads(row["metrics_json"])
+    assert m["label_transform"] == "raw"

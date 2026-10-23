@@ -47,6 +47,11 @@ for T in star main; do
     add "$T" es100        8 "--set ml.lgb_params.early_stopping_rounds=100"
     # V6 三屏障标签（目标与真实退出规则对齐）
     add "$T" tb           8 "--set ml.label_mode=triple_barrier"
+    # V7 市值维度修复（股本锚定重建：把 2026-10 覆盖 0% 的 f_market_cap_log 补回来）
+    #    背景：该列取自东财快照 f21，东财 2026-08-07 被封 → 10 月全 NULL，模型
+    #    的 size 维度实质失效。cap_log_rep 用 shares_asof×close 重建（实测 10 月
+    #    覆盖 99.4%，原源 0%）。
+    add "$T" cap_rep      8 "--set ml.extra_factors=[cap_log_rep]"
 done
 
 # ---------- 3. 限并发投放 ----------

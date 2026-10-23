@@ -692,19 +692,24 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         _grp = (["date", "f_industry_code"]
                 if (_ind_neutral_now and "f_industry_code" in labeled.columns) else ["date"])
         _src = pd.to_numeric(labeled[_target_col], errors="coerce")
-        # rank(pct=True) 的 NaN 自然传播；组内样本过少时该组无意义 → 置 NaN 由
-        # 下游 dropna 处理（避免 2~3 只股票的组给出极端秩）
+        # 组内最小样本：**必须复用 ml.label_min_group**（主板 5 / 科创 3），
+        # 不能硬编码。原因：科创轨按 (日期, 行业) 分组时行业内中位仅 **4 只**，
+        # 若门槛设 20 会把几乎全部样本变 NaN → 该变体静默废掉（2026-10-23
+        # 由 test_label_transform_rank_pct_runs_end_to_end 抓到）。
+        # 下限取 3：组内 1~2 只时秩百分位只取 {1.0, 0.5} 两个值，等于常数，无信息。
+        _min_grp = max(3, int(cfg.get("ml", {}).get("label_min_group", 5) or 5))
         _rank = labeled.groupby(_grp)[_target_col].rank(pct=True, method="average")
         _cnt = labeled.groupby(_grp)[_target_col].transform("count")
-        _rank = _rank.where(_cnt >= 20)          # 组内至少 20 只才算秩
+        _rank = _rank.where(_cnt >= _min_grp)     # 组内不足 → NaN，由下游 dropna
         labeled["ret_rank_pct"] = _rank - 0.5
         _n_rk = int(labeled["ret_rank_pct"].notna().sum())
-        logger.info("秩标签生成: %d 行（占比 %.1f%%，分组=%s，目标列 ret_rank_pct，"
-                    "范围 [-0.5,+0.5]）", _n_rk,
-                    _n_rk / max(len(labeled), 1) * 100, "+".join(_grp))
-        if _n_rk < len(labeled) * 0.5:
-            logger.warning("秩标签有效率仅 %.1f%%（<50%%）——检查分组键是否过细",
-                           _n_rk / max(len(labeled), 1) * 100)
+        logger.info("秩标签生成: %d 行（占比 %.1f%%，分组=%s，组内最小 %d，"
+                    "目标列 ret_rank_pct，范围 [-0.5,+0.5]）", _n_rk,
+                    _n_rk / max(len(labeled), 1) * 100, "+".join(_grp), _min_grp)
+        _drop_share = 1 - _n_rk / max(len(labeled), 1)
+        if _drop_share > 0.30:
+            logger.warning("秩标签丢弃 %.1f%% 的样本（组内 < %d 只）——若这是科创轨，"
+                           "检查 label_min_group 是否设得过高", _drop_share * 100, _min_grp)
         _target_col = "ret_rank_pct"
         del _src, _rank, _cnt
     # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
