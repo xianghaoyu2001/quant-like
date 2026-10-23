@@ -17,6 +17,7 @@ nohup setsid env \
     PYTHONPATH="$ROOT" \
     AIQ_THREADS="$THREADS" \
     OMP_NUM_THREADS="$THREADS" \
+    AIQ_TASK_LOCK_SUFFIX="${TRACK}_${NAME}" \
     python3 -u scripts/server_grid.py \
         --track "$TRACK" --name "$NAME" \
         --out-dir "$OUT/results" "$@" \

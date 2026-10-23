@@ -67,20 +67,34 @@ def exclusive(name: str):
     """装饰器：使函数在 data_dir 下单实例运行（跨进程文件锁）。
 
     函数签名需以 cfg（可为 None）为首参；锁被占用时返回 "skipped_busy_{name}"。
+
+    ## 锁作用域（2026-10-23）：`AIQ_TASK_LOCK_SUFFIX`
+
+    默认是**全机单实例**（生产要的就是这个：同一时刻只允许一个训练/周期）。
+    但做**实验网格**时这个语义会致命——多个变体并行提交时只有 1 个能真跑，
+    其余立刻返回 "skipped_busy_train"，矩阵变成串行。
+
+    设置环境变量 `AIQ_TASK_LOCK_SUFFIX=<任意标识>` 后，锁文件名变成
+    `{name}_{suffix}.lock`，即**同 name 的不同 suffix 互不阻塞**。
+    只读训练 + 注册表短事务，并行是安全的（每个变体写自己的模型文件）。
+    不设置该变量时行为与改造前**完全一致**。
     """
+    import os as _os
 
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(cfg=None, *args, **kwargs):
             from aiq.config import load_config
             cfg = cfg or load_config()
-            if not acquire_task_lock(cfg["paths"]["data_dir"], name):
-                logger.warning("已有 %s 任务在运行，跳过本次", name)
-                return f"skipped_busy_{name}"
+            _sfx = (_os.environ.get("AIQ_TASK_LOCK_SUFFIX") or "").strip()
+            _lname = f"{name}_{_sfx}" if _sfx else name
+            if not acquire_task_lock(cfg["paths"]["data_dir"], _lname):
+                logger.warning("已有 %s 任务在运行，跳过本次", _lname)
+                return f"skipped_busy_{_lname}"
             try:
                 return fn(cfg, *args, **kwargs)
             finally:
-                release_task_lock(cfg["paths"]["data_dir"], name)
+                release_task_lock(cfg["paths"]["data_dir"], _lname)
 
         return wrapper
 
