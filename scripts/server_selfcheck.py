@@ -43,9 +43,11 @@ def main() -> int:
               "label_industry_neutral", "n_seeds", "use_ranker",
               "sample_decay_halflife_days", "cv_folds", "train_years"):
         print(f"  ml.{k:26s}= {ml.get(k)}")
-    lp = cfg.get("lgb_params", {})
-    for k in ("num_threads", "learning_rate", "num_leaves", "early_stopping_rounds",
-              "feature_fraction", "lambda_l1", "lambda_l2"):
+    lp = (cfg.get("ml") or {}).get("lgb_params") or {}
+    print(f"  （lgb_params 在 ml 下，共 {len(lp)} 键）")
+    for k in ("n_jobs", "learning_rate", "num_leaves", "early_stopping_rounds",
+              "feature_fraction", "bagging_fraction", "lambda_l1", "lambda_l2",
+              "n_estimators", "seed", "cat_smooth", "max_cat_threshold"):
         print(f"  lgb.{k:25s}= {lp.get(k)}")
 
     print("\n" + "=" * 70)

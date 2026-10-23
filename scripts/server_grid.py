@@ -80,8 +80,12 @@ def main() -> int:
             continue
         k, v = kv.split("=", 1)
         _apply(cfg, k.strip(), _coerce(v))
-    # 统一限制 LightGBM 线程数（否则 8 个进程各吃满 64 核 → 严重超订）
-    cfg.setdefault("lgb_params", {})["num_threads"] = _threads
+    # 统一限制 LightGBM 线程数（否则 8 个进程各吃满 64 核 → 严重超订）。
+    # ⚠️ 键名必须是 `ml.lgb_params.n_jobs`：
+    #   ① 层级：train.py 读 `cfg["ml"]["lgb_params"]`（不是顶层 lgb_params）；
+    #   ② 名字：schema LgbParams 的字段是 `n_jobs`，写 `num_threads` 会被
+    #      pydantic 当未知字段丢弃 → 静默不生效（2026-10-23 自检发现）。
+    cfg.setdefault("ml", {}).setdefault("lgb_params", {})["n_jobs"] = _threads
 
     track = args.track
     boards = [str(b) for b in (profile_spec(cfg, track).get("boards") or [])] or None
