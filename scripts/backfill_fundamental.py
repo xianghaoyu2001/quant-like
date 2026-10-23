@@ -124,7 +124,13 @@ def main() -> int:
         m = pd.merge_asof(tgt, px, on="d", by="symbol", direction="backward")
         t0 = time.time()
         m["ttm_div"] = _ttm_dividend(div, m[["symbol", "d"]])
+        # ⚠️ 口径：`dividend` 表只覆盖有分红记录的股票（实测 4,716/5,535）。
+        # 对**表里根本没有该股票**行情的，无法区分"确实不分红"与"数据缺失"
+        # → 必须置 NaN，不能当成 0（否则把 819 只股票的"未知"错标成"零股息"，
+        # 这是一个会被模型学到的假信号）。
+        _has_div = set(div["symbol"].astype(str).str.zfill(6).unique())
         m["dy"] = m["ttm_div"] / m["close"]
+        m.loc[~m["symbol"].isin(_has_div), "dy"] = np.nan
         m["dy"] = m["dy"].where(np.isfinite(m["dy"]) & (m["dy"] >= 0) & (m["dy"] < 1))
         ok = int(m["dy"].notna().sum())
         print(f"  可算 {ok:,}/{len(m):,} 行（{ok / max(len(m), 1):.1%}）  "
