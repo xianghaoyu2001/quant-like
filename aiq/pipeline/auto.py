@@ -165,7 +165,15 @@ def compute_ic(store: SqliteStore, model_version: str, label_h: int = 5,
             if g is None:
                 continue
             tdates, trets, _v = g
-            pos = int(np.searchsorted(tdates, r["date"], side="right")) - 1
+            # P（2026-10-23 跨版本修复）：tdates 是 datetime64[ns]（见
+            # labels.forward_returns: `pd.to_datetime(...).values`），而 r["date"]
+            # 是 pandas Timestamp。**numpy 1.26 下**
+            # `np.searchsorted(datetime64, Timestamp)` 会抛
+            # TypeError: '<' not supported between 'int' and 'Timestamp'；
+            # numpy 2.x / pandas 3.x 下侥幸通过 —— 也就是说本机（numpy 2.5）
+            # 把这个问题掩盖了，服务器（numpy 1.26）才暴露。显式转 datetime64。
+            _qd = np.datetime64(pd.Timestamp(r["date"]).to_datetime64())
+            pos = int(np.searchsorted(tdates, _qd, side="right")) - 1
             if pos < 0 or pos >= len(trets) or np.isnan(trets[pos]):
                 continue
             realized[r["symbol"]] = float(trets[pos])
