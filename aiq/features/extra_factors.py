@@ -112,7 +112,13 @@ def _load_shares_anchors(store, cfg: dict) -> pd.DataFrame | None:
             "SELECT MAX(trade_date) AS mx, COUNT(*) AS n FROM daily_valuation "
             "WHERE market_cap IS NOT NULL AND market_cap > 0") or {}
         _sig = f"{_sig_row.get('mx')}|{_sig_row.get('n')}"
-        _cache_f = _dd / f"cap_anchor_{abs(hash(_sig)) % 10 ** 8}.pkl"
+        # ⚠️ 必须用**稳定哈希**：Python 的字符串 hash() 每个进程加盐随机化
+        # （PYTHONHASHSEED），用它做文件名会导致**跨进程永不命中缓存** →
+        # 每个周期都重算 550 万×775 万行的 join，16GB 生产机直接卡死
+        # （2026-10-23 实测 dry-run 14 分钟无进展）。
+        import hashlib as _hl
+        _key = _hl.md5(_sig.encode("utf-8")).hexdigest()[:12]
+        _cache_f = _dd / f"cap_anchor_{_key}.pkl"
         if _cache_f.exists():
             try:
                 _a = pd.read_pickle(_cache_f)
