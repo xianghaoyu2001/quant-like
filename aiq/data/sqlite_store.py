@@ -100,10 +100,16 @@ CREATE TABLE IF NOT EXISTS paper_equity(
     profile TEXT NOT NULL DEFAULT 'legacy',
     PRIMARY KEY(ts, profile)
 );
+-- P0（2026-10-24 生产实证）：主键必须含 profile。旧定义 `symbol TEXT PRIMARY KEY`
+-- 让两轨持有同一只股票时 INSERT 撞主键 → _persist_positions 的事务整体回滚 →
+-- **持仓静默丢失**，而 record_trade 的成交已提交 → 现金扣了、持仓没了。
+-- 实测：paper_trade 有 1 笔买入(300979)、cash 从 70 万减到 61.8 万，
+-- 但 paper_position 是 0 行。
 CREATE TABLE IF NOT EXISTS paper_position(
-    symbol TEXT PRIMARY KEY, qty INTEGER, available_qty INTEGER,
+    symbol TEXT, qty INTEGER, available_qty INTEGER,
     avg_cost REAL, last_price REAL, realized_pnl REAL,
-    buy_date TEXT, peak_price REAL, profile TEXT
+    buy_date TEXT, peak_price REAL, profile TEXT,
+    PRIMARY KEY(symbol, profile)
 );
 CREATE TABLE IF NOT EXISTS paper_trade(
     trade_id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
@@ -112,8 +118,10 @@ CREATE TABLE IF NOT EXISTS paper_trade(
 );
 -- P（2026-08-05）：手动交易峰值存档——卖出清仓时保留 peak_price/buy_date，
 -- 重买（记账还原）时恢复，避免"卖→买回"丢失持仓期峰值（止盈线失真）
+-- 同上：双轨下同一 symbol 可能两轨都有持仓，主键必须含 profile
 CREATE TABLE IF NOT EXISTS position_archive(
-    symbol TEXT PRIMARY KEY, peak_price REAL, buy_date TEXT, closed_at TEXT
+    symbol TEXT, peak_price REAL, buy_date TEXT, closed_at TEXT, profile TEXT,
+    PRIMARY KEY(symbol, profile)
 );
 CREATE TABLE IF NOT EXISTS backtest_run(
     run_id TEXT PRIMARY KEY, config_json TEXT,
@@ -256,6 +264,9 @@ class SqliteStore:
                 self._conn.execute("ALTER TABLE paper_position ADD COLUMN buy_date TEXT")
             if "peak_price" not in cols:
                 self._conn.execute("ALTER TABLE paper_position ADD COLUMN peak_price REAL")
+            # P0（2026-10-24 生产实证）：主键缺 profile → 双轨撞键丢持仓。
+            # SQLite 不能 ALTER 主键 → 重建表（保留数据，profile 缺失填 legacy）。
+            self._migrate_pos_pk()
             # 兼容旧库：signal 补 raw_score 列（模型原始分——绝对阈值防归一化漂移误判）
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(signal)")}
             if "raw_score" not in cols:
@@ -967,6 +978,52 @@ class SqliteStore:
             "INSERT INTO cycle_log(cycle_id, ts, duration_ms, n_universe, n_recs, status, error) "
             "VALUES(?,?,?,?,?,?,?)",
             (cycle_id, ts, duration_ms, n_universe, n_recs, status, error))
+
+    def _migrate_pos_pk(self) -> None:
+        """把 paper_position / position_archive 的主键迁成 (symbol, profile)。
+
+        2026-10-24 生产实证：旧主键 `symbol TEXT PRIMARY KEY` 让两轨持有同一只股票
+        时 INSERT 撞主键 → `_persist_positions` 的事务整体回滚 → **持仓静默丢失**
+        （成交已提交、现金已扣、持仓表 0 行）。SQLite 不支持改主键，只能重建。
+        """
+        specs = (
+            ("paper_position",
+             "symbol TEXT, qty INTEGER, available_qty INTEGER, avg_cost REAL, "
+             "last_price REAL, realized_pnl REAL, buy_date TEXT, peak_price REAL, "
+             "profile TEXT, PRIMARY KEY(symbol, profile)"),
+            ("position_archive",
+             "symbol TEXT, peak_price REAL, buy_date TEXT, closed_at TEXT, "
+             "profile TEXT, PRIMARY KEY(symbol, profile)"),
+        )
+        for tbl, ddl in specs:
+            try:
+                info = self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                if not info:
+                    continue
+                pk = [r[1] for r in info if r[5]]
+                if "profile" in pk:
+                    continue                      # 已是新主键
+                cols = [r[1] for r in info]
+                sel = [("COALESCE(profile,'legacy')" if c == "profile" else c)
+                       for c in cols]
+                self._conn.execute(f"ALTER TABLE {tbl} RENAME TO {tbl}__old")
+                self._conn.execute(f"CREATE TABLE {tbl}({ddl})")
+                # 若旧表缺 profile 列，选择列表里就没有它 → 补常量
+                if "profile" not in cols:
+                    self._conn.execute(
+                        f"INSERT OR REPLACE INTO {tbl}({', '.join(cols + ['profile'])}) "
+                        f"SELECT {', '.join(cols)}, 'legacy' FROM {tbl}__old")
+                else:
+                    self._conn.execute(
+                        f"INSERT OR REPLACE INTO {tbl}({', '.join(cols)}) "
+                        f"SELECT {', '.join(sel)} FROM {tbl}__old")
+                self._conn.execute(f"DROP TABLE {tbl}__old")
+                self._conn.commit()
+                _lg = __import__("logging").getLogger(__name__)
+                _lg.info("迁移 %s 主键 → (symbol, profile)", tbl)
+            except Exception as e:  # noqa: BLE001
+                _lg = __import__("logging").getLogger(__name__)
+                _lg.warning("迁移 %s 主键失败（不影响启动）: %s", tbl, e)
 
     def close(self) -> None:
         with self._lock:
