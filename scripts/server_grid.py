@@ -120,11 +120,15 @@ def main() -> int:
         else:
             from aiq.pipeline.train import run_training
             ver = run_training(cfg, profile=track, boards=boards)
-            # `@exclusive("train")` 在"已有 train 任务在运行"时会**跳过整次训练**
-            # 并返回 None。此时绝不能写结果文件——否则批量调度看到
-            # results/<track>__<name>.json 存在就永久跳过这个变体（2026-10-23 踩到）。
-            if not ver:
-                print("[grid][SKIP] 训练被跳过（已有 train 任务持锁）——不写结果文件",
+            # 三种"没有真跑"的情况都必须**不写结果文件**，否则批量调度看到
+            # results/<track>__<name>.json 存在就永久跳过该变体：
+            #   ① None —— 内部提前返回
+            #   ② "skipped_busy_train" —— `@exclusive("train")` 锁被占用时返回
+            #      的**非空字符串**（2026-10-23 实测：14 个变体因此写出空壳
+            #      JSON、seconds=1.4、metrics={}，整个矩阵差点永远不跑）
+            #   ③ "skipped_degenerate" —— 全部模型被质量门拒绝
+            if (not ver) or str(ver).startswith("skipped"):
+                print(f"[grid][SKIP] 训练未真正执行（ver={ver!r}）——不写结果文件",
                       flush=True)
                 return 3
             from aiq.ml.registry import resolve_model_path
