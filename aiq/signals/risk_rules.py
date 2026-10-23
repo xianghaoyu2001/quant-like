@@ -16,6 +16,8 @@ import logging
 import numpy as np
 import pandas as pd
 
+from aiq.ml.registry import current_data_version
+
 logger = logging.getLogger(__name__)
 
 
@@ -476,6 +478,7 @@ def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
                 FROM daily_bar
                 WHERE trade_date >= date('now', '-45 days') AND close > 0
+                  AND data_version = :dv
             ),
             ret AS (
                 SELECT symbol,
@@ -491,7 +494,10 @@ def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
                                JOIN instrument i3 ON r3.symbol = i3.symbol
                                WHERE i3.industry IS NOT NULL)) AS med_ret
             FROM ret r JOIN instrument i ON r.symbol = i.symbol
-            WHERE i.industry = :ind""", {"ind": dom_ind})
+            WHERE i.industry = :ind""",
+            # dv 必须传：daily_bar 主键含 data_version，不过滤会让
+            # ROW_NUMBER 的 21 日窗口被 v1/v2 重复行压缩成约 10 个交易日。
+            {"ind": dom_ind, "dv": current_data_version()})
         if not row or row["dom_ret"] is None or row["med_ret"] is None:
             return
         gap = row["dom_ret"] - row["med_ret"]

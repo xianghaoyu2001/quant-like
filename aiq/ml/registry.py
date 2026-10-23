@@ -132,7 +132,8 @@ def recent_ic_weights(store, versions: list[str], lookback_days: int = 20,
     lo, hi = min(all_dates), max(fwd_of.values())
     close_rows = store.query(
         "SELECT symbol, trade_date, close FROM daily_bar "
-        "WHERE trade_date BETWEEN ? AND ?", (lo, hi))
+        "WHERE trade_date BETWEEN ? AND ? AND data_version = ?",
+        (lo, hi, current_data_version()))
     close = {(r["symbol"], r["trade_date"]): r["close"] for r in close_rows}
 
     def _fwd_ret(sym: str, d: str):

@@ -111,10 +111,19 @@ def _build_ind_mom(ctx: CycleContext, asof) -> dict | None:
         _lo = _asof_lo(asof, 130)
         _hi = _asof_hi(asof)
         # 上界=asof（防未来行；asof 回退到上一交易日时库里可能已有"今天"的行）
+        # ⚠️ 必须过滤 data_version（2026-10-23 实盘事故）：daily_bar 主键是
+        # (symbol, trade_date, data_version)，v1 与 v2（前复权影子版本）会同时
+        # 存在同 (symbol, trade_date) 两行 → build_industry_momentum 里的
+        # `pivot(index=trade_date, columns=symbol)` 抛
+        # "Index contains duplicate entries, cannot reshape" → 该函数被 try/except
+        # 吞掉 → f_ind_mom_* 全 NaN（占模型 7.05% gain）而不报错。
+        # 训练路径（train.load_bars_many）本来就传了 data_version，只有实盘路径漏了。
+        _dv = registry.current_data_version()
         _rows = ctx.store.query(
             "SELECT symbol, trade_date, close FROM daily_bar "
-            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300'",
-            (_lo, _hi))
+            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300' "
+            "AND data_version = ?",
+            (_lo, _hi, _dv))
         if not _rows:
             return None
         _bdf = pd.DataFrame(_rows)
@@ -142,10 +151,14 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
         from aiq.features.pipeline import build_industry_state
         _lo = _asof_lo(asof, 130)
         _hi = _asof_hi(asof)
+        # 同 _build_ind_mom：必须过滤 data_version，否则 v1/v2 同键重复行会让
+        # build_industry_state 的 pivot 抛错 → f_ind_* 全 NaN（静默降级）。
+        _dv = registry.current_data_version()
         _rows = ctx.store.query(
             "SELECT symbol, trade_date, close FROM daily_bar "
-            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300'",
-            (_lo, _hi))
+            "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300' "
+            "AND data_version = ?",
+            (_lo, _hi, _dv))
         if not _rows:
             return None
         _bdf = pd.DataFrame(_rows)
