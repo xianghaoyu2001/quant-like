@@ -63,3 +63,52 @@ def test_walk_forward_metrics(tmp_path):
     assert report["folds"] >= 1
     assert report["ic_mean"] > 0
     assert report["icir_mean"] is not None
+
+
+# ---------------- 同源标签 AUC（_matching_label_auc）回归锁 ----------------
+
+def test_matching_label_auc_basic():
+    """完美区分 → AUC=1；完全反向 → 0。"""
+    import numpy as np
+
+    from aiq.ml.lgb_model import _matching_label_auc
+
+    y = np.array([0.0] * 50 + [1.0] * 50)
+    p = np.array([0.1] * 50 + [0.9] * 50)
+    assert abs(_matching_label_auc(y, p) - 1.0) < 1e-9
+    assert abs(_matching_label_auc(y, -p) - 0.0) < 1e-9
+
+
+def test_matching_label_auc_masks_pred_nan():
+    """**预测分含 NaN 不得抛异常**（2026-10-23 main/rank_cont 整条训练崩在这）。
+
+    只屏蔽标签的 NaN 不够——roc_auc_score 的 y_score 含 NaN 同样报
+    `ValueError: Input contains NaN`。这里同时验证"屏蔽后结果正确"。
+    """
+    import numpy as np
+
+    from aiq.ml.lgb_model import _matching_label_auc
+
+    y = np.array([0.0] * 50 + [1.0] * 50)
+    p = np.array([0.1] * 50 + [0.9] * 50, dtype=float)
+    p[[3, 60, 77]] = np.nan          # 污染 3 个预测分（正负样本都有）
+    out = _matching_label_auc(y, p)
+    assert out is not None and abs(out - 1.0) < 1e-9
+
+
+def test_matching_label_auc_masks_label_nan_and_returns_none_when_degenerate():
+    """标签含 NaN 可屏蔽；样本不足/单类/长度不符 → None（调用方跳过这道门）。"""
+    import numpy as np
+
+    from aiq.ml.lgb_model import _matching_label_auc
+
+    y = np.array([0.0] * 50 + [1.0] * 50, dtype=float)
+    p = np.array([0.1] * 50 + [0.9] * 50, dtype=float)
+    y[[0, 70]] = np.nan
+    out = _matching_label_auc(y, p)
+    assert out is not None and out > 0.99
+
+    assert _matching_label_auc(np.zeros(100), p) is None       # 单类
+    assert _matching_label_auc(y[:5], p[:5]) is None           # 样本不足
+    assert _matching_label_auc(y, p[:10]) is None              # 长度不符
+    assert _matching_label_auc(np.array([]), np.array([])) is None

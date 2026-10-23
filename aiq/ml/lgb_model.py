@@ -239,6 +239,34 @@ def _make_xgb_model(use_ranker: bool, xgb_params: dict, seed: int):
     return xgb.XGBRegressor(objective="reg:squarederror", seed=seed, **xgb_params)
 
 
+def _matching_label_auc(yv, pv):
+    """同源二值标签的 AUC，**同时屏蔽标签与预测分的 NaN**。
+
+    `roc_auc_score` 的 y_true 与 y_score 只要有一个含 NaN 就抛
+    `ValueError: Input contains NaN`。2026-10-23 两次踩到：
+      ① 只屏蔽标签 → 预测分 NaN 仍会崩（实测 main/rank_cont 整条训练失败）；
+      ② 回归/秩目标根本不产出 auc_fit → 质量门误用异构指标 auc_y_buy。
+    返回 None 表示"不可判定"（样本太少/单类/长度不匹配）——调用方应**跳过
+    这道门**，而不是拿别的指标顶替。
+    """
+    try:
+        _y = np.asarray(yv, dtype=float)
+        _p = np.asarray(pv, dtype=float)
+    except Exception:  # noqa: BLE001
+        return None
+    if _y.size == 0 or _y.size != _p.size:
+        return None
+    _m = np.isfinite(_y) & np.isfinite(_p)
+    if int(_m.sum()) <= 10:
+        return None
+    if len(np.unique(_y[_m])) <= 1:
+        return None
+    try:
+        return float(roc_auc_score(_y[_m], _p[_m]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           params: dict, model_version: str, model_dir: Path,
           target_col: str = "ret_fwd_excess", label_col: str = "y_buy",
@@ -744,14 +772,13 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             _yv = np.asarray(_b, dtype=float)
             _lbl = (f"{fit_labels}→逐日截面中位数二值化"
                     f"（分组={'+'.join((_meta or {}).get('keys') or ['?'])}）")
-        if _yv is not None and len(_yv) == len(pred_avg):
-            # 必须同时屏蔽**预测分里的 NaN**：仅按标签过滤会让 roc_auc 收到
-            # 含 NaN 的 y_score 而抛 `ValueError: Input contains NaN`
-            # （2026-10-23 实测 main/rank_cont 因此整条训练失败）。
-            _pv = np.asarray(pred_avg, dtype=float)
-            _m = np.isfinite(_yv) & np.isfinite(_pv)
-            if _m.sum() > 10 and len(np.unique(_yv[_m])) > 1:
-                metrics["auc_fit"] = float(roc_auc_score(_yv[_m], _pv[_m]))
+        if _yv is not None:
+            # NaN 屏蔽（**标签与预测分都要**）与退化判定统一收进
+            # _matching_label_auc，便于单测锁住——这条路径已因"只屏蔽标签"
+            # 崩过一次（main/rank_cont: ValueError: Input contains NaN）。
+            _auc = _matching_label_auc(_yv, pred_avg)
+            if _auc is not None:
+                metrics["auc_fit"] = _auc
                 metrics["auc_fit_label"] = _lbl
     except Exception as e:  # noqa: BLE001
         logger.warning("匹配标签 AUC 计算失败: %s", e)
