@@ -216,6 +216,112 @@ python scripts/backfill_suspension.py --fix-bse             # 真正重写（约
   带着错误的价格基 —— 这些行标签有效、特征失真，守卫完全不管（这也是为什么
   `_drop_polluted` 的 1000% 阈值对此无能为力）。
 
+### 6.2b 与 lead 全库复核的数字对齐（2026-10-23）
+
+lead 用同一套窗口函数（`LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date)`）
+在全库独立重数，两组数字**都对**，差异只来自"统计范围"和"快照时点"：
+
+| 数字 | 范围 | 快照 | 出处 |
+|---|---|---|---|
+| 1,326 | **2025-01-01 起**（2,364,707 行） | 2026-10-23 13:0x | 本文 §6.1（明写 scope，但容易被当成全库） |
+| 2,642 | **全库** | `daily_bar` 7,678,290 行 / max=2026-09-29 | A_data.md 审计轮（2026-10-22 23:4x） |
+| **2,655** | **全库** | 7,744,573 行 / max=2026-10-22 | lead 复核 |
+| 2,656 ≈ | 全库 | 7,793,983 行（今日日更后） | 本次再核 |
+
+**差额可精确解释**：2026-09-25 起的尾部切片（覆盖全部新增的 10 月行）只有 **14 个**
+`|日收益|>21%`，且其中 **0 个在源切换点**（10 月新增行清一色 `sina_raw` 单源）。
+即 `2,642 + 14 ≈ 2,656`，与 lead 的 2,655 在快照增量内吻合。→ 结论口径不变：
+**全库约 2,650 行、66% 落在跨源切换点**（本文 §6.1 的 1,326/901 = 2025 起子集）。
+
+lead 另给了两个我这边没算的**分段率**，是"源切换致病"最硬的证据，特此记录：
+
+| 区间 | `\|日收益\|>21%` | 行数 | 率 |
+|---|---|---|---|
+| 切换前 2026-06 ~ 08-06 | 106 | 265,076 | **0.0400%** |
+| 切换后 2026-08-07 ~ 10-22 | 593 | 270,750 | **0.2190%** |
+
+**切换后是切换前的 5.5 倍**（2026-09 单月 563 行）。这同时解释了为什么"30 只试点
+（000001~000040）看起来没事"是抽样偏误——那批恰好没有除权事件。
+
+### 6.2c v2 影子重建的验收标准（建议直接当门禁）
+
+`data_version='v2'`（baostock 统一前复权）建好后，用下面 4 条逐条过，缺一条不算通过：
+
+```sql
+-- ① 单一源：v2 里不该再出现多源混写（北交所除外——baostock 不支持 bj.）
+SELECT source, COUNT(*) n, COUNT(DISTINCT symbol) ns FROM daily_bar
+ WHERE data_version='v2' GROUP BY source ORDER BY n DESC;
+-- 期望：sh/sz 只有 baostock；920/83x/87x 要么无行、要么显式来自 fallback 源且被记录
+
+-- ② 全库跳变率：按 lead 的分段口径重算，历史段应回到 ≤0.04% 量级
+WITH w AS (
+  SELECT symbol, trade_date, substr(trade_date,1,7) m,
+         close / LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date) - 1 AS r
+  FROM daily_bar WHERE data_version='v2')
+SELECT m, COUNT(*) n,
+       SUM(CASE WHEN ABS(r)>0.21 THEN 1 ELSE 0 END) jump21,
+       ROUND(100.0*SUM(CASE WHEN ABS(r)>0.21 THEN 1 ELSE 0 END)/COUNT(*), 4) pct
+FROM w WHERE r IS NOT NULL GROUP BY m ORDER BY m;
+-- 期望：pct 在 0.03~0.05 区间平稳，不出现 0.2% 的尖峰；出现尖峰即为新的源内不一致
+
+-- ③ 逐条可核：v2 的 |ret|>21% 行应几乎全是真实事件（除权/复牌/20cm 连板）
+SELECT symbol, trade_date, ROUND(close/LAG(close) OVER (PARTITION BY symbol
+       ORDER BY trade_date)-1, 4) r, source
+FROM daily_bar WHERE data_version='v2'
+ORDER BY ABS(close/LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date)-1) DESC
+LIMIT 40;
+-- 期望：v1 是 665 行(>50%)，v2 应显著下降；剩下的每条都能对上真实公告
+
+-- ④ 复权因子分段恒定（专门抓"漏 ORDER BY"和源内不一致）
+--    同一 symbol 相邻日的 v2/v1 收盘价比值 = 复权因子之比，只在除权日跳一次
+SELECT symbol, COUNT(*) n, COUNT(DISTINCT ROUND(v2.close/v1.close, 4)) k
+FROM daily_bar v2 JOIN daily_bar v1
+  ON v1.symbol=v2.symbol AND v1.trade_date=v2.trade_date AND v1.data_version='v1'
+WHERE v2.data_version='v2' GROUP BY symbol HAVING k > 1 ORDER BY k DESC LIMIT 20;
+-- 期望：k 等于该股历史除权次数+1；k 明显偏大 = 仍有假跳变
+```
+
+> 说明：③ 的窗口函数若**漏写 `ORDER BY trade_date`**，`LAG` 会在每个分组内取任意行，
+> 造出的"假跳变"和真跳变无法用肉眼区分 —— 这正是 lead 上午踩过的坑。① ④ 是能抓出
+> 这个错误的两个结构性检查（①看源，④看复权因子是否分段恒定）。
+
+### 6.2d ⚠️ 两条会污染"跳变率/IC 测量"的新情况（2026-10-23 14:00 实测）
+
+**(a) v2 影子重建正在往同一张表里写 → 任何 LAG/IC 查询必须带 `data_version` 过滤**
+
+```
+data_version  source          COUNT    范围
+v1            eastmoney    6,254,561  2021-07-01 ~ 2026-08-07
+v1            sina         1,242,076  2020-01-02 ~ 2026-09-18
+v1            sina_raw       243,854  2020-01-02 ~ 2026-10-22
+v1            tencent          3,704  2021-08-16 ~ 2026-09-18
+v1            baostock           378  2026-08-07 ~ 2026-10-22
+v2            baostock_qfq    49,410  2020-01-02 ~ 2026-10-22   ← 试点批次(约 38 只)
+```
+**49,153 个 `(symbol, trade_date)` 现在同时有 v1 和 v2 两行。** 因此
+`LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date)` 在这些点上是**并列**的，
+SQLite 会随手取一行 → 造出与真实无关的跳变/收益。这与"漏 ORDER BY"是同一类错误的
+隐身版：**SQL 看起来完全正确**。→ 所有跳变率、IC、回测 SQL 都必须加
+`WHERE data_version='v1'`（或 `'v2'`）。§6.2c 的 ①②③④ 已全部带该过滤。
+
+**(b) 实盘 v1 出现了新的"价格基分段"：2026-09-30 起全部是 `sina_raw`（不复权）**
+
+近 16 个交易日每天约 5,520 行 `source='sina_raw'`（v1），而 ≤2026-09-29 是前复权。
+用 v2 试点（38 只，2020 起 1,647 天）直接测两版同 (symbol,date) 的收盘价比值：
+- **41,836 / 49,153（85%）比值 = 1.000**（无除权或除权已过）
+- **7,317 行（15%）比值 ≠ 1，最大 1.023（2.3%）**
+
+即两版价格基差异是 **1~2.3% 的"水平漂移"，不是跳变**：09-30 当天的 `|日收益|>21%`
+只有 **1 行**（10-08/09/12/13/19/20 各 1~2 行），**所以它不会被 >21% 跳变率指标抓到**。
+危害在于跨 09-30 的多日收益/均线/分位类特征被整体平移最多 ~2% —— 对 IC≈0.05 的模型是
+可感知的量级，但因为它"看起来连续"，比跳变更难发现。
+
+**结论**：v2 重建本身不会让实盘变干净 —— 日更仍在往"当前生效版本"写 `sina_raw`。
+重建之外还需要一条**写路径守卫**：新日期若已有前复权行则拒绝写入不复权行（或日更优先
+走 baostock/新浪前复权通道）。这条已作为独立建议提给 lead，不在本轮改动范围（`provider.py`
+的 `sina_raw` 标记是 2026-08-07 的设计意图"只补缺失窗口"，现在它成了主力写入源，
+设计前提已经不成立）。
+
 ### 6.3 用 baostock 前复权全量重建——可行，但有一个硬约束
 
 - **覆盖率实测**：baostock 覆盖 **5,202 / 5,202 只 sh/sz 股票 = 100%**
