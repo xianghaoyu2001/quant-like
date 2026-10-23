@@ -57,7 +57,7 @@ def _apply(cfg: dict, dotted: str, value) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--track", required=True, choices=["star", "main"])
+    ap.add_argument("--track", required=True, choices=["star", "main", "all"])
     ap.add_argument("--name", required=True)
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--multi-horizon", action="store_true",
@@ -88,7 +88,16 @@ def main() -> int:
     cfg.setdefault("ml", {}).setdefault("lgb_params", {})["n_jobs"] = _threads
 
     track = args.track
-    boards = [str(b) for b in (profile_spec(cfg, track).get("boards") or [])] or None
+    # 联合训练（2026-10-23 用户提问引出）：--track all → profile=None、不过滤板块，
+    # 用两个股票池的全部数据训练**一个**模型，用于检验"科创数据能否借用主板的"。
+    # 跨轨迁移实测：主板模型在科创股票上保住 83.6% 的 IC、科创模型在主板保住 92.7%
+    # → 因子结构高度共享，但科创自轨模型仍比跨轨好 20%，所以必须实测而非推断。
+    if track == "all":
+        _profile = None
+        boards = None
+    else:
+        _profile = track
+        boards = [str(b) for b in (profile_spec(cfg, track).get("boards") or [])] or None
 
     print(f"[grid] track={track} name={args.name} threads={_threads}")
     print(f"[grid] 覆盖: {args.set}")
@@ -114,12 +123,12 @@ def main() -> int:
             _hz = horizons_from_config(cfg)
             if len(_hz) < 2:
                 raise SystemExit(f"--multi-horizon 需要 ml.horizons 至少 2 个周期，当前 {_hz}")
-            out = train_multi_horizon(cfg, profile=track, boards=boards, horizons=_hz)
+            out = train_multi_horizon(cfg, profile=_profile, boards=boards, horizons=_hz)
             res = {"track": track, "name": args.name, "mode": "multi_horizon",
                    "horizons": _hz, "result": out, "seconds": round(time.time() - t0, 1)}
         else:
             from aiq.pipeline.train import run_training
-            ver = run_training(cfg, profile=track, boards=boards)
+            ver = run_training(cfg, profile=_profile, boards=boards)
             # 三种"没有真跑"的情况都必须**不写结果文件**，否则批量调度看到
             # results/<track>__<name>.json 存在就永久跳过该变体：
             #   ① None —— 内部提前返回
