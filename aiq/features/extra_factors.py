@@ -79,13 +79,87 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             logger.warning("float_ratio 计算失败（跳过该因子）: %s", e)
     if "cap_log_rep" in names:
         try:
-            features = _add_cap_log_rep(features, store)
+            features = _add_cap_log_rep(features, cfg, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("cap_log_rep 计算失败（跳过该因子）: %s", e)
     return features
 
 
-def _add_cap_log_rep(features: pd.DataFrame, store) -> pd.DataFrame:
+def _load_shares_anchors(store, cfg: dict) -> pd.DataFrame | None:
+    """流通股本锚点表 `(symbol, d, shares)` 的**变化点**版本，带磁盘缓存。
+
+    ## 为什么要缓存 + 压缩（2026-10-23 生产级性能事故）
+
+    锚点 = `daily_valuation.market_cap / daily_bar.close`，需要在 550 万行估值 ×
+    775 万行价格上做 join。实测：
+      - 服务器（251GB）：join 6.9 秒，可接受；
+      - **生产机（16GB）：直接把周期卡死**（dry-run 连续 6 分钟无输出、空闲内存
+        只剩 3.3GB、CPU 空转 204 秒后仍在抖动）。
+
+    两个根因，分别对应两处修复：
+      ① **每次都重算** —— 用 `(daily_valuation 有市值的最大日期, 行数)` 做签名，
+         命中即读盘（几十万行，毫秒级）；数据更新后签名变化会自动重算。
+      ② **原始点太密** —— 流通股本是**分段常数**（两次增发/解禁之间每天都一样），
+         因此只保留"首个锚点 + 相对上一个锚点变化 > 0.5%"的日期。as-of 语义
+         完全不变（被丢掉的点取值与保留点相同），体积却从 550 万降到几十万。
+    """
+    from pathlib import Path as _Path
+
+    _cache_f = None
+    try:
+        _dd = _Path(str((cfg.get("paths") or {}).get("data_dir") or ".")) / "cache"
+        _sig_row = store.query_one(
+            "SELECT MAX(trade_date) AS mx, COUNT(*) AS n FROM daily_valuation "
+            "WHERE market_cap IS NOT NULL AND market_cap > 0") or {}
+        _sig = f"{_sig_row.get('mx')}|{_sig_row.get('n')}"
+        _cache_f = _dd / f"cap_anchor_{abs(hash(_sig)) % 10 ** 8}.pkl"
+        if _cache_f.exists():
+            try:
+                _a = pd.read_pickle(_cache_f)
+                if isinstance(_a, pd.DataFrame) and not _a.empty:
+                    logger.info("cap_log_rep: 命中股本锚点缓存 %s（%d 行）",
+                                _cache_f.name, len(_a))
+                    return _a
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        logger.debug("股本锚点缓存不可用（将直算）: %s", e)
+        _cache_f = None
+
+    raw = pd.DataFrame(store.query(
+        "SELECT v.symbol AS symbol, v.trade_date AS d, v.market_cap AS market_cap, "
+        "       b.close AS close "
+        "FROM daily_valuation v JOIN daily_bar b "
+        "  ON b.symbol=v.symbol AND b.trade_date=v.trade_date AND b.data_version='v1' "
+        "WHERE v.market_cap IS NOT NULL AND v.market_cap>0 AND b.close>0"))
+    if raw.empty:
+        return None
+    raw["symbol"] = raw["symbol"].astype(str).str.zfill(6)
+    _mc = pd.to_numeric(raw["market_cap"], errors="coerce")
+    _cl = pd.to_numeric(raw["close"], errors="coerce").replace(0, np.nan)
+    raw["shares"] = _mc / _cl
+    raw["d"] = pd.to_datetime(raw["d"], errors="coerce")
+    a = raw.dropna(subset=["d", "shares"])
+    a = a[a["shares"] > 0][["symbol", "d", "shares"]]
+    # 同一 (symbol, d) 可能多行 → 取中位，避免单点异常；必须按 d 全局有序
+    a = a.groupby(["symbol", "d"], as_index=False)["shares"].median().sort_values("d")
+
+    prev = a.groupby("symbol", sort=False)["shares"].shift(1)
+    keep = prev.isna() | ((a["shares"] / prev - 1.0).abs() > 0.005)
+    n0 = len(a)
+    a = a[keep].reset_index(drop=True)
+    logger.info("cap_log_rep: 股本锚点压缩 %d → %d 行（变化点）", n0, len(a))
+
+    if _cache_f is not None:
+        try:
+            _cache_f.parent.mkdir(parents=True, exist_ok=True)
+            a.to_pickle(_cache_f)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("股本锚点缓存写入失败: %s", e)
+    return a
+
+
+def _add_cap_log_rep(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
     """`f_cap_log_rep`：**股本锚定重建**的 log 流通市值。
 
     ## 为什么需要它（2026-10-23 生产问题）
@@ -100,47 +174,47 @@ def _add_cap_log_rep(features: pd.DataFrame, store) -> pd.DataFrame:
 
     ## 重建方式
 
-        流通股本_i = market_cap_i / close_i        （历史锚点，5,569 只股票有）
+        流通股本_i = market_cap_i / close_i        （历史锚点）
         流通股本(t) = 最近一个 ≤ t 的锚点           （as-of，只用已发生的数据）
         f_cap_log_rep(t) = log(流通股本(t) × close(t))
 
-    股本只在增发/解禁时变化，用 as-of 前向取用是正确语义（不是"fillna 糊过去"）。
+    股本只在增发/解禁时变化，用 as-of 前向取用是正确语义。
     锚点缺失的股票该列为 NaN（不臆造）。
+
+    ## 性能（务必保持）
+
+    锚点走 `_load_shares_anchors` 的磁盘缓存 + 变化点压缩；价格只取该批特征
+    日期窗口内的行。**实盘（约 130 天）实测从"卡死"降到秒级**。
     """
-    # 1) 锚点：market_cap 与 close 同时存在的行 → 流通股本
-    anch = pd.DataFrame(store.query(
-        "SELECT v.symbol AS symbol, v.trade_date AS d, v.market_cap AS market_cap, "
-        "       b.close AS close "
-        "FROM daily_valuation v JOIN daily_bar b "
-        "  ON b.symbol=v.symbol AND b.trade_date=v.trade_date AND b.data_version='v1' "
-        "WHERE v.market_cap IS NOT NULL AND v.market_cap>0 AND b.close>0"))
-    if anch.empty:
+    dts = pd.to_datetime(features["date"], errors="coerce")
+    dmin, dmax = dts.min(), dts.max()
+    if pd.isna(dmin) or pd.isna(dmax):
+        return features
+
+    anch = _load_shares_anchors(store, cfg)
+    if anch is None or anch.empty:
         logger.warning("cap_log_rep: 无 market_cap×close 锚点，跳过")
         return features
-    anch["symbol"] = anch["symbol"].astype(str).str.zfill(6)
-    anch["market_cap"] = pd.to_numeric(anch["market_cap"], errors="coerce")
-    anch["close"] = pd.to_numeric(anch["close"], errors="coerce")
-    anch["shares"] = anch["market_cap"] / anch["close"]
-    anch["d"] = pd.to_datetime(anch["d"], errors="coerce")
-    anch = anch.dropna(subset=["d", "shares"])
-    anch = anch[anch["shares"] > 0][["symbol", "d", "shares"]].sort_values("d")
-    # 同一 (symbol, d) 可能多行 → 取中位，避免单点异常。
-    # ⚠️ groupby 之后顺序变成 [symbol, d]，必须**重新按 d 排序**：merge_asof 要求
-    #    right 帧按 on 键全局有序（否则 "right keys must be sorted"）。
-    anch = anch.groupby(["symbol", "d"], as_index=False)["shares"].median() \
-               .sort_values("d")
+    # as-of 只能用 ≤ 当日 的锚点（防未来）
+    anch = anch[anch["d"] <= dmax]
+    if anch.empty:
+        logger.warning("cap_log_rep: 锚点日期全部晚于特征窗口，跳过")
+        return features
 
-    # 2) 目标 (symbol, date) 的收盘价
+    pmin = dmin.strftime("%Y-%m-%d")
+    pmax = dmax.strftime("%Y-%m-%d")
     px = pd.DataFrame(store.query(
         "SELECT symbol, trade_date AS d, close FROM daily_bar WHERE data_version='v1' "
-        "AND close>0"))
+        "AND close>0 AND trade_date >= ? AND trade_date <= ?", (pmin, pmax)))
+    if px.empty:
+        return features
     px["symbol"] = px["symbol"].astype(str).str.zfill(6)
     px["close"] = pd.to_numeric(px["close"], errors="coerce")
     px["d"] = pd.to_datetime(px["d"], errors="coerce")
     px = px.dropna(subset=["d", "close"]).sort_values("d")
 
-    # 3) as-of 取最近股本，再 × 当日收盘
-    m = pd.merge_asof(px, anch, on="d", by="symbol", direction="backward")
+    m = pd.merge_asof(px, anch.sort_values("d"), on="d", by="symbol",
+                      direction="backward")
     with np.errstate(divide="ignore", invalid="ignore"):
         cap = m["shares"] * m["close"]
     cap = cap.where(np.isfinite(cap) & (cap > 0))

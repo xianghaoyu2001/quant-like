@@ -288,6 +288,15 @@ class FeatureStage(Stage):
                                     industry_state_by_date=_build_ind_state(ctx, _asof))
         if features is None or features.empty:
             raise CycleFatal("特征计算为空")
+        # ---- 额外因子（缓存后置，**必须与训练路径同口径**）----
+        # 训练侧在 compute_features_cached 之后调用 add_extra_factors；推理侧若不做
+        # 同样的事，模型里那些列在实盘就是缺失 → lgb_predict 直接失败或全 NaN。
+        # 2026-10-23 上线的 cap_log_rep 正是这类列（重建 10 月覆盖 0% 的流通市值）。
+        try:
+            from aiq.features.extra_factors import add_extra_factors
+            features = add_extra_factors(features, ctx.cfg, ctx.store)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("额外因子计算失败（模型若依赖这些列，推理将缺列）: %s", _e)
         ctx.features = features
         ctx.prog("特征", 15, f"特征计算完成（{len(features)} 行）")
 
