@@ -650,6 +650,49 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         assert _target_col in labeled.columns, (
             f"TB 目标列 {_target_col} 不在样本表中（labels.triple_barrier_target 未生效）")
         assert _target_col.startswith("ret_tb"), _target_col
+    # =====================================================================
+    # A 方案（2026-10-23 第一性原理）：label_transform —— 保留幅度的秩变换
+    # =====================================================================
+    # 放在"目标列已确定"之后，因此对 forward / triple_barrier / 行业中性 /
+    # 市值中性 全部口径统一生效，A/B 时只变这一个变量。
+    #
+    # 分组键**跟随标签口径**（与 2026-10-23 修的 binary_median 分组键同一原则）：
+    #   - 行业中性标签 → 按 (date, f_industry_code) 组内取秩（只比同行业对手）
+    #   - 市场中性标签 → 按 date 组内取秩（比全市场对手）
+    # 秩百分位再居中到 [-0.5, +0.5]：分布均匀有界 → MSE 回归不再被肥尾劫持，
+    # 同时完整保留排序信息（秩是排序的充分统计量）。
+    _label_transform = str(cfg.get("ml", {}).get("label_transform", "raw") or "raw")
+    # 变换前的目标列名：`_label_ind_neutral`（指标上报）必须看它，否则 rank_pct
+    # 把目标改名成 ret_rank_pct 后，行业中性会被误报成 False。
+    _pre_transform_target_col = _target_col
+    if _label_transform not in ("raw", "rank_pct"):
+        logger.warning("未知 ml.label_transform=%r（回退 raw）", _label_transform)
+        _label_transform = "raw"
+    if _label_transform == "rank_pct":
+        _fit_labels_now = str(cfg["ml"].get("fit_labels", "continuous"))
+        if _fit_labels_now != "continuous":
+            logger.warning(
+                "label_transform=rank_pct 但 fit_labels=%s：对秩再做中位数二值化等价于"
+                "只取符号，与 raw 二值化近乎等价（本次改动可能几乎无效果）", _fit_labels_now)
+        _ind_neutral_now = bool(cfg.get("ml", {}).get("label_industry_neutral", False))
+        _grp = (["date", "f_industry_code"]
+                if (_ind_neutral_now and "f_industry_code" in labeled.columns) else ["date"])
+        _src = pd.to_numeric(labeled[_target_col], errors="coerce")
+        # rank(pct=True) 的 NaN 自然传播；组内样本过少时该组无意义 → 置 NaN 由
+        # 下游 dropna 处理（避免 2~3 只股票的组给出极端秩）
+        _rank = labeled.groupby(_grp)[_target_col].rank(pct=True, method="average")
+        _cnt = labeled.groupby(_grp)[_target_col].transform("count")
+        _rank = _rank.where(_cnt >= 20)          # 组内至少 20 只才算秩
+        labeled["ret_rank_pct"] = _rank - 0.5
+        _n_rk = int(labeled["ret_rank_pct"].notna().sum())
+        logger.info("秩标签生成: %d 行（占比 %.1f%%，分组=%s，目标列 ret_rank_pct，"
+                    "范围 [-0.5,+0.5]）", _n_rk,
+                    _n_rk / max(len(labeled), 1) * 100, "+".join(_grp))
+        if _n_rk < len(labeled) * 0.5:
+            logger.warning("秩标签有效率仅 %.1f%%（<50%%）——检查分组键是否过细",
+                           _n_rk / max(len(labeled), 1) * 100)
+        _target_col = "ret_rank_pct"
+        del _src, _rank, _cnt
     # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
     # exclude_st=true，训练含 ST 造成训练-推理分布不匹配（ST 涨跌停 5%、
     # 不可交易）；instrument.is_st 为历史静态标记（近似）。
@@ -758,8 +801,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     fit_labels = str(cfg["ml"].get("fit_labels", "continuous"))
     # 标签定义快照（写入注册 metrics，DB 层可追溯 08-26 口径切换，P0-5）
     # task-13：TB 模式的行业中性化目标是 ret_tb_ind_neutral，同样要标 True。
-    _label_ind_neutral = (
-        _target_col in ("ret_fwd_ind_neutral", "ret_tb_ind_neutral"))
+    # 2026-10-23：必须用**变换前**的目标列名——label_transform=rank_pct 会把
+    # `_target_col` 改成 ret_rank_pct，直接比它会把这轨误标成"非行业中性"。
+    _label_ind_neutral = (_pre_transform_target_col in
+                          ("ret_fwd_ind_neutral", "ret_tb_ind_neutral"))
     # P1-2（2026-10-22）：AUC 的 y 必须与训练目标同源——y_buy_q = 当日 ret_fwd
     # 截面 top 20%（无牛熊基率漂移）；旧 label_col=y_buy（绝对收益>3%）含市场/
     # 行业 beta，与行业中性目标不同源，min_auc 质量门对它无效。
@@ -840,6 +885,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         metrics_json.setdefault("fit_labels", fit_labels_final)
         metrics_json.setdefault("label_col", _auc_label_col)
         metrics_json["label_industry_neutral"] = bool(_label_ind_neutral)
+        # 2026-10-23：标签数值变换（raw / rank_pct）必须落库——否则事后无法
+        # 区分"IC 变了"是模型变了还是标签口径变了（今天已因此误判过一次）。
+        metrics_json["label_transform"] = _label_transform
+        metrics_json["label_transform_source_col"] = _pre_transform_target_col
         # task-13（要点 2/3）：**一眼看出这个模型是用哪种标签训的**。
         # `label_mode` 是判别键（forward / triple_barrier），`triple_barrier`
         # 子字典带全屏障参数与标签分布（up/dn/hold_bars/valid_share/barrier_share），

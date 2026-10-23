@@ -86,6 +86,23 @@ class MlConfig(BaseModel):
     label_mode: Literal["forward", "triple_barrier"] = "forward"
     triple_barrier_up: float = 0.10    # 上轨（止盈）
     triple_barrier_dn: float = 0.08    # 下轨（止损）
+    # 标签数值变换（2026-10-23 第一性原理）：
+    #   raw      → 原样（现行行为，逐字节不变）
+    #   rank_pct → 逐组(日期[,行业]) 截面秩百分位，居中到 [-0.5, +0.5]
+    #
+    # 动机（顺序很重要，这是本轮最核心的一个判断）：
+    #   `fit_labels=binary_median` 把 20 日收益压成"是否高于组内中位数"——
+    #   一只 +30% 与一只 +1.01%（刚好过中位）拿到**同一个标签**。而 top-K 选择
+    #   恰恰依赖幅度（决定谁排第一）。这解释了一个长期矛盾：完整口径 IC 0.17、
+    #   十分位单调性 1.000，但 top-K 净 alpha 只有 +2.36%、胜率 57~66%——
+    #   **模型排得对方向，挑不出大赢家**。
+    #   当初选 binary 的理由是"MSE 被肥尾劫持（binary 逐日 IC +27%）"——那是
+    #   **稳健性问题**，正确药方是稳健损失/秩变换，而不是扔掉幅度。
+    #   rank_pct 后目标分布是均匀有界（无肥尾），MSE 回归即可稳健，且**完全保留
+    #   排序信息**（秩是排序的充分统计量）。
+    # ⚠️ 仅在 `fit_labels=continuous` 下有意义：若仍用 binary_median，对秩再做
+    #   中位数二值化等于只取符号，与 raw 二值化近乎等价（会在日志里告警）。
+    label_transform: Literal["raw", "rank_pct"] = "raw"
     min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正
