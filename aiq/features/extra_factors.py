@@ -43,7 +43,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED = ("float_ratio",)
+SUPPORTED = ("float_ratio", "cap_log_rep")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -77,7 +77,85 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_float_ratio(features, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("float_ratio 计算失败（跳过该因子）: %s", e)
+    if "cap_log_rep" in names:
+        try:
+            features = _add_cap_log_rep(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("cap_log_rep 计算失败（跳过该因子）: %s", e)
     return features
+
+
+def _add_cap_log_rep(features: pd.DataFrame, store) -> pd.DataFrame:
+    """`f_cap_log_rep`：**股本锚定重建**的 log 流通市值。
+
+    ## 为什么需要它（2026-10-23 生产问题）
+
+    `f_market_cap_log`（模型现有 107 列之一）取自 `daily_valuation.market_cap`，
+    而该列来自**东财每日快照的 f21（流通市值）**——东财自 2026-08-07 被封，
+    代码里早已有告警"每日快照路径断供，f_turnover/f_market_cap_log 将 NaN"。
+    实测覆盖：9 月 48% → **10 月 0%（57,214 行全 NULL）**。即模型最近一个月
+    的市值维度完全失效（LightGBM 走默认分支，等于丢掉 size 信息）。
+
+    而 `turnover_rate` 10 月覆盖 99.8%（由 baostock 补过）——所以**只有市值这一列坏了**。
+
+    ## 重建方式
+
+        流通股本_i = market_cap_i / close_i        （历史锚点，5,569 只股票有）
+        流通股本(t) = 最近一个 ≤ t 的锚点           （as-of，只用已发生的数据）
+        f_cap_log_rep(t) = log(流通股本(t) × close(t))
+
+    股本只在增发/解禁时变化，用 as-of 前向取用是正确语义（不是"fillna 糊过去"）。
+    锚点缺失的股票该列为 NaN（不臆造）。
+    """
+    # 1) 锚点：market_cap 与 close 同时存在的行 → 流通股本
+    anch = pd.DataFrame(store.query(
+        "SELECT v.symbol AS symbol, v.trade_date AS d, v.market_cap AS market_cap, "
+        "       b.close AS close "
+        "FROM daily_valuation v JOIN daily_bar b "
+        "  ON b.symbol=v.symbol AND b.trade_date=v.trade_date AND b.data_version='v1' "
+        "WHERE v.market_cap IS NOT NULL AND v.market_cap>0 AND b.close>0"))
+    if anch.empty:
+        logger.warning("cap_log_rep: 无 market_cap×close 锚点，跳过")
+        return features
+    anch["symbol"] = anch["symbol"].astype(str).str.zfill(6)
+    anch["market_cap"] = pd.to_numeric(anch["market_cap"], errors="coerce")
+    anch["close"] = pd.to_numeric(anch["close"], errors="coerce")
+    anch["shares"] = anch["market_cap"] / anch["close"]
+    anch["d"] = pd.to_datetime(anch["d"], errors="coerce")
+    anch = anch.dropna(subset=["d", "shares"])
+    anch = anch[anch["shares"] > 0][["symbol", "d", "shares"]].sort_values("d")
+    # 同一 (symbol, d) 可能多行 → 取中位，避免单点异常
+    anch = anch.groupby(["symbol", "d"], as_index=False)["shares"].median()
+
+    # 2) 目标 (symbol, date) 的收盘价
+    px = pd.DataFrame(store.query(
+        "SELECT symbol, trade_date AS d, close FROM daily_bar WHERE data_version='v1' "
+        "AND close>0"))
+    px["symbol"] = px["symbol"].astype(str).str.zfill(6)
+    px["close"] = pd.to_numeric(px["close"], errors="coerce")
+    px["d"] = pd.to_datetime(px["d"], errors="coerce")
+    px = px.dropna(subset=["d", "close"]).sort_values("d")
+
+    # 3) as-of 取最近股本，再 × 当日收盘
+    m = pd.merge_asof(px, anch, on="d", by="symbol", direction="backward")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cap = m["shares"] * m["close"]
+    cap = cap.where(np.isfinite(cap) & (cap > 0))
+    m["f_cap_log_rep"] = np.log(cap).astype("float32")
+
+    n_ok = int(m["f_cap_log_rep"].notna().sum())
+    logger.info("cap_log_rep: %d/%d 行有值（%.1f%%），log 市值 p10/50/90 = "
+                "%.2f/%.2f/%.2f", n_ok, len(m), n_ok / max(len(m), 1) * 100,
+                *(m["f_cap_log_rep"].quantile([0.1, 0.5, 0.9])
+                  .fillna(np.nan).to_numpy()))
+
+    key = m[["symbol", "d", "f_cap_log_rep"]].copy()
+    if not pd.api.types.is_datetime64_any_dtype(features["date"]):
+        key["date"] = key["d"].dt.strftime("%Y-%m-%d")
+    else:
+        key["date"] = key["d"]
+    return features.merge(key[["symbol", "date", "f_cap_log_rep"]],
+                          on=["symbol", "date"], how="left")
 
 
 def _add_float_ratio(features: pd.DataFrame, store) -> pd.DataFrame:
