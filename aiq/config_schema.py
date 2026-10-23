@@ -58,6 +58,14 @@ class LgbParams(BaseModel):
     lambda_l2: float = 0.1
     early_stopping_rounds: int = 100
     seed: int = 42
+    # P0（2026-10-23 实验实证）：高基数类别特征的正则化。f_industry_code 有 66~231 个
+    # 取值，配噪声很大的二值标签时 LightGBM 会用它**记忆训练残差**——实测 gain
+    # 占 40%，但把它压住后测试 IC 从 0.1166 → 0.1239（+6.3%）、ICIR 1.52 → 1.60；
+    # 完全去掉则 IC 持平（0.1161）而 ICIR 升到 1.80。即该特征对预测力零贡献、
+    # 只带来不稳定。以下三个参数是抑制手段（比直接删列保守，保留行业内交互）。
+    cat_smooth: int = 100          # 类别平滑（默认 10 → 100）；越大越不信任少样本类别
+    max_cat_threshold: int = 8     # 单个类别分裂最多考虑的取值数（默认 32 → 8）
+    min_data_per_group: int = 200  # 每个类别取值的最小样本数（默认 100 → 200）
 
 
 class MlConfig(BaseModel):
