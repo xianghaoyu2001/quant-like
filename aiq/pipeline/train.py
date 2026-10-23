@@ -964,6 +964,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # P0-2（2026-10-22）：test 段**不并入回灌训练**——即使 refit 也不让测试集信息
     # 进入部署模型（审计允许并入，但"任何训练中都不可见"是本次验收的硬口径）。
     refit_full = bool(cfg["ml"].get("refit_full", True))
+    # 2026-10-23：评估口径 / 部署口径分离（详见 config_schema.MlConfig 的说明）
+    _deploy_all = bool(cfg["ml"].get("deploy_refit_all", False))
+    _best_it = 0          # 供 refit 与 deploy_refit_all 共用（原来只在 refit 块内可见）
+    _tree_src = "unavailable"
     _fit_kw = {
         "use_ranker": use_ranker, "rank_group_cols": group_cols,
         "target_col": _target_col, "categorical_feature": cat_cols,
@@ -1015,6 +1019,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 tree_count_source = "seed_median_terminal" \
                     if terminal_it >= 1 else "unavailable"
             if best_it >= 1:
+                _best_it = best_it              # 供 deploy_refit_all 复用
+                _tree_src = tree_count_source
                 # 回灌只用 train+valid（test 保持不可见）
                 full_df = (pd.concat([tr, va], ignore_index=True)
                            .sort_values(group_cols).reset_index(drop=True))
@@ -1062,7 +1068,49 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                 "（本模式 ic_test=%s）", version, _alt_col, _ic,
                                 ("%.4f" % art.metrics["ic_test"]
                                  if art.metrics.get("ic_test") is not None else "NA"))
-        _ok = _register(version, art, regime)
+        # =====================================================================
+        # 评估口径 / 部署口径分离（2026-10-23）
+        # =====================================================================
+        # 见 config_schema.MlConfig.deploy_refit_all 的完整说明。要点：
+        #   评估产物（_eval）：refit 排除 test → 诚实 OOS，供 A/B 与质量门；
+        #   部署产物（version）：refit 含 test → 实盘用，指标继承自 _eval 并标注。
+        # 默认关闭（_deploy_all=False）时行为与改造前**逐字节一致**。
+        if _deploy_all and refit_full and _best_it >= 1 \
+                and tst is not None and not tst.empty:
+            _ok_eval = _register(f"{version}_eval", art, regime)
+            try:
+                _all_df = (pd.concat([tr, va, tst], ignore_index=True)
+                           .sort_values(group_cols).reset_index(drop=True))
+                _groups_all = _all_df.groupby(group_cols).size().tolist()
+                _dp = dict(params)
+                _dp["n_estimators"] = _best_it
+                _dp["early_stopping_rounds"] = None
+                _art_dep = lgb_model.train(_all_df, va, _dp, version, model_dir,
+                                           groups_train=_groups_all,
+                                           groups_valid=groups_va, **_fit_kw)
+                _art_dep.metrics = {
+                    **(art_sel.metrics or {}),
+                    "refit": True,
+                    "refit_includes_test": True,
+                    "deploy_refit_n_estimators": _best_it,
+                    "deploy_refit_tree_count_source": _tree_src,
+                    "eval_model_version": f"{version}_eval",
+                    "metrics_source": "selection_model_terminal_holdout",
+                    "metrics_note": ("指标来自评估产物（test 段完全不可见）；"
+                                     "本产物训练**含** test 段，指标不可作 OOS 引用"),
+                    "train_end_date": str(_all_df["date"].max()),
+                }
+                logger.info("模型 %s 部署产物：含 test 全量重训（树数=%d，train_end=%s）；"
+                            "评估产物 %s_eval 保留诚实 OOS（评估产物注册=%s）",
+                            version, _best_it, _art_dep.metrics["train_end_date"],
+                            version, _ok_eval)
+                art = _art_dep
+                del _all_df
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("deploy_refit_all 训练失败（回退到排除 test 的产物）: %s", _e)
+            _ok = _register(version, art, regime)
+        else:
+            _ok = _register(version, art, regime)
         # 多周期（2026-10-23）：把本周期在 held-out test 段上的打分交给调用方，
         # 供 multi_horizon 做"各周期分数 rank 平均 → 组合 ic_test"的验收评估。
         # 只在真的注册成功时收集（被质量门拒的周期不该进组合）。

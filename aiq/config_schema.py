@@ -112,6 +112,32 @@ class MlConfig(BaseModel):
     # 注意：dividend_yield / net_profit_yoy 两列在库里覆盖率 **0.00%**（空列），
     #      不能靠现有数据补，需先抓取——不要把它们加进这里。
     extra_factors: list[str] = []
+    # ===== 评估口径 / 部署口径分离（2026-10-23 第一性原理，最高优先级架构改动）=====
+    #
+    # 问题：`refit_excludes_test=True` 让**部署模型永远不看最近 15%（约 11 个月）**——
+    # 而那一年的样本恰恰是 sample_decay 权重最高的。实测后果：新模型 train_end
+    # = 2025-11-19，而旧模型 `deployed_from=full_window_refit`（train_end=2026-10-22）。
+    #
+    # 更糟的是它让**任何模型 A/B 都失效**：拿"全窗口 refit（样本内）"和"排除 test
+    # （样本外）"两个模型在同一窗口比 alpha，必然偏向样本内那个。
+    # 2026-10-23 实测：主板旧模型净 alpha +2.34% vs 新模型 +0.75%（配对 t=3.04，
+    # 朴素读法"A_WINS 旧模型"）——但旧模型 `deployed_from=full_window_refit`，
+    # 它**训练时就见过评估窗口**。这个比较是无效的。
+    #
+    # 正解：**一次训练产两个产物**，各司其职——
+    #   ① 评估产物 `<version>_eval`：refit 只用 train+valid（test 完全不可见）
+    #      → 它身上的 ic_test/icir_test 是诚实 OOS，A/B 与质量门都看它；
+    #   ② 部署产物 `<version>`：refit 用 train+valid+**test**（全部数据）
+    #      → 实盘性能最好；metrics 继承自①并标注
+    #        `metrics_source=selection_model_terminal_holdout`（**不可当 OOS 引用**）。
+    #
+    # 默认 False（保持现有行为）。打开后：
+    #   - `run_training` 返回的 model_version 是部署产物（实盘用）；
+    #   - 评估产物以 `_eval` 后缀留在 registry（status 可能被同桶退役覆盖，但
+    #     metrics_json 完整保留，供 `scripts/eval_ab.py` 与审计追溯）。
+    # ⚠️ 打开后 `train_end_date` = 数据末日 → eval_ab 的"样本内"护栏会正确报警：
+    #    要比模型就用 `_eval` 产物比，不要拿部署产物比。
+    deploy_refit_all: bool = False
     min_best_iteration: int = 1      # 树数门槛只拦完全退化——退化看 n_distinct_pred/std（degenerate 标志），best_iteration 小不退化（lgb_20260810_233655: 1 棵 IC 0.037 有效）
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正

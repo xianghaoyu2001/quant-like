@@ -458,3 +458,62 @@ def test_label_transform_raw_is_default(train_store, tmp_path):
         "SELECT metrics_json FROM model_registry WHERE model_version=?", (ver,))
     m = json.loads(row["metrics_json"])
     assert m["label_transform"] == "raw"
+
+
+def test_deploy_refit_all_produces_two_artifacts(train_store, tmp_path):
+    """deploy_refit_all=True：一次训练产两个产物，各司其职（2026-10-23）。
+
+    锁住三条性质：
+    ① 评估产物 `<ver>_eval` 的 refit 排除 test（自有 ic_test 是诚实 OOS）；
+    ② 部署产物 `<ver>` 的训练含 test → train_end 严格晚于评估产物；
+    ③ 部署产物的 metrics 继承评估产物的诚实指标，并标注
+       metrics_source=selection_model_terminal_holdout、eval_model_version。
+    这是"模型 A/B 有意义"的前提：只要部署模型训练含评估窗，就不能拿它当对照物。
+    """
+    import json
+
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["deploy_refit_all"] = True
+    cfg["ml"]["min_ic"] = -1.0
+
+    ver = run_training(cfg)
+    assert ver
+
+    rows = train_store.query(
+        "SELECT model_version, train_end_date, metrics_json FROM model_registry "
+        "WHERE profile IS NULL")
+    vers = {r["model_version"] for r in rows}
+    assert ver in vers, f"部署产物缺失: {vers}"
+    assert f"{ver}_eval" in vers, f"评估产物缺失: {vers}"
+
+    dep = next(r for r in rows if r["model_version"] == ver)
+    ev = next(r for r in rows if r["model_version"] == f"{ver}_eval")
+    md = json.loads(dep["metrics_json"])
+    me = json.loads(ev["metrics_json"])
+
+    assert me.get("refit_excludes_test") is True
+    assert md.get("refit_includes_test") is True
+    assert str(dep["train_end_date"]) > str(ev["train_end_date"]), (
+        f"部署产物 train_end={dep['train_end_date']} 应晚于评估产物 "
+        f"{ev['train_end_date']}")
+    assert md.get("metrics_source") == "selection_model_terminal_holdout"
+    assert md.get("eval_model_version") == f"{ver}_eval"
+    # 部署产物的诚实指标必须与评估产物一致（是从它继承的，不是自己算的）
+    assert md.get("ic_test") == me.get("ic_test")
+
+
+def test_deploy_refit_all_off_by_default_single_artifact(train_store, tmp_path):
+    """默认关闭：只注册一个产物（不能悄悄多注册）。"""
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["min_ic"] = -1.0
+    ver = run_training(cfg)
+    assert ver
+    rows = train_store.query(
+        "SELECT model_version FROM model_registry WHERE profile IS NULL")
+    vers = {r["model_version"] for r in rows}
+    assert ver in vers
+    assert not any(v.endswith("_eval") for v in vers), f"默认不应产评估产物: {vers}"
