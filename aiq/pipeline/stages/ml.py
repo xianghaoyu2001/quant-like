@@ -129,6 +129,44 @@ class MlStage(Stage):
         # 也可列出）。回放/walk-forward 保持单模型演进语义，仅实盘周期用。
         from pathlib import Path as _Path
         ens = [str(v) for v in (ctx.cfg.get("ml", {}).get("ensemble") or []) if v]
+        # P（2026-10-23 多周期标签集成）：`ml.horizons` 长度 >1 时，把该轨该组
+        # 各周期的模型分数做横截面 rank 平均（复用 predict_ensemble，与 A/B 评估
+        # 同一套核）。成员不齐/文件缺失 → `horizon_model_paths` 返回 [] →
+        # 自动回退下面的单模型/时序集成逻辑（安全降级，不会静默错秩）。
+        # 注意：predict_ensemble 是**全局** rank-normalize，必须喂单决策日特征
+        # 帧——ctx.features 正是单日，勿改成多日帧。
+        if not ens:
+            try:
+                from aiq.ml.multi_horizon import horizon_model_paths
+                _hpaths = horizon_model_paths(
+                    ctx.store, ctx.cfg, profile=ctx_profile(ctx), regime=None)
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("多周期模型解析失败（回退单模型）: %s", _e)
+                _hpaths = []
+            if len(_hpaths) >= 2:
+                from aiq.ml.lgb_model import predict_ensemble
+                try:
+                    scores = predict_ensemble(_hpaths, ctx.features)
+                    ctx.predictions = dict(zip(ctx.features["symbol"], scores))
+                    logger.info("多周期集成：%d 个周期模型 rank 平均（轨=%s）",
+                                len(_hpaths), ctx_profile(ctx))
+                    ctx.prog("ML 推理", 25,
+                             f"多周期集成预测完成（{len(_hpaths)} 个模型，"
+                             f"{len(ctx.predictions)} 只）")
+                    ctx.store.save_prediction(
+                        [{"symbol": s, "date": d, "prob_buy": None,
+                          "score": float(sc), "rank": 0}
+                         for s, d, sc in zip(ctx.features["symbol"],
+                                             ctx.features["date"], scores)],
+                        model_version=ctx.model_version, ts=ctx.now.isoformat(),
+                        profile=ctx_profile(ctx))
+                    deep_n = int(ctx.cfg.get("llm", {}).get("deep_dive_top_n", 5))
+                    _ordered = sorted(ctx.predictions.items(),
+                                      key=lambda kv: kv[1], reverse=True)
+                    ctx.top_ensured = [s for s, _ in _ordered[:deep_n]]
+                    return          # 多周期命中即结束本阶段
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning("多周期集成推理失败（回退单模型）: %s", _e)
         # P（2026-08-16 M2 自动时序集成）：显式列表为空时取最近 K 个同 regime
         # 注册模型 rank-平均——重训间 IC 0.055↔0.117 跳动属重训噪声，时序
         # 集成平滑之；同 regime 不足 2 个时保持单模型（含 bull/bear 缺失回退）

@@ -182,19 +182,21 @@ def backfill_suspended(db_path, dv: str, *, chunk_rows: int = 800_000,
 # 回填：涨跌停参考价
 # ---------------------------------------------------------------------------
 def _limit_rows_for_symbols(ro: sqlite3.Connection, dv: str,
-                            symbols: list[str]) -> list[dict]:
+                            symbols: list[str],
+                            missing_only: bool = True) -> list[dict]:
     """取一批 symbol 的"缺参考价"行，并带上同 symbol 上一条 close 作昨收。
 
     先在整个 symbol 历史上算 `LAG`，再在外层筛缺失行 —— 保证昨收正确，
     同时只把需要的 ~40k 行带进内存。
     """
     ph = ",".join("?" * len(symbols))
+    where = "" if not missing_only else " WHERE limit_up IS NULL OR limit_down IS NULL"
     rows = ro.execute(
         f"SELECT symbol, trade_date, close, high, low, limit_up, limit_down, prev FROM ("
         f"  SELECT symbol, trade_date, close, high, low, limit_up, limit_down,"
         f"         LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date) AS prev"
         f"  FROM daily_bar WHERE data_version=? AND symbol IN ({ph})"
-        f") WHERE limit_up IS NULL OR limit_down IS NULL", (dv, *symbols)).fetchall()
+        f")" + where, (dv, *symbols)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -221,28 +223,42 @@ def derive_limit_prices(row: dict, is_st: bool) -> tuple[float | None, float | N
 
 def backfill_limits(db_path, dv: str, *, chunk_symbols: int = 200,
                     dry_run: bool = False, backup: bool = True,
-                    max_symbols: int | None = None, log=print) -> dict:
-    """补 `limit_up`/`limit_down` 的 NULL 行（COALESCE 语义：不覆盖已知值）。"""
+                    max_symbols: int | None = None, log=print,
+                    symbols: list[str] | None = None,
+                    overwrite: bool = False,
+                    tag: str = "limit") -> dict:
+    """补/重算 `limit_up`/`limit_down`。
+
+    默认语义（`overwrite=False`）：只补 NULL 行，**COALESCE 不覆盖已知值**。
+    `overwrite=True`（配合 `symbols=` 使用）：连已知值一起重写 —— 用于纠正
+    "按错误档位落库"的历史数据（北交所 10%→30%，见 `--fix-bse`）。此时被证伪
+    （bracket 不过）的行**保持原值**，不会被清成 NULL。
+    """
     ro = open_ro(db_path)
     try:
         st = scan_limits(ro, dv)
-        if dry_run or st["candidates"] == 0:
-            log(f"[limit] 待补 {st['candidates']} 行 / {st['symbols']} 只"
-                f"（limit_up NULL {st['limit_up_null']}，limit_down NULL {st['limit_down_null']}）"
-                + ("；dry-run 未写入" if dry_run else ""))
+        if symbols is not None:
+            cand_desc = f"指定 {len(symbols)} 只（overwrite={overwrite}）"
+        else:
+            cand_desc = (f"待补 {st['candidates']} 行 / {st['symbols']} 只"
+                         f"（limit_up NULL {st['limit_up_null']}，"
+                         f"limit_down NULL {st['limit_down_null']}）")
+        if dry_run or (symbols is None and st["candidates"] == 0):
+            log(f"[{tag}] {cand_desc}" + ("；dry-run 未写入" if dry_run else ""))
             return {**st, "updated": 0, "skipped_unfalsifiable": 0, "chunks": 0}
         st_syms = {r["symbol"] for r in ro.execute(
             "SELECT symbol FROM instrument WHERE is_st=1")}
-        syms = [r["symbol"] for r in ro.execute(
-            f"SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
-            f"AND {LIMIT_MISSING_PREDICATE} ORDER BY symbol", (dv,))]
+        syms = symbols if symbols is not None else [
+            r["symbol"] for r in ro.execute(
+                f"SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
+                f"AND {LIMIT_MISSING_PREDICATE} ORDER BY symbol", (dv,))]
     finally:
         ro.close()
 
     if max_symbols is not None:
         syms = syms[:max_symbols]
     ts = _stamp()
-    bak = f"daily_bar_bak_{ts}_limit"
+    bak = f"daily_bar_bak_{ts}_{tag}"
     rw = open_rw(db_path)
     ro = open_ro(db_path)
     updated = skipped = chunks = 0
@@ -252,11 +268,11 @@ def backfill_limits(db_path, dv: str, *, chunk_symbols: int = 200,
             rw.execute(
                 f"CREATE TABLE {bak} (rid INTEGER PRIMARY KEY, symbol TEXT, trade_date TEXT,"
                 f" data_version TEXT, limit_up REAL, limit_down REAL)")
-            log(f"[limit] 备份表已建 → {bak}")
+            log(f"[{tag}] 备份表已建 → {bak}")
         try:
             for i in range(0, len(syms), chunk_symbols):
                 ch = syms[i:i + chunk_symbols]
-                rows = _limit_rows_for_symbols(ro, dv, ch)
+                rows = _limit_rows_for_symbols(ro, dv, ch, missing_only=not overwrite)
                 updates: list[tuple] = []
                 for r in rows:
                     lu, ld = derive_limit_prices(r, str(r["symbol"]) in st_syms)
@@ -284,19 +300,23 @@ def backfill_limits(db_path, dv: str, *, chunk_symbols: int = 200,
                                 f" SELECT rowid, symbol, trade_date, data_version,"
                                 f" limit_up, limit_down FROM daily_bar WHERE rowid=?",
                                 [(r[0],) for r in rid_rows])
-                    rw.executemany(
-                        "UPDATE daily_bar SET limit_up=COALESCE(limit_up,?), "
-                        "limit_down=COALESCE(limit_down,?) "
-                        "WHERE symbol=? AND trade_date=? AND data_version=?",
-                        [(u[0], u[1], u[2], u[3], dv) for u in updates])
+                    if overwrite:
+                        upd_sql = ("UPDATE daily_bar SET limit_up=?, limit_down=? "
+                                   "WHERE symbol=? AND trade_date=? AND data_version=?")
+                    else:
+                        upd_sql = ("UPDATE daily_bar SET limit_up=COALESCE(limit_up,?), "
+                                   "limit_down=COALESCE(limit_down,?) "
+                                   "WHERE symbol=? AND trade_date=? AND data_version=?")
+                    rw.executemany(upd_sql,
+                                   [(u[0], u[1], u[2], u[3], dv) for u in updates])
                     rw.execute("COMMIT")
                 except BaseException:
                     rw.execute("ROLLBACK")
                     raise
                 updated += len(updates)
                 chunks += 1
-                log(f"[limit] 进度 {min(i + chunk_symbols, len(syms))}/{len(syms)} 只，"
-                    f"已补 {updated} 行，跳过（不可证伪）{skipped} 行")
+                log(f"[{tag}] 进度 {min(i + chunk_symbols, len(syms))}/{len(syms)} 只，"
+                    f"已写 {updated} 行，跳过（不可证伪）{skipped} 行")
         finally:
             pass
     finally:
@@ -330,6 +350,9 @@ def main() -> int:
     ap.add_argument("--chunk-symbols", type=int, default=200)
     ap.add_argument("--max-rows", type=int, default=None, help="停牌本次最多改多少行")
     ap.add_argument("--limit-symbols", type=int, default=None, help="参考价本次最多处理多少只")
+    ap.add_argument("--fix-bse", action="store_true",
+                    help="按 30% 档**重写**北交所（430/83x/87x/920）全历史参考价"
+                         "（会覆盖已有值；bracket 不过的行保持原值）")
     args = ap.parse_args()
 
     if args.db:
@@ -346,6 +369,26 @@ def main() -> int:
 
     backup = not args.no_backup
     out: dict = {}
+    if args.fix_bse:
+        # 北交所历史参考价按旧 10% 档落库（A 审计 P0-1），用 30% 重写。
+        # 只挑北交所代码，其它行一律不动；bracket 不过的保持原值。
+        from aiq.common.constants import is_bse_market
+        ro = open_ro(db)
+        try:
+            bse = [r["symbol"] for r in ro.execute(
+                "SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
+                "AND (symbol LIKE '920%' OR symbol LIKE '83%' OR symbol LIKE '87%' "
+                "OR symbol LIKE '430%') ORDER BY symbol", (dv,))]
+        finally:
+            ro.close()
+        bse = [s for s in bse if is_bse_market(s)]
+        out["bse"] = backfill_limits(
+            db, dv, chunk_symbols=args.chunk_symbols, dry_run=args.dry_run,
+            backup=backup, symbols=bse, overwrite=True, tag="bse")
+        if not args.dry_run and out["bse"].get("backup_table"):
+            for col in ("limit_up", "limit_down"):
+                print(f"回滚提示（bse/{col}）：{rollback_sql(out['bse']['backup_table'], col)}")
+        return 0
     if args.only in (None, "susp"):
         out["susp"] = backfill_suspended(
             db, dv, chunk_rows=args.chunk_rows, dry_run=args.dry_run,

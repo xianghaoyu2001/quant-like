@@ -244,6 +244,35 @@ def test_backfill_limits_bse_uses_30pct(store):
     assert r["limit_down"] == pytest.approx(7.0)
 
 
+def test_fix_bse_overwrites_wrong_10pct(store):
+    """`--fix-bse` 语义：把历史按 10% 落库的北交所参考价重写为 30%。"""
+    rows = [
+        # 第 1 行无昨收 → 保持原值
+        {"symbol": "920000", "trade_date": "2026-10-09", "open": 10.0, "high": 10.0,
+         "low": 10.0, "close": 10.0, "volume": 1e6, "amount": None,
+         "limit_up": 11.0, "limit_down": 9.0, "suspended": 0},       # 旧的 10% 错值
+        {"symbol": "920000", "trade_date": "2026-10-10", "open": 12.0, "high": 12.9,
+         "low": 10.1, "close": 12.0, "volume": 1e6, "amount": 1e7,
+         "limit_up": 11.0, "limit_down": 9.0, "suspended": 0},       # 旧的 10% 错值
+    ]
+    store.upsert_bars(rows, DV)
+    out = backfill_limits(store.db_path, DV, backup=True, symbols=["920000"],
+                          overwrite=True, tag="bse", log=lambda *a: None)
+    assert out["updated"] >= 1
+    r = store.query_one("SELECT limit_up, limit_down FROM daily_bar WHERE symbol='920000' "
+                        "AND trade_date='2026-10-10'")
+    assert r["limit_up"] == pytest.approx(13.0)    # 10 × 1.30（覆盖了 11.0）
+    assert r["limit_down"] == pytest.approx(7.0)
+    # 第一行没有昨收 → 保留原值（不被清成 NULL）
+    r0 = store.query_one("SELECT limit_up FROM daily_bar WHERE symbol='920000' "
+                         "AND trade_date='2026-10-09'")
+    assert r0["limit_up"] == pytest.approx(11.0)
+    # 备份表留存了被覆盖前的旧值
+    assert out["backup_table"]
+    bak = store.query(f"SELECT limit_up FROM {out['backup_table']} ORDER BY rid")
+    assert [b["limit_up"] for b in bak] == [11.0]
+
+
 def test_scan_limits_counts(store):
     _seed(store)
     con = open_ro(store.db_path)

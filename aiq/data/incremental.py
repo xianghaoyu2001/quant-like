@@ -112,24 +112,55 @@ def update_valuation_snapshot(store: SqliteStore, data_version: str,
 def check_valuation_freshness(store: SqliteStore, data_version: str,
                               max_stale_days: int = 21,
                               today: str | None = None) -> tuple[bool, str]:
-    """pe_ttm（百度源）新鲜度自检：超过 max_stale_days 天未更新视为过期。
+    """逐日估值新鲜度自检：以**最近交易日**为基准，分别看 pe 与换手/市值两族列。
 
-    返回 (fresh, message)。过期意味着 f_pe_ttm/f_ps_ttm 特征长期 ffill
-    旧值——推理分布漂移而系统无感知（HANDOFF P2 的静默失效场景）。
-    today 可注入（测试）；缺省用当前日期。
+    返回 (fresh, message)。过期意味着 f_pe_ttm/f_ps_ttm 特征长期 ffill 旧值 ——
+    推理分布漂移而系统无感知（HANDOFF P2 的静默失效场景）。
+
+    P（2026-10-23 A 审计 P0-3）：原实现有两个盲点，实测都被踩中：
+      1. **基准取 wall-clock 今天**，而库里存在 632 个非交易日的"幻影行"
+         （历史遗留 780,080 行，来源于当时未做交易日过滤的估值回补）。只要幻影行
+         的日期够新，`MAX(trade_date)` 就会落在周末，把真实断供掩盖 —— 实测
+         2026-09-22 起换手率/市值已断供，自检仍报"2 天前，正常"。
+      2. **只查 pe_ttm**，`turnover_rate`/`market_cap`（另一条写入路径：每日快照）
+         断供时不报警。
+    修正：基准改为 `daily_bar` 里的最近交易日（不看 wall-clock，也不看非交易日行），
+    并对两族列分别判定；`today` 参数保留（测试注入 / 模拟"如果今天是 T"）。
     """
     from aiq.common.timezone import now as tz_now
     today = today or tz_now().strftime("%Y-%m-%d")
+    last_td = (store.query_one(
+        "SELECT MAX(trade_date) AS d FROM daily_bar WHERE trade_date<=?", (today,)) or {}
+    ).get("d")
     row = store.query_one(
-        "SELECT MAX(trade_date) AS mx FROM daily_valuation "
-        "WHERE data_version=? AND pe_ttm IS NOT NULL", (data_version,))
+        "SELECT MAX(trade_date) AS mx, SUM(turnover_rate IS NOT NULL) AS tr_n "
+        "FROM daily_valuation WHERE data_version=? AND pe_ttm IS NOT NULL", (data_version,))
     mx = (row or {}).get("mx")
     if not mx:
         return False, "daily_valuation 无 pe_ttm 数据（从未回补）"
+    # 只认交易日：如果 MAX 落在非交易日（幻影行），退到最近的交易日
+    if last_td and str(mx) > str(last_td):
+        row2 = store.query_one(
+            "SELECT MAX(trade_date) AS mx FROM daily_valuation WHERE data_version=? "
+            "AND pe_ttm IS NOT NULL AND trade_date<=?", (data_version, last_td))
+        real = (row2 or {}).get("mx")
+        if real:
+            mx = real
     stale_days = (pd.Timestamp(today) - pd.Timestamp(str(mx))).days
-    msg = f"pe_ttm 最新 {mx}（{stale_days} 天前）"
+    msg = f"pe_ttm 最新 {mx}（{stale_days} 天前，基准=最近交易日 {last_td}）"
     if stale_days > max_stale_days:
         return False, msg + f"，超过 {max_stale_days} 天——请运行 scripts/fetch_valuation.py 回补"
+    # 换手率/市值族（每日快照路径）单独判定：与 pe 同一天就该有值
+    if last_td:
+        tr = store.query_one(
+            "SELECT SUM(turnover_rate IS NOT NULL) AS n, COUNT(*) AS tot "
+            "FROM daily_valuation WHERE data_version=? AND trade_date=?",
+            (data_version, last_td))
+        n, tot = int((tr or {}).get("n") or 0), int((tr or {}).get("tot") or 0)
+        if tot and n < tot * 0.5:
+            return False, (msg + f"；但最近交易日 {last_td} 的换手率/市值仅 {n}/{tot} 行"
+                           f"（每日快照路径断供，f_turnover/f_market_cap_log 将 NaN）")
+        msg += f"；{last_td} 换手/市值 {n}/{tot} 行"
     return True, msg
 
 
