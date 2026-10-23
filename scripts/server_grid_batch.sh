@@ -52,6 +52,11 @@ for T in star main; do
     #    的 size 维度实质失效。cap_log_rep 用 shares_asof×close 重建（实测 10 月
     #    覆盖 99.4%，原源 0%）。
     add "$T" cap_rep      8 "--set ml.extra_factors=[cap_log_rep]"
+    # V8 恢复 cv_folds=4（**修正我自己造成的回归**）：服务器上有 64 核时，把
+    #    cv_folds 从 4 降到 2 只是为省本机时间；但 tree_count_selection=
+    #    walk_forward_median 的稳健性正依赖折数——2 折的"中位数"只是两个估计值
+    #    的均值，噪声明显更大。这一变体检验"树数选择是否被 2 折劣化"。
+    add "$T" cv4          8 "--set ml.cv_folds=4"
 done
 
 # ---------- 3. 限并发投放 ----------
