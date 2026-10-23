@@ -63,6 +63,12 @@ for T in star main; do
     #      f_vol_skew（≡f_vol_change）、f_limit_streak（≡f_limit_up_flag）
     #    后置裁剪（缓存之后），不改缓存指纹。
     add "$T" dedup        8 "--set ml.drop_features_extra=[f_is_688,f_is_300,f_gap_1,f_vol_skew,f_limit_streak]"
+    # V10 回退行业编码正则化（**补上我自己改动的对照**）：cat_smooth/max_cat_threshold/
+    #     min_data_per_group 三参数是我 2026-10-23 改的，当时只在**离线 IC** 上
+    #     证了 +6.3%（f_industry_code gain 40.1%→25%）。但今天已实测到 IC 与
+    #     **净 top-K alpha 会反向**，所以必须补一个"回到默认值"的对照：
+    #     若 no_reg 的 IC 更低但 alpha 更高，说明正则化在削弱真正有用的行业信息。
+    add "$T" no_reg       8 "--set ml.lgb_params.cat_smooth=10 --set ml.lgb_params.max_cat_threshold=32 --set ml.lgb_params.min_data_per_group=100"
 done
 
 # ---------- 3. 限并发投放 ----------
