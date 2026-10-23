@@ -143,12 +143,12 @@ def _best_iteration(model) -> int | None:
     return None
 
 
-def _daily_ic_stats(dates, pred, target, min_group: int = 10):
-    """逐日截面 spearman 均值 / ICIR / IC 天数（注册指标与诚实样本外共用口径）。
+def _daily_ic_series(dates, pred, target, min_group: int = 10) -> list[tuple[str, float]]:
+    """逐日截面 spearman IC 序列 [(date, ic), ...]（2026-10-23）。
 
-    返回 (ic_mean, icir, n_days)；无任何日满足 min_group 时返回 (None, None, 0)。
-    与早停 feval（_daily_ic_score）同定义：都是"逐日截面 rank IC 的均值"，
-    避免混池 spearman 与逐日均值系统性分化（M5b 实证）。
+    为什么要单独暴露"序列"：多组实验（不同标签/损失/早停）只有在**同一个评估
+    窗口上逐日配对**才能做检验；只存均值/ICIR 无法做配对 t（不同变体的日 IC
+    高度相关，忽略相关性会严重高估差异的显著性）。
     """
     df = pd.DataFrame({
         "date": np.asarray(dates),
@@ -156,16 +156,28 @@ def _daily_ic_stats(dates, pred, target, min_group: int = 10):
         "tgt": pd.to_numeric(pd.Series(np.asarray(target)), errors="coerce").to_numpy(),
     }).dropna()
     if df.empty:
-        return None, None, 0
-    ics = []
-    for _, g in df.groupby("date"):
+        return []
+    out: list[tuple[str, float]] = []
+    for d, g in df.groupby("date"):
         if len(g) < min_group:
             continue
         ic, _ = spearmanr(g["pred"], g["tgt"])
         if not np.isnan(ic):
-            ics.append(float(ic))
-    if not ics:
+            out.append((str(d), float(ic)))
+    return out
+
+
+def _daily_ic_stats(dates, pred, target, min_group: int = 10):
+    """逐日截面 spearman 均值 / ICIR / IC 天数（注册指标与诚实样本外共用口径）。
+
+    返回 (ic_mean, icir, n_days)；无任何日满足 min_group 时返回 (None, None, 0)。
+    与早停 feval（_daily_ic_score）同定义：都是"逐日截面 rank IC 的均值"，
+    避免混池 spearman 与逐日均值系统性分化（M5b 实证）。
+    """
+    series = _daily_ic_series(dates, pred, target, min_group)
+    if not series:
         return None, None, 0
+    ics = [v for _, v in series]
     ic_mean = float(np.mean(ics))
     std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
     icir = ic_mean / std if std > 1e-12 else 0.0
@@ -630,9 +642,14 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     # ic_valid 因被早停 argmax 选择过而系统性上偏（审计估计 +0.005~+0.015），
     # 只能作"选择后乐观值"参考。
     ic_test = icir_test = test_days = None
+    _ic_test_series: list[tuple[str, float]] = []
     if test_df is not None and pred_test_avg is not None \
             and target_col in test_df.columns:
         ic_test, icir_test, test_days = _daily_ic_stats(
+            test_df["date"], pred_test_avg, test_df[target_col].to_numpy())
+        # 2026-10-23：同时落**逐日序列**——多实验配对检验的唯一依据（只存均值
+        # 无法控制日 IC 之间的相关性，会严重高估差异显著性）。
+        _ic_test_series = _daily_ic_series(
             test_df["date"], pred_test_avg, test_df[target_col].to_numpy())
         # 退化守卫只看 valid（选择集）——避免用 test 做任何训练侧决策
     # 退化模型守卫：验证集预测近乎常数（<0.5% 不同值或 std≈0）或 IC≤0，
@@ -656,6 +673,10 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      # P0-2：诚实样本外（test 段只在训练后预测一次）
                      "ic_test": ic_test, "icir_test": icir_test,
                      "test_days": test_days,
+                     # 2026-10-23：逐日 IC 序列（多实验配对检验的唯一依据）。
+                     # 只保留日期与 IC 两列，约 162 天 ≈ 3~5KB，可接受。
+                     "ic_test_series": [[d, round(float(v), 6)]
+                                        for d, v in _ic_test_series],
                      "eval_protocol": ("terminal_holdout" if test_df is not None
                                        else "valid_only"),
                      # P1-10 / P0-5（2026-10-22）：注册表必须记录标签定义——
