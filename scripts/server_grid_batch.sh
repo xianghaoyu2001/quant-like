@@ -72,7 +72,22 @@ for T in star main; do
 done
 
 # ---------- 3. 限并发投放 ----------
-running=0
+# ⚠️ 并发计数**不能**用 `pgrep -fc "server_grid.py --track"`：
+#    feature_workers>1 时每个任务会 fork 出 N 个 worker，命令行与父进程**完全一致**，
+#    会被重复计数（1 个任务数成 9 个）→ 门控永远认为已满 → 矩阵一个都不会启动。
+#    改为只数「pid 文件里还活着的任务」，一个任务一个文件。
+count_running() {
+    local n=0
+    for pf in "$OUT"/*.pid; do
+        [ -e "$pf" ] || continue
+        local p
+        p=$(cat "$pf" 2>/dev/null)
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && n=$((n + 1))
+    done
+    echo "$n"
+}
+
+running=$(count_running)
 launched=0
 skipped=0
 for spec in "${JOBS[@]}"; do
@@ -87,10 +102,8 @@ for spec in "${JOBS[@]}"; do
         echo "  [skip] $T/$N 已在运行 (pid $(cat "$PIDF"))"; skipped=$((skipped+1)); continue
     fi
 
-    while [ "$running" -ge "$CONC" ]; do
+    while [ "$(count_running)" -ge "$CONC" ]; do
         sleep 20
-        running=$(pgrep -fc "server_grid.py --track" || true)
-        [ -z "$running" ] && running=0
     done
 
     echo "  [run ] $T/$N $EXTRA"
@@ -98,8 +111,6 @@ for spec in "${JOBS[@]}"; do
     bash scripts/server_run.sh "$T" "$N" "$TH" $EXTRA
     launched=$((launched+1))
     sleep 25          # 错峰：避免同时读缓存造成 IO 尖峰
-    running=$(pgrep -fc "server_grid.py --track" || true)
-    [ -z "$running" ] && running=0
 done
 
 echo "[batch] 投放 $launched 个，跳过 $skipped 个"
