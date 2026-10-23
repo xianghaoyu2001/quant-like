@@ -124,8 +124,11 @@ def _add_cap_log_rep(features: pd.DataFrame, store) -> pd.DataFrame:
     anch["d"] = pd.to_datetime(anch["d"], errors="coerce")
     anch = anch.dropna(subset=["d", "shares"])
     anch = anch[anch["shares"] > 0][["symbol", "d", "shares"]].sort_values("d")
-    # 同一 (symbol, d) 可能多行 → 取中位，避免单点异常
-    anch = anch.groupby(["symbol", "d"], as_index=False)["shares"].median()
+    # 同一 (symbol, d) 可能多行 → 取中位，避免单点异常。
+    # ⚠️ groupby 之后顺序变成 [symbol, d]，必须**重新按 d 排序**：merge_asof 要求
+    #    right 帧按 on 键全局有序（否则 "right keys must be sorted"）。
+    anch = anch.groupby(["symbol", "d"], as_index=False)["shares"].median() \
+               .sort_values("d")
 
     # 2) 目标 (symbol, date) 的收盘价
     px = pd.DataFrame(store.query(
