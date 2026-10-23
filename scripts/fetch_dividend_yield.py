@@ -44,19 +44,33 @@ def _to_bs_code(sym: str) -> str:
     return f"sz.{s}"
 
 
-def _fetch_one(args: tuple[str, list[str]]) -> list[tuple]:
-    sym, years = args
+# ---------------------------------------------------------------------------
+# ⚠️ baostock 的登录**极重**：原实现"每只股票 login/logout"= 5,535 次登录，
+# 实测被服务器限流（日志刷 "login failed!"，抓取卡死 7 分钟零进度）。
+# 改为 **每个 worker 只登录一次**（Pool initializer），按块处理多只股票。
+# ---------------------------------------------------------------------------
+_SESSION: dict = {}
+
+
+def _init_worker() -> None:
+    import baostock as bs
+    try:
+        lg = bs.login()
+        _SESSION["ok"] = (lg.error_code == "0")
+    except Exception:  # noqa: BLE001
+        _SESSION["ok"] = False
+
+
+def _fetch_chunk(args: tuple[list[str], list[str]]) -> list[tuple]:
+    """处理一批股票（同一 worker 复用同一个 baostock 会话）。"""
+    syms, years = args
+    if not _SESSION.get("ok"):
+        return []
     import baostock as bs
 
     out: list[tuple] = []
-    code = _to_bs_code(sym)
-    try:
-        lg = bs.login()
-        if lg.error_code != "0":
-            return out
-    except Exception:  # noqa: BLE001
-        return out
-    try:
+    for sym in syms:
+        code = _to_bs_code(sym)
         for y in years:
             try:
                 rs = bs.query_dividend_data(code=code, year=y, yearType="report")
@@ -77,16 +91,10 @@ def _fetch_one(args: tuple[str, list[str]]) -> list[tuple]:
                         cash = float(c)
                     except ValueError:
                         continue
-                    if cash <= 0:
-                        continue
-                    out.append((str(sym).zfill(6), d, cash, "baostock"))
+                    if cash > 0:
+                        out.append((str(sym).zfill(6), d, cash, "baostock"))
             except Exception:  # noqa: BLE001
                 continue
-    finally:
-        try:
-            bs.logout()
-        except Exception:  # noqa: BLE001
-            pass
     return out
 
 
@@ -115,17 +123,18 @@ def main() -> int:
     store._conn.commit()
 
     years = a.years or YEARS
-    jobs = [(s, years) for s in syms]
+    CHUNK = 40                      # 每块 40 只 → 登录次数 = workers 数
+    chunks = [(syms[i:i + CHUNK], years) for i in range(0, len(syms), CHUNK)]
     rows: list[tuple] = []
     t0 = time.time()
     done = 0
-    with Pool(a.workers) as pool:
-        for part in pool.imap_unordered(_fetch_one, jobs, chunksize=8):
+    with Pool(a.workers, initializer=_init_worker) as pool:
+        for part in pool.imap_unordered(_fetch_chunk, chunks, chunksize=1):
             rows.extend(part)
             done += 1
-            if done % 500 == 0:
-                print(f"  进度 {done:,}/{len(jobs):,}  累计分红行 {len(rows):,}  "
-                      f"{time.time() - t0:.0f}s", flush=True)
+            if done % 10 == 0:
+                print(f"  进度 {min(done * CHUNK, len(syms)):,}/{len(syms):,} 只  "
+                      f"累计分红行 {len(rows):,}  {time.time() - t0:.0f}s", flush=True)
 
     print(f"抓取完成：{len(rows):,} 行  耗时 {(time.time() - t0) / 60:.1f} 分钟")
     if rows:
