@@ -157,9 +157,14 @@ def main() -> int:
     _bonf = _bonferroni_z(n_cmp)
     emit("=" * 108)
     emit("判定口径：|t|>=2.5 → BETTER/WORSE；1.5~2.5 → weak_*；<1.5 → same")
-    emit(f"多重检验：本轮共 {n_cmp} 次比较（每轨 vs 基线）→ "
-         f"Bonferroni 阈值 |t| >= {_bonf:.2f}；")
-    emit(f"          因此 |t| 在 2.5~{_bonf:.2f} 之间一律视为『待复验』，不据此上线。")
+    _eff = max(2.5, _bonf)
+    if _bonf > 2.5:
+        emit(f"多重检验：本轮共 {n_cmp} 次比较（每轨 vs 基线）→ "
+             f"Bonferroni 阈值 |t| >= {_bonf:.2f}；")
+        emit(f"          因此 |t| 在 2.5~{_bonf:.2f} 之间一律视为『待复验』，不据此上线。")
+    else:
+        emit(f"多重检验：本轮 {n_cmp} 次比较 → Bonferroni 阈值 {_bonf:.2f} "
+             f"低于主判据 2.5，采用 |t| >= {_eff:.2f}。")
     emit("")
     emit("⚠️ 关键限制：本表主指标是**全截面 IC**，而实盘收益来自 **top-K**。")
     emit("   2026-10-23 实测过 IC 与 top-K alpha 反向的案例：行业编码正则化让")
