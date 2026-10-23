@@ -151,16 +151,39 @@ def main() -> int:
                      f"{_f(st['ci'], 4):>10}   {_verdict(st['t'], st['delta'])}")
         emit("")
 
+    # ---- 尾注：比较次数与阈值按实际数量动态算（不要写死） ----
+    n_cmp = sum(max(len([k for k in res if k.startswith(f"{t}__")]) - 1, 0)
+                for t in ("star", "main"))
+    _bonf = _bonferroni_z(n_cmp)
     emit("=" * 108)
     emit("判定口径：|t|>=2.5 → BETTER/WORSE；1.5~2.5 → weak_*；<1.5 → same")
-    emit("注意：12 个变体 × 2 轨 = 24 次比较，Bonferroni 后阈值约 |t|>=3.2；")
-    emit("      因此 |t| 在 2.5~3.2 之间的一律视为'待复验'，不据此上线。")
+    emit(f"多重检验：本轮共 {n_cmp} 次比较（每轨 vs 基线）→ "
+         f"Bonferroni 阈值 |t| >= {_bonf:.2f}；")
+    emit(f"          因此 |t| 在 2.5~{_bonf:.2f} 之间一律视为『待复验』，不据此上线。")
+    emit("")
+    emit("⚠️ 关键限制：本表主指标是**全截面 IC**，而实盘收益来自 **top-K**。")
+    emit("   2026-10-23 实测过 IC 与 top-K alpha 反向的案例：行业编码正则化让")
+    emit("   ic_test 从 0.1589→0.1650 的同时，净 top-K alpha 从 +0.75%→+2.34%")
+    emit("   （配对 t=3.04，不过那次对照物是样本内的，仅说明二者会背离）。")
+    emit("   → 上榜候选**必须再用 scripts/eval_ab.py 复核净 top-K alpha** 才能上线。")
     emit("=" * 108)
 
     if args.out:
         Path(args.out).write_text("\n".join(lines), encoding="utf-8")
         print(f"\n已写入 {args.out}")
     return 0
+
+
+def _bonferroni_z(n_cmp: int) -> float:
+    """n 次比较、双侧 alpha=0.05 的 Bonferroni 临界 |t|（用正态近似）。"""
+    if n_cmp <= 0:
+        return 1.96
+    try:
+        from scipy.stats import norm
+        return float(norm.ppf(1 - 0.025 / n_cmp))
+    except Exception:  # noqa: BLE001
+        # 无 scipy 时的粗近似：1.96 + 0.5*ln(n)
+        return 1.96 + 0.5 * math.log(max(n_cmp, 1))
 
 
 def _f(v, nd: int = 4) -> str:
