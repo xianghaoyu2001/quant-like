@@ -139,3 +139,24 @@
 5. **任何数据层/特征层改动后必须跑一次 dry-run 周期**：这类 bug 的特征是
    "不报错、周期成功、指标悄悄变差"。
 6. **免费数据源是共享资源**：登录是重操作，绝不能放在按实体的循环里。
+
+---
+
+## 六、配置卫生清单（2026-10-24 审计）
+
+扫了 `config.yaml` 全部 188 个叶子键，**12 个未被任何代码引用**。逐一核查后
+**均无正确性问题**，但会误导读者（"配置里写了，以为生效了"）：
+
+| 键 | 实际行为 | 判断 |
+|---|---|---|
+| `ml.min_bars: 100` | 未读；实际用 `technical.py::MIN_BARS = 65`（硬编码） | 无害，但配置写了假的 |
+| `ml.history_min_bars: 800` | **从未实现**；短历史股票不会被挡（RL 池/回放/评估） | 预期功能缺失 |
+| `ml.retrain_weekly` | 未读；周训由 `should_retrain` 的条件判断决定 | 无害 |
+| `ml.lgb_params.n_jobs: 8` | 未读；线程数由 `OMP_NUM_THREADS` 经 OpenMP 控制（已验证生效） | 冗余 |
+| `ml.lgb_params.{cat_smooth,max_cat_threshold,min_data_per_group}` | 未读；LightGBM 用默认值（模型里无类别特征，影响可忽略） | 无害 |
+| `backtest.fill_on: next_open` | 未读；引擎**硬编码**按开盘成交（`engine.py:138`）+ 风控次日开盘 | **行为与语义一致** ✓ |
+| `llm.{analyze_holdings,json_mode,tokens_per_cjk_char}` / `push.include_reasons` | 未读 | 功能未接入 |
+
+**没有发现像 `f_market_cap_log` 那样的真缺陷**——最接近的是
+`history_min_bars`（承诺了一个从未实现的过滤），但它的缺席只是让短历史股票
+进入池子，不影响训练（训练侧有独立且生效的 `train_min_bars`）。
