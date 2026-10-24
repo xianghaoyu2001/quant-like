@@ -218,6 +218,22 @@ def main() -> int:
         store._conn.commit()
         print(f"写入 net_profit_yoy: {len(npy_rows):,} 行")
 
+    # 溯源记录（与 backfill_market_cap 同一约定）：可追溯"这列是哪次回填的"
+    try:
+        import json as _json
+        _rec = {"ts": stamp, "backup": bak.name,
+                "dividend_yield_rows": len(dy_rows),
+                "net_profit_yoy_rows": len(npy_rows),
+                "method_div": "ttm_dividend(announce_date)/close",
+                "method_npy": "em_yjbb 净利润同比(按 report_date 更新)"}
+        store._conn.execute(
+            "INSERT OR REPLACE INTO app_state(k, v) VALUES(?, ?)",
+            ("fundamental_backfill", _json.dumps(_rec, ensure_ascii=False)))
+        store._conn.commit()
+        print("已记录到 app_state['fundamental_backfill']")
+    except Exception as e:  # noqa: BLE001
+        print(f"记录 app_state 失败（不影响数据）: {e}")
+
     for col in ("dividend_yield", "net_profit_yoy"):
         n = store.query_one(
             f"SELECT COUNT(*) n FROM fundamental WHERE {col} IS NOT NULL")["n"]
