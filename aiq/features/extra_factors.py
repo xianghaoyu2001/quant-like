@@ -43,7 +43,7 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED = ("float_ratio", "cap_log_rep")
+SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -77,6 +77,11 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_float_ratio(features, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("float_ratio 计算失败（跳过该因子）: %s", e)
+    if "days_since_list" in names:
+        try:
+            features = _add_days_since_list(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("days_since_list 计算失败（跳过该因子）: %s", e)
     if "cap_log_rep" in names:
         try:
             features = _add_cap_log_rep(features, cfg, store)
@@ -309,4 +314,39 @@ def _add_float_ratio(features: pd.DataFrame, store) -> pd.DataFrame:
         out_key["date"] = out_key["d"]
     out = features.merge(out_key[["symbol", "date", "f_float_ratio"]],
                          on=["symbol", "date"], how="left")
+    return out
+
+def _add_days_since_list(features: pd.DataFrame, store) -> pd.DataFrame:
+    """`f_days_since_list`：距该股票**首个交易日**的天数（IPO/次新股年龄）。
+
+    为什么值得试：A 股次新股的行为与老股显著不同（连板、解禁、次新炒作、
+    估值体系差异），而现有 106 个特征里没有任何"上市年龄"维度。
+    `instrument.list_date` 在表结构里但从未被填充（0/5,533）、也无代码使用，
+    本因子用**已有数据免费推导**，不需要任何新抓取。
+
+    口径：上市日 ≈ MIN(trade_date)（库内首个交易日），天数 = date − 上市日。
+
+    ⚠️ 局限：库的日线起点约 2020-04，2020 年前上市的老股会被截断
+    （天数上限约 2,300 天）。这不影响区分"次新股 vs 老股"（正是想要的信号），
+    但对老股内部排序无意义。补到真实上市日后只改这一处即可。
+    """
+    if features is None or features.empty:
+        return features
+    first = pd.DataFrame(store.query(
+        "SELECT symbol, MIN(trade_date) AS first_date FROM daily_bar "
+        "WHERE data_version='v1' GROUP BY symbol"))
+    if first.empty:
+        return features
+    first["symbol"] = first["symbol"].astype(str).str.zfill(6)
+    first["first_date"] = pd.to_datetime(first["first_date"], errors="coerce")
+    out = features.copy()
+    out["_d"] = pd.to_datetime(out["date"], errors="coerce")
+    out = out.merge(first[["symbol", "first_date"]], on="symbol", how="left")
+    out["f_days_since_list"] = (
+        (out["_d"] - out["first_date"]).dt.days).astype("float32")
+    out = out.drop(columns=["_d", "first_date"])
+    v = out["f_days_since_list"]
+    logger.info("days_since_list: 覆盖 %.1f%%  中位 %.0f 天",
+                float(v.notna().mean()) * 100,
+                float(v.median()) if v.notna().any() else -1)
     return out
