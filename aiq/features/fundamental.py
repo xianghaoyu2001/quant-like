@@ -20,10 +20,9 @@ _FUND_COLS: tuple[tuple[str, str], ...] = (
     ("pe", "pe"), ("pb", "pb"), ("roe", "roe"),
     ("net_profit_yoy", "net_profit_yoy"), ("revenue_yoy", "revenue_yoy"),
     ("dividend_yield", "dividend_yield"),
-    # 2026-10-24：毛利率（东财 yjbb `销售毛利率`）。与 roe 不同源——roe 是
-    # 净利润/净资产（受杠杆影响），毛利率是 (营收-成本)/营收（纯经营效率）。
-    # 数据已在 growth 表（97.7% 覆盖），这里只是接上。已过滤到 [-100, 100]%。
-    ("gross_margin", "gross_margin"),
+    # 2026-10-24：毛利率**已实测否决**（科创净 alpha 配对 Δ=−0.0052、t=−1.55，
+    # 方向为负）。数据保留在 `fundamental.gross_margin`（148,353 行，过滤到
+    # [-100,100]%）以备后续换口径重试，但**不进模型特征**。
 )
 
 
