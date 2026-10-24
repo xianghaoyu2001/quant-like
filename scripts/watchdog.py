@@ -40,13 +40,30 @@ STATE_NAME = "watchdog_state.json"
 ALERT_COOLDOWN_MIN = 90
 
 
+#: 调度器进程命令行匹配（两种启动形式都必须认出来，否则会误报"进程不存在"）：
+#:   - 模块形式：``python -m aiq.cli run``      → "aiq.cli run"
+#:   - 脚本形式：``python ...\aiq\cli.py run``  → "aiq\cli.py run"
+SCHED_PATTERN = r"aiq\.cli run|aiq[\\/]cli\.py run"
+
+
 def _find_scheduler() -> list[str]:
-    """用 CIM 查 aiq.cli run 进程（Windows）。返回 pid 列表。"""
+    r"""用 CIM 查调度器进程（Windows）。返回 pid 列表。
+
+    ⚠️ 2026-10-24 实测误报事故：原实现只匹配 `aiq\.cli run`（``-m aiq.cli run``
+    的模块形式）。但调度器也可能以**脚本路径形式**启动
+    （``python.exe E:\ai-quant\aiq\cli.py run``），此时正则不匹配 →
+    看门狗在调度器**正常运行**的情况下报"调度器进程不存在"并发出告警邮件。
+
+    现在同时接受两种形式：
+      - ``-m aiq.cli run``      → "aiq.cli run"
+      - ``...\aiq\cli.py run`` → "aiq\cli.py run" / "aiq/cli.py run"
+    """
+    pattern = SCHED_PATTERN
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-             "Where-Object { $_.CommandLine -match 'aiq\\.cli run' } | "
+             f"Where-Object {{ $_.CommandLine -match '{pattern}' }} | "
              "ForEach-Object { $_.ProcessId }"],
             capture_output=True, text=True, timeout=30)
         return [ln.strip() for ln in out.stdout.splitlines() if ln.strip().isdigit()]
