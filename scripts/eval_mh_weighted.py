@@ -132,10 +132,12 @@ def main() -> int:
         m, se, n, _ = daily_ic(preds[h], frame, target)
         print(f"  h{h:<3} 单独 IC={m:+.4f} (se {se:.4f})")
 
-    # 按日 rank 标准化后再加权（不同 horizon 的分数尺度不同）
+    # 按日 rank 标准化后再加权（不同 horizon 的分数尺度不同）。
+    # 注意：preds 是**位置数组**，frame.index 可能是非连续标签（concat 拼接），
+    # 所以先用 frame.index 建 Series 再 groupby.transform —— 不能用 p[g.index]。
     rk = pd.DataFrame({
-        h: frame.groupby("date", group_keys=False).apply(
-            lambda g, p=p: _rank_norm(pd.Series(p[g.index], index=g.index)))
+        h: pd.Series(p, index=frame.index)
+             .groupby(frame["date"]).transform(_rank_norm)
         for h, p in preds.items()})
 
     weights = [(0.0, 0.0, 1.0), (0.0, 0.1, 0.9), (0.0, 0.2, 0.8),
