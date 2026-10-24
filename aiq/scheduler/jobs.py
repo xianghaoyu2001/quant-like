@@ -123,7 +123,7 @@ def _close_summary_one(store, cfg: dict, profile: str, label: str) -> None:
                 + f"持仓 {len(s.positions)} 只")
     # P（2026-08-11 统一）：微信失败自动邮件兜底（push_with_fallback 复用 store）
     from aiq.notify.notifier import push_with_fallback
-    push_with_fallback(store, title, text)
+    push_with_fallback(store, title, text, cfg=cfg)
 
 
 def daily_update() -> None:

@@ -436,7 +436,7 @@ def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
         import hashlib as _hashlib
         text_hash = _hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         from aiq.notify.notifier import push_with_fallback
-        _ok = push_with_fallback(store, title, text)
+        _ok = push_with_fallback(store, title, text, cfg=cfg)
         result = type("PushResult", (), {"ok": _ok, "detail": ""})()
         if _ok:
             syms = [r["symbol"] for r in new_signals]

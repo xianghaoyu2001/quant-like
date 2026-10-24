@@ -19,11 +19,23 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def push_with_fallback(store, title: str, text: str) -> bool:
-    """微信推送，失败自动邮件兜底。返回是否至少一个通道成功。
+def push_with_fallback(store, title: str, text: str, cfg: dict | None = None) -> bool:
+    """推送：默认微信优先、失败转邮件；`push.weixin_enabled=false` 时**直接发邮件**。
 
     store: SqliteStore（写 push_log；None 时仅日志不留痕）。
+    cfg:   可选配置。关闭微信的理由（2026-10-24 实测数据）：168 次推送里
+           微信失败 **140 次（84%）**、邮件成功 **133/134（99.3%）**。
+           每次先试微信不仅白等，还会在 push_log 里堆一堆 failed 噪音、
+           让"邮件才是主力通道"这件事变得难以看清。
     """
+    weixin_on = True
+    if cfg is not None:
+        try:
+            weixin_on = bool((cfg.get("push") or {}).get("weixin_enabled", True))
+        except Exception:  # noqa: BLE001
+            weixin_on = True
+    if not weixin_on:
+        logger.info("微信通道已禁用（push.weixin_enabled=false），直接发邮件")
     from aiq.notify.weixin_channel import WeixinChannel
     text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     now_iso = None
@@ -33,16 +45,18 @@ def push_with_fallback(store, title: str, text: str) -> bool:
     except Exception:  # noqa: BLE001
         pass
 
-    try:
-        result = WeixinChannel().push(title, text)
-        if store is not None and now_iso:
-            store.insert_push_log(now_iso, "weixin", title, text_hash,
-                                  "ok" if result.ok else "failed")
-        if result.ok:
-            return True
-    except Exception as e:  # noqa: BLE001
-        result = None
-        logger.warning("微信推送异常（转邮件兜底）: %s", e)
+    result = None
+    if weixin_on:
+        try:
+            result = WeixinChannel().push(title, text)
+            if store is not None and now_iso:
+                store.insert_push_log(now_iso, "weixin", title, text_hash,
+                                      "ok" if result.ok else "failed")
+            if result.ok:
+                return True
+        except Exception as e:  # noqa: BLE001
+            result = None
+            logger.warning("微信推送异常（转邮件兜底）: %s", e)
 
     # 微信失败/异常 → 邮件兜底
     try:
@@ -52,8 +66,11 @@ def push_with_fallback(store, title: str, text: str) -> bool:
             store.insert_push_log(now_iso, "email", title, text_hash,
                                   "ok" if ok else "failed")
         if ok:
-            logger.warning("微信推送失败，已邮件兜底: %s",
-                           getattr(result, "detail", None) or detail)
+            if weixin_on:
+                logger.warning("微信推送失败，已邮件兜底: %s",
+                               getattr(result, "detail", None) or detail)
+            else:
+                logger.info("邮件已发送: %s", detail)
             return True
         logger.warning("微信与邮件兜底均失败: %s / %s",
                        getattr(result, "detail", None) or "异常", detail)

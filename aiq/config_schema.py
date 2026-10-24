@@ -382,6 +382,9 @@ class PushConfig(BaseModel):
     include_reasons: bool = True
     alert_drop_pct: float = 3.0      # 持仓盘中跌幅 ≥ 此值（%）即时告警
     webhook_url: str = ""           # 可选：钉钉/企业微信/Server酱 webhook（双通道）
+    # 2026-10-24：微信通道开关。实测 168 次推送微信失败 140 次（84%）、
+    # 邮件成功 133/134（99.3%），故可关闭微信直接走邮件（省一次白等 + 少堆 failed 噪音）。
+    weixin_enabled: bool = True     # 默认 true 保持旧行为；生产配置已设为 false
 
 
 class ScheduleConfig(BaseModel):
