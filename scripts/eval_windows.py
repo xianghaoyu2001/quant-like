@@ -71,6 +71,9 @@ def main() -> int:
     ap.add_argument("--windows", type=int, default=3)
     ap.add_argument("--k", type=int, default=None)
     ap.add_argument("--panel", default=None)
+    ap.add_argument("--extra-factors", default=None,
+                    help="逗号分隔的 extra_factors 名（如 margin_bal_ratio,margin_net）；"
+                         "评估含后置因子的模型时必须传，否则该模型的列会缺失")
     a = ap.parse_args()
     k = a.k if a.k is not None else (4 if a.track == "star" else 5)
     cand, base = [m.strip() for m in a.models.split(",")][:2]
@@ -83,6 +86,20 @@ def main() -> int:
     frame = joblib.load(panel)["frame"]
     target = "ret_fwd" if "ret_fwd" in frame.columns else [
         c for c in frame.columns if c.startswith("ret_fwd")][0]
+
+    # P（2026-10-24）：**评估面板不含 `extra_factors`**——`eval_ab.py` 的面板构建
+    # 只走 `compute_features`（基础管道），不走 `add_extra_factors`。所以任何
+    # 后置因子（cap_rep / float_ratio / margin_* 等）在面板里都缺失，
+    # 用它预测这类模型会被"缺列→填充值"打折，判定直接失效。
+    # 这里显式补上，让本脚本能公平评估后置因子模型。
+    if a.extra_factors:
+        from aiq.features.extra_factors import add_extra_factors
+        names = [x.strip() for x in a.extra_factors.split(",") if x.strip()]
+        cfg["ml"]["extra_factors"] = names
+        before = set(frame.columns)
+        frame = add_extra_factors(frame, cfg, store)
+        added = sorted(set(frame.columns) - before)
+        print(f"补算后置因子 {names} → 新增 {len(added)} 列: {added}")
 
     preds = {}
     for mv in (cand, base):
