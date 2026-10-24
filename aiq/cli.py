@@ -155,15 +155,32 @@ def cmd_backtest(args) -> int:
 def cmd_paper(_args) -> int:
     from aiq.data.sqlite_store import SqliteStore
     from aiq.paper.account import PaperAccount
+    from aiq.profiles import profile_names
     cfg = load_config()
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
-    paper = PaperAccount(store, cfg)
-    # 仅查看，不写权益历史（mark_to_market 会插入 paper_equity 空行）
-    cash = paper.broker.cash
-    mv = paper.broker.market_value({})   # 无实时价时按成本估值
-    print(f"现金 {cash:,.0f} 市值(按成本) {mv:,.0f} 总资产 {cash + mv:,.0f}")
-    for sym, p in paper.broker.positions.items():
-        print(f"  {sym} {p.qty}股 成本{p.avg_cost:.2f}")
+
+    def _show(profile: str | None) -> None:
+        paper = (PaperAccount(store, cfg, profile=profile) if profile
+                 else PaperAccount(store, cfg))
+        # 仅查看，不写权益历史（mark_to_market 会插入 paper_equity 空行）
+        cash = paper.broker.cash
+        mv = paper.broker.market_value({})   # 无实时价时按成本估值
+        tag = f"[{profile}] " if profile else ""
+        print(f"{tag}现金 {cash:,.0f} 市值(按成本) {mv:,.0f} "
+              f"总资产 {cash + mv:,.0f}")
+        for sym, p in paper.broker.positions.items():
+            print(f"  {sym} {p.qty}股 成本{p.avg_cost:.2f}")
+
+    # P0（2026-10-24）：自 2026-10-22 板块双轨后，旧实现恒用 profile="legacy"
+    # 构造账户 → 读不到任何一轨的真实账本，`aiq paper` 一直显示一个**虚构的**
+    # legacy 账户（base config 的 100 万初始资金、零持仓）。
+    # 现在按轨逐个显示；无 profiles 配置时回退单账户行为。
+    names = list(profile_names(cfg) or [])
+    if not names:
+        _show(None)
+        return 0
+    for pf in names:
+        _show(pf)
     return 0
 
 
