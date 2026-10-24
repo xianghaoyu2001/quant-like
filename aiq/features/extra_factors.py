@@ -43,7 +43,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list")
+SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list",
+             "margin_bal_ratio", "margin_buy_ratio", "margin_net")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -77,6 +78,11 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_float_ratio(features, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("float_ratio 计算失败（跳过该因子）: %s", e)
+    if any(n in names for n in ("margin_bal_ratio", "margin_buy_ratio", "margin_net")):
+        try:
+            features = _add_margin(features, store, names)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("两融因子计算失败（跳过）: %s", e)
     if "days_since_list" in names:
         try:
             features = _add_days_since_list(features, store)
@@ -349,4 +355,73 @@ def _add_days_since_list(features: pd.DataFrame, store) -> pd.DataFrame:
     logger.info("days_since_list: 覆盖 %.1f%%  中位 %.0f 天",
                 float(v.notna().mean()) * 100,
                 float(v.median()) if v.notna().any() else -1)
+    return out
+
+_MARGIN_COLS = {
+    "margin_bal_ratio": ("margin_bal", "market_cap"),
+    "margin_buy_ratio": ("margin_buy", "amount"),
+    "margin_net": ("margin_net", "market_cap"),
+}
+
+
+def _add_margin(features: pd.DataFrame, store, names: tuple[str, ...]) -> pd.DataFrame:
+    """两融因子（杠杆维度，现有 104 个因子里完全没有）。
+
+    ## 三个因子
+
+        f_margin_bal_ratio = 融资余额 / 流通市值     杠杆拥挤度（越高越脆弱）
+        f_margin_buy_ratio = 融资买入额 / 成交额     杠杆资金参与度
+        f_margin_net       = (融资买入−偿还) / 流通市值  杠杆资金净流入
+
+    ## 为什么在 SQL 里算
+
+    `margin_daily` 五年约 400 万行，`daily_valuation.market_cap` 与
+    `daily_bar.amount` 各自也是百万级。若全部读进 pandas 再 merge，内存与
+    耗时都不划算；直接在 SQLite 里 JOIN 成"3 个浮点列 + 键"再 merge 到特征帧。
+
+    ## 已知覆盖局限
+
+    两融只覆盖**两融标的**（约 3,500~3,700 只，随年份变化；2021 年约 2,100 只）。
+    非标的股票该因子为 NaN——树模型会把 NaN 单独分支，不会因此失效。
+    数据起点是库内日线的 1,250 个交易日（约 2021-08），更早为 NaN。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    want = {n: n in names for n in _MARGIN_COLS}
+    if not any(want.values()):
+        return features
+    sql = f"""
+        SELECT m.trade_date AS date, m.symbol,
+               m.margin_bal / NULLIF(v.market_cap, 0)                    AS f_margin_bal_ratio,
+               m.margin_buy / NULLIF(b.amount, 0)                        AS f_margin_buy_ratio,
+               (m.margin_buy - COALESCE(m.margin_repay, 0))
+                   / NULLIF(v.market_cap, 0)                             AS f_margin_net
+          FROM margin_daily m
+          JOIN daily_valuation v
+            ON v.symbol = m.symbol AND v.trade_date = m.trade_date
+          LEFT JOIN daily_bar b
+            ON b.symbol = m.symbol AND b.trade_date = m.trade_date
+         WHERE m.trade_date BETWEEN ? AND ?
+    """
+    try:
+        mg = pd.DataFrame(store.query(sql, (lo, hi)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("两融 JOIN 查询失败: %s", e)
+        return features
+    if mg.empty:
+        logger.info("两融因子：区间 %s~%s 无数据（跳过）", lo, hi)
+        return features
+    # SQL 别名带 f_ 前缀（_MARGIN_COLS 的键不带）——这里统一成输出列名
+    keep = ["date", "symbol"] + [f"f_{c}" for c, w in want.items() if w]
+    mg = mg[[c for c in keep if c in mg.columns]]
+    for c in keep[2:]:
+        mg[c] = pd.to_numeric(mg[c], errors="coerce").astype("float32")
+    out = features.merge(mg, on=["date", "symbol"], how="left")
+    for c in keep[2:]:
+        v = out[c]
+        logger.info("两融因子 %s: 覆盖 %.1f%%  中位 %.4f", c,
+                    float(v.notna().mean()) * 100,
+                    float(v.median()) if v.notna().any() else float("nan"))
     return out
