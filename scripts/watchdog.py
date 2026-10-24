@@ -61,11 +61,15 @@ def _find_scheduler() -> list[str]:
     pattern = SCHED_PATTERN
     try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
              "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
              f"Where-Object {{ $_.CommandLine -match '{pattern}' }} | "
              "ForEach-Object { $_.ProcessId }"],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=30,
+            # 2026-10-24 用户反馈"一直在弹终端"：看门狗每 30 分钟跑一次，
+            # 每次 subprocess 起 powershell 都会闪一个黑框。CREATE_NO_WINDOW
+            # 才是真正的无窗口启动（-WindowStyle Hidden 对控制台程序不够）。
+            creationflags=(0x08000000 if sys.platform == "win32" else 0))
         return [ln.strip() for ln in out.stdout.splitlines() if ln.strip().isdigit()]
     except Exception:  # noqa: BLE001
         return []
