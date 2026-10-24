@@ -230,7 +230,11 @@ def cmd_reset_paper(args) -> int:
     with store.transaction():
         for t in ("paper_trade", "paper_position", "paper_equity", "paper_account"):
             store.execute(f"DELETE FROM {t}")
-        store.execute("DELETE FROM app_state WHERE k='paper_last_settle'")
+        # P0（2026-10-24）：分轨后键名是 `paper_last_settle:<profile>`，
+        # 只删裸键会留下各轨的旧结算日 → 重置后 settle() 因"同一日"直接跳过，
+        # T+1 可卖数量语义变成脏状态。用 LIKE 覆盖全部变体。
+        store.execute("DELETE FROM app_state WHERE k LIKE 'paper_last_settle%'")
+        store.execute("DELETE FROM app_state WHERE k LIKE 'circuit_breaker_date%'")
     print("模拟盘已重置（初始资金 "
           f"{float(cfg['paper']['initial_capital']):,.0f} 元），下个交易日正式启动")
     return 0
