@@ -135,11 +135,15 @@ def main() -> int:
         if len(ic) < 60:
             continue
         ic.index = ic.index.astype(str)
+        # BUGFIX（2026-10-24）：之前用 "2020H1" 去 startswith("2020-04-03") 永远为假
+        # → 所有因子区间数=0。改为把日期映射成半年度标签再 groupby。
+        lab = pd.Series(
+            [d[:4] + ("H1" if int(d[5:7]) <= 6 else "H2") for d in ic.index],
+            index=ic.index)
         per = {}
-        for p in periods:
-            v = ic[[i for i in ic.index if i.startswith(p)]]
+        for p, v in ic.groupby(lab):
             if len(v) >= 20:
-                per[p] = float(v.mean())
+                per[str(p)] = float(v.mean())
         out[f] = per
         print(f"  {f:24s} 全期 IC={ic.mean():+.4f}  区间数={len(per)}", flush=True)
 
