@@ -7,10 +7,19 @@ import numpy as np
 import pandas as pd
 
 # 列名 → 输出特征名（单一清单，features() 与 _pack 复用）
+#
+# P0（2026-10-24）：**移除 market_cap** —— 它与 `_add_valuation` 产出的
+# `f_market_cap_log` **列名撞车**，且是更差的数据源：
+#   · fundamental.market_cap 覆盖 23.1%（且只有 2026 年有值）
+#   · daily_valuation.market_cap 覆盖 84.9%（已是回填后的日频数据）
+# 撞车的结果是 fundamental 版本**覆盖**了估值版本 → 模型里的
+# `f_market_cap_log` 实测覆盖率只剩 **3.6%**（2020-2025 全 NaN），
+# 一个"小市值效应"特征等于废掉。pipeline.py 里 `_add_valuation` 的注释本就写明
+# 它是"fundamental.market_cap 全 NULL 的替代"，所以此处应让位。
 _FUND_COLS: tuple[tuple[str, str], ...] = (
     ("pe", "pe"), ("pb", "pb"), ("roe", "roe"),
     ("net_profit_yoy", "net_profit_yoy"), ("revenue_yoy", "revenue_yoy"),
-    ("dividend_yield", "dividend_yield"), ("market_cap", "market_cap"),
+    ("dividend_yield", "dividend_yield"),
 )
 
 
@@ -32,8 +41,8 @@ def _pack(values: dict) -> dict:
         if not np.isfinite(vf):
             continue
         out[name] = vf
-    if "market_cap" in out and np.isfinite(out["market_cap"]) and out["market_cap"] > 0:
-        out["market_cap_log"] = float(np.log(out["market_cap"]))
+    # NOTE（2026-10-24）：不再派生 market_cap_log —— 见 `_FUND_COLS` 上方说明。
+    # `f_market_cap_log` 的唯一来源是 `_add_valuation`（daily_valuation.market_cap）。
     return out
 
 

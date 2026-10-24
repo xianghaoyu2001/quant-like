@@ -39,7 +39,12 @@ def test_roe_not_masked_by_valuation_row():
     assert out["net_profit_yoy"] == 3.1
     # 估值字段仍取最新一行
     assert out["pe"] == pytest.approx(4.6)
-    assert out["market_cap_log"] == float(np.log(1e11))
+    # P0（2026-10-24）：fundamental **不再**产出 market_cap / market_cap_log——
+    # 它与 `_add_valuation` 的 `f_market_cap_log` 列名撞车且数据源更差
+    # （fundamental.market_cap 仅 23% 覆盖、只有 2026 有值），会把估值版本
+    # （daily_valuation.market_cap，84.9%）覆盖成 96% NaN。此处锁住"不产出"。
+    assert "market_cap" not in out
+    assert "market_cap_log" not in out
 
 
 def test_bulk_asof_matches_live_semantics_and_no_lookahead():
