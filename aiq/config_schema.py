@@ -269,6 +269,30 @@ class RlConfig(BaseModel):
     start_frac: float = 0.5             # 训练环境随机起点比例（评估从 0 确定性回放）
 
 
+class IndustrySelectionConfig(BaseModel):
+    """行业感知选股（名额补位式，T4 2026-10-23）。
+
+    P2-15（2026-10-25 审查）：**默认关闭**。研究侧净 alpha t=1.50 未达采纳线
+    （≥2.5），且生产库 0 条"行业补位"理由 = 部署版从未真正走过这条路径。
+    能力保留，需显式 `enabled: true` 才生效。
+    """
+
+    enabled: bool = False
+    max_per_industry: int = 2
+
+
+class IndustryBetaConfig(BaseModel):
+    """行业贝塔闸门（默认关闭）。
+
+    实测方向相反（行业动量弱 → 后续 alpha 反而更高，Spearman -0.408），
+    仅锁定开关语义，不锁定收益方向。
+    """
+
+    enabled: bool = False
+    action: Literal["skip", "downsize"] = "downsize"
+    min_rel_momentum: float = -0.05
+
+
 class SignalsConfig(BaseModel):
     buy_threshold: float = 0.65
     sell_threshold: float = 0.35
@@ -296,6 +320,12 @@ class SignalsConfig(BaseModel):
     board_pool_normalize: bool = True   # 板块分池归一化（main/300/688；false=全市场单池）
     weak_extreme_drawdown: float = -0.25  # 弱市极端超跌候选过滤（f_ret_20 < 此值 → 剔除）
     max_buys_low_breadth: int = 3       # 低宽度（<50%）每周期最多买入数——平滑建仓
+    # P2-32（2026-10-25 审查）：这两段**生产在用却从未进 schema**——拼错键会静默丢弃，
+    # 类型错则盘中崩而非启动报错。现正式声明（嵌套模型同时做类型校验）。
+    industry_selection: "IndustrySelectionConfig" = Field(
+        default_factory=lambda: IndustrySelectionConfig())
+    industry_beta: "IndustryBetaConfig" = Field(
+        default_factory=lambda: IndustryBetaConfig())
     max_per_industry_topk: int = 2      # P（2026-08-24 行业分散）：TOP-K buy 每行业
                                         # 硬配额——模型行业编码 17% gain 致 TOP5 全挤
                                         # 同一行业，组合波动被单一行业贝塔主导
