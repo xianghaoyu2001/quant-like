@@ -112,7 +112,9 @@ def backfill(store: SqliteStore, symbols: list[str], data_version: str,
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--workers", type=int, default=6)
+    # 见 docs/FETCH_POLICY.md：baostock 官方规则「不能并发连接访问」——
+    # 原默认多并发属潜伏违规（2026-10-25 实测 8 并发 2 分钟内被封禁）。
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--start", default="2023-01-01")
     parser.add_argument("--limit", type=int, default=0, help="只抓前 N 只（调试用）")
     args = parser.parse_args()

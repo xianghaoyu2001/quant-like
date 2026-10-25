@@ -136,7 +136,10 @@ def main() -> int:
     parser.add_argument("--source", choices=("baostock", "baidu"), default="baostock")
     parser.add_argument("--start", default="", help="起始日；空=自动探测缺口起点")
     parser.add_argument("--end", default="", help="结束日；空=库内最新交易日")
-    parser.add_argument("--workers", type=int, default=3,
+    # 见 docs/FETCH_POLICY.md：baostock 官方明文"不能并发连接访问"。
+    # 本脚本原默认 3 并发（ThreadPoolExecutor）属于潜伏违规——实测 8 并发 2 分钟内
+    # 即被封（10-25），3 并发也会累积风险。默认改为 1（串行）。
+    parser.add_argument("--workers", type=int, default=1,
                         help="并发线程（baostock 内部串行化，>1 仅掩盖网络等待）")
     parser.add_argument("--symbols", default="", help="逗号分隔；空=全市场")
     parser.add_argument("--limit", type=int, default=0, help="只处理前 N 只（调试/灰度）")
@@ -228,6 +231,10 @@ def main() -> int:
                 time.sleep(1 + attempt)
         return 0
 
+    if max(1, args.workers) > 1:
+        print(f"⚠️  workers={args.workers} 违反 baostock '不能并发连接' 官方规则"
+              f"（docs/FETCH_POLICY.md）。实测 8 并发 2 分钟内被封禁。建议 --workers 1。",
+              flush=True)
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
         futures = {ex.submit(_one, sym): sym for sym in symbols}
         for fut in as_completed(futures):

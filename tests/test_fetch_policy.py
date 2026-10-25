@@ -61,3 +61,28 @@ def test_fetch_policy_doc_exists():
     t = doc.read_text(encoding="utf-8")
     for kw in ("1.5", "10001011", "workers", "封禁"):
         assert kw in t, f"FETCH_POLICY.md 缺少关键内容: {kw}"
+
+def test_fetch_valuation_defaults_to_single_connection():
+    """fetch_valuation 也走 baostock，必须遵守"不能并发连接"。
+
+    2026-10-25 发现它对 baostock 用了 ThreadPoolExecutor 且默认 3 并发 ——
+    属于潜伏违规（当天 8 并发已被实测封禁 2 分钟）。
+    """
+    s = _src("scripts/fetch_valuation.py")
+    m = re.search(r'"--workers",\s*type=int,\s*default=(\d+)', s)
+    assert m, "fetch_valuation 未找到 --workers 默认值"
+    assert int(m.group(1)) == 1, (
+        f"fetch_valuation --workers 默认值必须为 1（禁并发），现在是 {m.group(1)}")
+
+
+def test_no_script_defaults_to_multiple_baostock_workers():
+    """任何调用 baostock 的脚本都不得把默认并发设成 >1。"""
+    bad = []
+    for f in (ROOT / "scripts").glob("*.py"):
+        t = f.read_text(encoding="utf-8", errors="ignore")
+        if "baostock" not in t:
+            continue
+        for m in re.finditer(r'"--workers",\s*type=int,\s*default=(\d+)', t):
+            if int(m.group(1)) > 1:
+                bad.append(f"{f.name}: workers={m.group(1)}")
+    assert not bad, "以下脚本默认并发了 baostock（违反禁并发规则）：" + "; ".join(bad)

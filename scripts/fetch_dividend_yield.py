@@ -101,7 +101,9 @@ def _fetch_chunk(args: tuple[list[str], list[str]]) -> list[tuple]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--workers", type=int, default=8)
+    # 见 docs/FETCH_POLICY.md：baostock 官方规则「不能并发连接访问」——
+    # 原默认多并发属潜伏违规（2026-10-25 实测 8 并发 2 分钟内被封禁）。
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--years", nargs="*", default=None)
     a = ap.parse_args()
 
