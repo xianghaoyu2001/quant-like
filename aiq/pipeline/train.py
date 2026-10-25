@@ -955,7 +955,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             "regime": regime,
             # P0-5/P0-6：分轨标记（None=普通 A 股轨；写入 model_registry.profile）
             "profile": profile,
-        })
+        }, keep_active=int(cfg.get("ml", {}).get("auto_ensemble_k", 1) or 1))
         trained.append(f"{regime or 'full'}{'@' + profile if profile else ''}")
         logger.info("模型注册: %s（regime=%s profile=%s label_mode=%s，IC_valid=%.3f "
                     "IC_test=%s ICIR_test=%s%s）", v, regime or "全量",

@@ -192,6 +192,13 @@ class MlStage(Stage):
                 ens = _auto
                 logger.info("自动时序集成: regime=%s 取最近 %d 个模型 %s",
                             _rg or "全量", len(ens), ",".join(ens))
+            else:
+                # P1-6（2026-10-25 审查）：旧实现这里**静默**退回单模型——
+                # 于是"注册表退役一修好、集成就悄悄失效"这种组合故障无人察觉。
+                logger.warning(
+                    "自动时序集成成员不足（regime=%s 需要≥2 实得 %d：%s）"
+                    "→ 退回单模型。若刚改过注册表退役逻辑，先查这里。",
+                    _rg or "全量", len(_auto), _auto or "[]")
         if ens:
             paths = []
             kept = []

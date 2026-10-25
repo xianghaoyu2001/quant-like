@@ -785,7 +785,7 @@ class SqliteStore:
         ])
 
     # ---------- 模型注册 ----------
-    def register_model(self, m: dict) -> None:
+    def register_model(self, m: dict, keep_active: int = 1) -> None:
         """注册模型（含分轨 profile 与退役机制）。
 
         P0-5（2026-10-22）：
@@ -801,18 +801,31 @@ class SqliteStore:
         kind = m.get("kind", "lgb")
         regime = m.get("regime")
         # ① 退役同轨道旧模型（只动同 kind+profile+regime，不误伤其它轨道/桶）
+        # P1-6（2026-10-25 审查，已复核·证实）：**不能只留 1 代**。实盘
+        # `ml.auto_ensemble_k`（默认 3）要取"最近 K 个非 retired"做时序集成；
+        # 只留最新 1 代会让集成凑不齐成员并静默退回单模型——当前集成能工作，
+        # 恰恰是因为这套退役 SQL 一直没被真正执行过（库里每轨躺着 3 代 active）。
+        # 现改为保留最近 K 代（含本次新注册者），其余置 retired。
+        _keep = max(1, int(keep_active))
         if has_profile and profile is not None:
-            self.execute(
-                "UPDATE model_registry SET status='retired' "
-                "WHERE kind=? AND regime IS ? AND profile=? AND model_version!=? "
-                "AND (status IS NULL OR status!='retired')",
-                (kind, regime, profile, m["model_version"]))
+            _where, _wargs = ("kind=? AND regime IS ? AND profile=?",
+                              (kind, regime, profile))
         else:
-            self.execute(
-                "UPDATE model_registry SET status='retired' "
-                "WHERE kind=? AND regime IS ? AND profile IS NULL AND model_version!=? "
-                "AND (status IS NULL OR status!='retired')",
-                (kind, regime, m["model_version"]))
+            _where, _wargs = ("kind=? AND regime IS ? AND profile IS NULL",
+                              (kind, regime))
+        _rows = self.query(
+            f"SELECT model_version FROM model_registry WHERE {_where} "
+            "AND model_version!=? AND (status IS NULL OR status!='retired') "
+            "ORDER BY trained_at DESC LIMIT ?",
+            (*_wargs, m["model_version"], _keep - 1))
+        _keep_vers = [r["model_version"] for r in _rows]
+        _sql = (f"UPDATE model_registry SET status='retired' WHERE {_where} "
+                "AND model_version!=? AND (status IS NULL OR status!='retired')")
+        _sql_args: list = [*_wargs, m["model_version"]]
+        if _keep_vers:
+            _sql += " AND model_version NOT IN (" + ",".join("?" * len(_keep_vers)) + ")"
+            _sql_args += _keep_vers
+        self.execute(_sql, tuple(_sql_args))
         # ② 写入（新模型恒为 active；INSERT OR REPLACE 对同版本重注册会重置状态）
         if has_profile:
             sql = ("INSERT OR REPLACE INTO model_registry(model_version, kind, path, "
