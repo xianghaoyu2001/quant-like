@@ -300,10 +300,40 @@ def _holdings_qty_evolve(bt_result, dates: list[str]) -> dict[str, dict[str, int
 
 
 @exclusive("backtest")
+def run_replay_all_profiles(cfg: dict | None = None, start: str | None = None,
+                            end: str | None = None, top_k: int | None = None,
+                            passes: int = 2, store=None) -> dict:
+    """逐轨回放，返回 {profile: BacktestResult}（P1-2②）。
+
+    两轨各有独立的模型时间线、风控参数与仓位档，**不能合并成一次全市场回放**。
+    组合净值由调用方按 star 30% / main 70% 加权。
+    """
+    from aiq.profiles import profile_names
+
+    cfg = cfg or load_config()
+    return {pf: run_replay_backtest(cfg, start=start, end=end, top_k=top_k,
+                                    passes=passes, store=store, profile=pf)
+            for pf in profile_names(cfg)}
+
+
 def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
                         end: str | None = None, top_k: int | None = None,
-                        passes: int = 2, store=None):
-    """全链路回放回测（决策路径 = 实盘）。返回 BacktestResult。"""
+                        passes: int = 2, store=None,
+                        profile: str | None = None):
+    """全链路回放回测（决策路径 = 实盘）。返回 BacktestResult。
+
+    P1-2（2026-10-25 审查，已复核·证实）：**支持按轨回放**。旧实现完全没跟随
+    2026-10-22 双轨改造——模型时间线不分轨（star/main 互相串用）、
+    risk_rules/sizing/top_k 全用基础段（而基础段还停在已被 T4 否决的
+    MA 止损 20 / 移动止盈 0.10 / 时间止损 30）→ 所有基于回放的参数结论
+    都在验证一套生产已废弃的规则。
+    """
+    _boards: list[str] | None = None
+    if profile:
+        from aiq.profiles import profile_spec
+
+        _boards = [str(b) for b in (profile_spec(cfg or load_config(), profile)
+                                    .get("boards") or [])] or None
     from aiq.backtest.engine import run_backtest as bt_engine
     
     
@@ -313,6 +343,10 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     from aiq.pipeline.progress import write_progress as _wp
 
     cfg = cfg or load_config()
+    if profile:
+        from aiq.profiles import profile_cfg
+
+        cfg = profile_cfg(cfg, profile)      # 本轨合并后的 signals/risk_rules/ml
     store = store or SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = registry.current_data_version()
     end = end or tz_now().strftime("%Y-%m-%d")
@@ -327,14 +361,16 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     # 原 replay 复制段缺 benchmark 注入（000300 不在 instrument 表 → 指数相对收益
     # 列缺失 → 预测 KeyError，audit HIGH bug 在回放路径的残留）且重复查情绪两次。
     from aiq.pipeline.bt_data import prepare_bt_data
-    prep = prepare_bt_data(store, cfg, start, end, dv, tag="replay", prog=prog)
+    prep = prepare_bt_data(store, cfg, start, end, dv, tag="replay", prog=prog,
+                           boards=_boards)
     bars_by_symbol = prep["bars_by_symbol"]
     features, index_bars = prep["features"], prep["index_bars"]
 
     # P0-1 walk-forward 模型回放
     # P0-5（2026-10-22）：回放必须看见**历史各代模型**（含已被新模型退役的旧代），
     # 否则时间线只剩最新一代 → 用最新模型回放全历史 = 前视偏差。
-    models = store.models_timeline("lgb", include_retired=True)
+    # P1-2：按轨取模型时间线（不分轨会让两轨模型互相串用）
+    models = store.models_timeline("lgb", include_retired=True, profile=profile)
     if not models:
         raise RuntimeError("无可用模型，请先训练")
     features, timeline = predict_walk_forward(

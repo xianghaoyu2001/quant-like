@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 
 
 def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
-                    tag: str, prog=None, include_benchmark: bool = True) -> dict:
+                    tag: str, prog=None, include_benchmark: bool = True,
+                    boards: list[str] | None = None) -> dict:
     """加载行情/基本面/指数并生成特征（预热 200 天，特征 MIN_BARS=65）。
 
     include_benchmark=True 时把 cfg.backtest.benchmark（默认 000300）注入 bars
@@ -31,6 +32,13 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     """
     warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
+    if boards:
+        # P1-2（2026-10-25 审查）：分轨回放只加载本轨板块——否则 main 轨回放会给
+        # 科创板标的打分（旧实现恒用全市场），还白载 4,000 只数据浪费内存。
+        _pref = tuple(str(b) for b in boards)
+        symbols = [x for x in symbols if str(x)[:3] in _pref]
+        if not symbols:
+            raise RuntimeError(f"板块过滤后无标的（boards={list(boards)}）")
     if include_benchmark:
         bench = str(cfg.get("backtest", {}).get("benchmark", "000300"))
         # 000300 固定加入：回测基准与 regime 分段依赖（原基准 000688 是撞码个股）
@@ -74,6 +82,40 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     from aiq.features.pipeline import build_industry_momentum
     _ind_map = load_industry_map(store)
     ind_mom = build_industry_momentum(bars_by_symbol, _ind_map)
+    # P1-3（2026-10-25 审查，已复核·证实）：**必须接 industry_state**。
+    # 旧实现只传了 industry_momentum，没传 industry_state → f_ind_flow_5/20、
+    # f_ind_newhigh_60、f_ind_rsi14、f_ind_pb_pct、f_cu_mom_20/60 这 7 个
+    # **在役特征**在全部回测/回放/扫描中恒为 NaN，被 predict 用训练均值填充 →
+    # 回测口径 ≠ 实盘口径（实盘与训练早已接线）。接线块照抄 train.py:451-472。
+    # 注意：三个长表都带时间窗，避免重蹈 P1-11 的全量加载 OOM。
+    from aiq.features.pipeline import build_industry_state
+    _st_start = (pd.Timestamp(warmup_start)
+                 - pd.Timedelta(days=365 * 3)).strftime("%Y-%m-%d")
+    try:
+        _ff = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily "
+            "WHERE trade_date>=? AND trade_date<=?", (_st_start, end)))
+    except Exception as _e:  # noqa: BLE001
+        log.warning("资金流长表加载失败（flow 特征全 NaN）: %s", _e)
+        _ff = None
+    try:
+        _pv = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
+            "WHERE pb_mrq IS NOT NULL AND trade_date>=? AND trade_date<=?",
+            (_st_start, end)))
+    except Exception as _e:  # noqa: BLE001
+        log.warning("估值长表加载失败（pb 分位特征全 NaN）: %s", _e)
+        _pv = None
+    try:
+        _cu = pd.DataFrame(store.query(
+            "SELECT trade_date, symbol, close FROM commodity_daily "
+            "WHERE trade_date<=?", (end,)))
+    except Exception as _e:  # noqa: BLE001
+        log.warning("商品期货表加载失败（铜动量特征全 NaN）: %s", _e)
+        _cu = None
+    ind_state = build_industry_state(bars_by_symbol, _ind_map, _ff, _pv, _cu)
+    log.info("回测行业状态字典: %d 个交易日", len(ind_state))
+
     features = compute_features_bulk(bars_by_symbol, fund_by_symbol, tag,
                                      index_bars=index_bars,
                                      industry_map=_ind_map,
@@ -81,6 +123,7 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
                                      market_state_by_date=market_state,
                                        valuation_by_symbol=valuation_by_symbol,
                                      industry_momentum_by_date=ind_mom,
+                                     industry_state_by_date=ind_state,
                                        include_legacy_cs=True)
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")
