@@ -1,0 +1,100 @@
+# 模型部署脚本：把训练机产出的模型 + 注册表行带回本地生产库
+"""从训练机把模型部署到本地便携版。
+
+## 为什么要专门脚本
+
+模型是**两处状态**：`data/models/*.joblib`（工件）+ `model_registry` 表（元数据）。
+只拷 joblib 不带注册表行 → 推理侧 `latest_model` 看不到它；
+只插注册表行不拷工件 → `resolve_model_path` 找不到文件。
+
+## 用法（在**本地**跑）
+
+    python scripts/deploy_models.py --from-host fox-c03
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
+SCP = r"C:\Windows\System32\OpenSSH\scp.exe"
+
+
+def run(cmd: list[str]) -> str:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} 失败: {r.stderr[:400]}")
+    return r.stdout
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--from-host", default="fox-c03")
+    ap.add_argument("--remote-root", default="/home/xianghaoyu/aiq-data")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv[1:])
+
+    from aiq.config import load_config
+    from aiq.data.sqlite_store import SqliteStore
+
+    cfg = load_config()
+    data = Path(cfg["paths"]["data_dir"])
+    models_dir = data / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    store = SqliteStore(data / cfg["paths"]["db_file"])
+
+    # 1) 取远端注册表里两轨最新的 active 模型
+    sql = ("SELECT model_version, kind, path, trained_at, params_json, metrics_json, "
+           "train_end_date, regime, profile, status FROM model_registry "
+           "WHERE kind='lgb' AND profile IS NOT NULL AND regime IS NULL "
+           "AND (status IS NULL OR status!='retired') "
+           "ORDER BY trained_at DESC")
+    out = run([SSH, "-o", "BatchMode=yes", a.from_host,
+               f"python3 -c \"import sqlite3,json;c=sqlite3.connect('{a.remote_root}/aiq.db');"
+               f"c.row_factory=sqlite3.Row;"
+               f"rows=[dict(r) for r in c.execute(\\\"{sql}\\\")];"
+               f"print(json.dumps(rows,ensure_ascii=False))\""
+               ])
+    rows = json.loads(out)
+    print(f"远端 active 模型 {len(rows)} 个：")
+    for r in rows:
+        print(f"  {r['profile']:5s} {r['model_version']:34s} {r['trained_at'][:19]}")
+
+    if a.dry_run:
+        print("[dry-run] 不落地")
+        return 0
+
+    # 2) 拷工件（远端 models/<file>.joblib）
+    for r in rows:
+        fname = Path(str(r["path"])).name
+        remote = f"{a.remote_root}/models/{fname}"
+        local = models_dir / fname
+        if local.exists():
+            print(f"  工件已存在，跳过: {fname}")
+        else:
+            run([SCP, "-q", f"{a.from_host}:{remote}", str(local)])
+            print(f"  工件已下载: {fname}")
+        r["path"] = f"models/{fname}"
+
+    # 3) 写注册表（INSERT OR REPLACE；列缺失的旧库自动降级）
+    cols = [c["name"] for c in store.query("PRAGMA table_info(model_registry)")]
+    n = 0
+    for r in rows:
+        use = {k: v for k, v in r.items() if k in cols}
+        ph = ",".join("?" * len(use))
+        store.execute(
+            f"INSERT OR REPLACE INTO model_registry ({','.join(use)}) VALUES ({ph})",
+            tuple(use.values()))
+        n += 1
+    print(f"\n注册表写入 {n} 行。下一步：确认 paths.data_version 与训练一致后重启调度器。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

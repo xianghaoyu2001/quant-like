@@ -457,9 +457,14 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         logger.warning("资金流长表加载失败（flow 特征全 NaN）: %s", _e)
         _ff = None
     try:
+        # 2026-10-25：**必须按 data_version 过滤**。切 v2 时把 daily_valuation
+        # 从 v1 复制到 v2（两张表内容与复权基准无关），此后同一 (trade_date,
+        # symbol) 会有 v1/v2 两条 → build_industry_state 的 pivot 直接报
+        # "Index contains duplicate entries, cannot reshape"（实测训练崩溃）。
         _pv = pd.DataFrame(store.query(
             "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
-            "WHERE pb_mrq IS NOT NULL"))
+            "WHERE pb_mrq IS NOT NULL AND data_version=?",
+            (registry.current_data_version(),)))
     except Exception as _e:  # noqa: BLE001
         logger.warning("估值长表加载失败（pb 分位特征全 NaN）: %s", _e)
         _pv = None

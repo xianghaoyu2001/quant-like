@@ -101,8 +101,9 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     try:
         _pv = pd.DataFrame(store.query(
             "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
-            "WHERE pb_mrq IS NOT NULL AND trade_date>=? AND trade_date<=?",
-            (_st_start, end)))
+            "WHERE pb_mrq IS NOT NULL AND trade_date>=? AND trade_date<=? "
+            "AND data_version=?",          # ← 双版本共存必须过滤（否则 pivot 重复键崩）
+            (_st_start, end, dv)))
     except Exception as _e:  # noqa: BLE001
         log.warning("估值长表加载失败（pb 分位特征全 NaN）: %s", _e)
         _pv = None
