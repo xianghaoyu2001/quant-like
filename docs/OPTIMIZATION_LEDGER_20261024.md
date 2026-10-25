@@ -204,3 +204,39 @@
 > **抓取与重计算必须分离**：抓取是网络受限（单并发慢慢来、断点续跑、过夜跑完），
 > 特征重算与训练是 CPU 受限（放服务器多核并行）。把两者塞进同一个任务，
 > 就等于用 CPU 的思维去做网络的活——两头都做不好。
+
+---
+
+## 审查方案（优化方案_20261025.md）修复台账 — 2026-10-25
+
+**17 项全部代码级修复完成**（P0×5 + P1×12），逐项附复核状态与验证方式。
+
+| 编号 | 问题 | 修复 | 复核状态 |
+|---|---|---|---|
+| **P0-1** | v1 日线三重损伤（287 行错价 / 19.4 万行未复权积压 / 源切换假收益最大 −32.2%） | 独立复现：近 90 天 **756 行制度上不可能的日收益，80.8% 在源切换处**；确认 002371 于 09-10 close=3.1（正确值 638.64）。改为**整序列统一单源**：v2 影子重建（baostock_qfq） | 重建中 2,907/5,202 |
+| **P0-2** | 缓存不感知轮转改写 → 训练读旧价、推理用新价 | `incremental` 写 `bars_rotate_window_start`；`compute_features_cached` 在轮转晚于缓存 mtime 时丢弃窗口内行重算 | 4 测试 |
+| **P0-3** | 新闻/利空防线随 LLM 停摆静默失效 26 天 | **双重失效**：① news.py 在 llm.enabled 检查后 return（连抓取一起跳过）② decision.py 关键词硬过滤**整段嵌在 `if _bad_news:`**（只由情绪分产生）→ 两处都解耦 | 2 回归锁 |
+| **P0-4** | 分轨 T+1 失效（当日买 30 分钟后可卖） | `_load_last_settle` 读裸键、`settle()` 写带轨键 → 改读 `_state_key(...)` | 2 回归锁 |
+| **P0-5** | 面板监听 0.0.0.0 无鉴权可写生产库 | `launcher.py` 加 `--server.address 127.0.0.1`；实测重建后面板监听 `127.0.0.1` | 实测 netstat |
+| **P1-1** | 面板打包版缺 pyarrow/requests/lightgbm、`panel/aiq.exe` 路径不存在 | spec 取消排除 pyarrow + 补 requests/lightgbm 二进制收集；`AIQ_BIN` + `aiq_command()` 单一实现；`verify_frozen_build.py` 构建断言 | 断言 PASS、根路径 200 |
+| **P1-2** | 回放/回测未跟随双轨 | 基础 risk_rules 与两轨取齐（MA 20→0、trailing 0.10→0.20、time 30→20，两份配置同步）；`run_replay_backtest(profile=)` + 板块过滤 + `models_timeline(profile)`；新增 `run_replay_all_profiles` | 契约测试 |
+| **P1-3** | 回测缺 industry_state，7 个在役特征恒 NaN | bt_data 接入 `build_industry_state`（三个长表均带时间窗） | 编译 + 全量测试 |
+| **P1-4** | eval_ab 对 star 用错标签口径 | 取 `profile_cfg` 合并值 + 口径进面板指纹 + 删旧面板缓存 | 契约式断言 |
+| **P1-5** | requirements lightgbm 4.3.0 vs 实际 4.7.0 | 钉 4.7.0（服务器实测也是 4.7.0） | — |
+| **P1-6** | 注册表每轨 3 代 active；退役与集成矛盾 | 退役改为**保留最近 K 代**（K=`auto_ensemble_k`）；生产库已修正为每桶 3 代；集成成员不足时不再静默 | 3 测试 + 生产库核对 |
+| **P1-7** | 锁判活把僵尸当存活 | 补 `GetExitCodeProcess` == STILL_ACTIVE | 编译 |
+| **P1-8** | retrain 在调度器进程内跑完整训练，撞 Guard2 2560MB 击杀线 | 子进程化（`_spawn_cli_subprocess('train','--profile',...)`）；cli 加 `--profile/--boards` | 编译 |
+| **P1-9** | LLM 402 无熔断（3202 次全失败静默 26 天） | `probe()` 1-token 探活，401/402/403 立即熔断本轮 + 整批全失败告警 | 编译 |
+| **P1-10** | 东财恢复通道调用未定义函数 | 恢复 `_norm_em_spot/bars/news`（按 akshare 中文列名 + 标准 schema 重建） | 4 测试 |
+| **P1-11** | 回测数据准备全量加载 666 万行估值（OOM 直接原因） | 估值加载加窗口（预热−3 年）+ 基本面改批量接口 | 编译 |
+| **P1-12** | 配置真相不在 git | 便携版 12 个漂移键回合 repo（含 dedup 5 列、star 市场中性、industry_selection、weixin_enabled、**cat_\* 三个活键**）；便携版补显式 `drop_features`/`tree_count_selection`；新增 `test_config_contract.py` 漂移即红灯 | 契约测试 2 项 |
+
+### 本轮我自己的新发现（不在审查方案里）
+
+1. **`f_pe_ttm` / `f_pb_mrq` 是半死特征**：两者都在役模型里，但 `daily_valuation` 逐年覆盖仅 **25%~58%**（market_cap 73~92%）——与当初 `f_market_cap_log` 同类缺陷。而 baostock 的 K 线接口**同一次请求就带 peTTM/pbMRQ/psTTM/turn**，`baostock_client.fetch_valuation` 早已实现却**零调用**（估值一直走 akshare）。修法：跑 `scripts/fetch_valuation.py --source baostock --start 2021-07-01`。
+2. **四个脚本默认并发 baostock**（`fetch_valuation` 3 / `fetch_daily_baostock` 6 / `fetch_dividend_yield` 8 / `fetch_profit_growth` 6），全部违反官方"不能并发连接"。已全部改为 1，并加**全局扫描测试**（任何含 baostock 的脚本默认并发 >1 即红灯）。
+3. **`f_ps_ttm` 是死数据但不入模**（ps_ttm 仅 3.1% 非空，模型 cols 里没有它）——无害，但应清理。
+
+### 方法论教训（第 18 条）
+
+**"配置审计用 grep 字面量"会漏掉经 `**dict` splat 的键**。我的"12 个死键"清单里 `cat_smooth/max_cat_threshold/min_data_per_group` 三个是活的——若按那份清单清理会回退 **+6.3% IC**。审查方用同样的仓库得出正确结论，说明问题在我的方法而非仓库。
