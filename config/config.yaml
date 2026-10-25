@@ -281,7 +281,7 @@ profiles:
       # 且 eval_ab 未合并 profile → star 轨所有 A/B 结论曾测在错误的行业中性目标上
       # （P1-4 已修）。
       label_industry_neutral: false
-      fixed_n_estimators: 200   # 2026-10-26 修正：100 棵严重欠拟合（单调性 0.115 vs 158 棵的 0.733），改 200
+      fixed_n_estimators: 158   # 科创窄甜点（2026-10-26 实测）：158→单调性0.733；100→0.115；200→0.055（顶端反转）
   main:
     enabled: true
     label: 普通A股
