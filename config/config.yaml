@@ -26,6 +26,13 @@ ml:
   label_threshold: 0.03             # 阈值注释随行保留
   fit_labels: binary_median         # M6b：二分类拟合+概率打分，全量实验逐日IC 0.0881 vs 回归 0.0693
   drop_features: []                           # 迭代3（2026-08-25 凌晨）：实验证实去行业编码致主模型早停 3-6 棵无区分度——恢复编码作贝塔锚，行业覆盖由状态特征+配额层保障
+  # P1-12（2026-10-25 审查，漂移已复核·证实）：以下三个键此前**只存在于未版本化的
+  # 便携版配置**，而当前 active 模型 n_features=102/104 用的正是这版口径——
+  # 在源码树或服务器重训会静默得到旧口径模型且无任何报警。现回合入 git。
+  drop_features_extra: ["f_is_688", "f_is_300", "f_gap_1", "f_vol_skew", "f_limit_streak"]
+                                       # dedup 5 列（主板逐日配对 t=+9.38，已采纳）
+  extra_factors: []                    # 缓存后置因子（两融等实验因子，全部否决→空）
+  horizons: [20]                       # 多周期标签；加权集成实验失败（最佳 t=+0.28）→ 单周期
   train_min_bars: 1200
   train_years: 5
   retrain_weekly: true
@@ -39,7 +46,8 @@ ml:
   min_bars: 100                     # 特征计算最少日线数
   history_min_bars: 800             # 长历史门槛（RL 池/回放/评估统一）
   feature_workers: 0                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
-  cv_folds: 4                       # walk-forward 折数
+  cv_folds: 4                       # walk-forward 折数（便携版为 2：训练机内存差异，
+                                    # 见 tests/test_config_contract.py 的允许差异清单）
   tree_count_selection: walk_forward_median  # 用各折稳健树数中位数回灌，避免终端窗口过拟合
   n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
   sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
@@ -69,6 +77,13 @@ ml:
     early_stopping_rounds: 300
     n_jobs: 8
     seed: 42
+    # P2-34（2026-10-25 审查）：这三个是**活键**——train.py 把它们整体
+    # `dict(cfg["ml"]["lgb_params"])` 后 `**lgb_params` splat 进 LightGBM 构造器。
+    # 我此前的"12 个死键"审计用 grep 字面量，看不见 splat，误判为死键；
+    # 若按那份清单清理会回退 +6.3% IC。现补入 git 以免再次误删。
+    cat_smooth: 100
+    max_cat_threshold: 8
+    min_data_per_group: 200
 
 llm:
   # P（2026-10-22）：DeepSeek 账户欠费（HTTP 402 Insufficient Balance）自 09-28
@@ -169,6 +184,9 @@ push:
   include_reasons: true
   alert_drop_pct: 3.0               # 持仓盘中跌幅 ≥ 此值（%）即时告警
   webhook_url: ""                   # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
+  # 2026-10-25：实测 168 次推送微信失败 140 次(84%)、邮件 133/134 成功(99.3%)
+  # → 关闭微信直接发邮件，不再白等也不往 push_log 堆 failed 噪音。
+  weixin_enabled: false
 
 schedule:
   timezone: Asia/Shanghai
@@ -232,6 +250,9 @@ profiles:
       board_pool_normalize: false
       max_star_frac: 0             # 双轨后该参数语义消失
       max_drop: 2
+      industry_selection:              # P1-12：只存在于便携版的配额层
+        enabled: true
+        max_per_industry: 2
       regime:
         neutral: {position_frac: 0.25}
         bull: {position_frac: 0.30, max_positions: 3}
@@ -253,6 +274,10 @@ profiles:
       # 科创轨只有 1 只有色成分股 → f_cu_mom_20/60 在轨内等于单股哑变量
       # （≈945 行 / 30 万行），无截面信息且易过拟合；主板 109 只有色成分股保留。
       drop_features: ["f_cu_mom_20", "f_cu_mom_60"]
+      # P1-12：科创轨用**市场中性**标签（行业内样本太少）。此键此前只在便携版，
+      # 且 eval_ab 未合并 profile → star 轨所有 A/B 结论曾测在错误的行业中性目标上
+      # （P1-4 已修）。
+      label_industry_neutral: false
   main:
     enabled: true
     label: 普通A股
@@ -267,6 +292,9 @@ profiles:
       board_pool_normalize: false
       max_star_frac: 0
       max_drop: 2
+      industry_selection:              # P1-12：只存在于便携版的配额层
+        enabled: true
+        max_per_industry: 2
       regime:
         neutral: {position_frac: 0.12}
         bull: {position_frac: 0.15, max_positions: 6}

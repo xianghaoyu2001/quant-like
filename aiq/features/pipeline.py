@@ -980,6 +980,44 @@ def _incr_worker_payload(payload: dict) -> list[dict]:
     return out
 
 
+def _rotation_cutoff_after(cache_path) -> str | None:
+    """P0-2：返回特征缓存需要回算的起始日期（None 表示无需回算）。
+
+    日线前复权轮转在**同一 data_version 下原地改写**最近 N 个自然日的 close。
+    若轮转发生时间晚于缓存文件 mtime，则缓存里落在轮转窗口内的行是用改写前的
+    旧价算的，必须丢弃重算。窗口起点由 incremental.rotate_daily_bars_qfq 写入
+    `app_state['bars_rotate_window_start']`。
+    """
+    try:
+        from pathlib import Path as _P
+
+        cp = _P(cache_path)
+        if not cp.exists():
+            return None
+        cache_mtime = cp.stat().st_mtime
+        from aiq.config import load_config
+        from aiq.data.sqlite_store import SqliteStore
+
+        cfg = load_config()
+        store = SqliteStore(_P(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+        at = store.query_one("SELECT v FROM app_state WHERE k='bars_rotate_at'")
+        ws = store.query_one(
+            "SELECT v FROM app_state WHERE k='bars_rotate_window_start'")
+        if not at or not at.get("v"):
+            return None
+        raw_ts = str(at["v"]).split("|")[0]
+        ts = pd.Timestamp(raw_ts)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("Asia/Shanghai").tz_localize(None)
+        if float(ts.timestamp()) <= float(cache_mtime):
+            return None          # 轮转早于缓存写盘 → 缓存已是新价
+        if not ws or not ws.get("v"):
+            return None
+        return str(ws["v"])[:10]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             fund_by_symbol: dict[str, pd.DataFrame],
                             cache_path: "Path",
@@ -1022,6 +1060,15 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
 
     last_by_symbol: dict[str, str] = {}
     if raw is not None and not raw.empty:
+        # P0-2（2026-10-25 审查，已复核·证实）：轮转原地改写最近 N 天的 close，
+        # 而缓存只按 symbol 最大日期增量。轮转晚于缓存写盘时，窗口内的缓存行
+        # 是用旧价算出来的 → 必须丢弃重算，否则训练特征与库内真实价格不一致。
+        _cut = _rotation_cutoff_after(cache_path)
+        if _cut:
+            _n0 = len(raw)
+            raw = raw[raw["date"].astype(str) < str(_cut)]
+            logger.info("特征缓存：轮转改写覆盖 %s 起，丢弃 %d 行后回算"
+                        "（剩余 %d 行）", _cut, _n0 - len(raw), len(raw))
         try:
             last_by_symbol = raw.groupby("symbol")["date"].max().astype(str).to_dict()
         except Exception:  # noqa: BLE001

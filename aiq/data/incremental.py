@@ -396,6 +396,14 @@ def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
                   (str((idx + 1) % parts),))
     store.execute("INSERT OR REPLACE INTO app_state(k, v) VALUES('bars_rotate_at', ?)",
                   (f"{tz_now().isoformat()}|part={idx}|rows={stats['rows']}|src={source}",))
+    # P0-2（2026-10-25 审查，已复核·证实）：轮转是**同一 data_version 下原地改写**
+    # 最近 N 天 close，而特征缓存只按 symbol 最大日期增量 → 被改写日期的缓存特征
+    # 永久停在旧价，训练（读缓存）与实盘（每次全量重算）对同一 (symbol,date) 给出
+    # 不同值，且污染恰是时间衰减权重最高的最近行。这里记下窗口起点，供
+    # compute_features_cached 判断该丢弃哪些缓存行。
+    store.execute(
+        "INSERT OR REPLACE INTO app_state(k, v) "
+        "VALUES('bars_rotate_window_start', ?)", (str(start)[:10],))
     logger.info("日线前复权轮转完成：第 %d/%d 批 %d 只（跳过北交所 %d 只），写入 %d 行，"
                 "失败 %d 只（窗口 %s~%s，source=%s）",
                 idx + 1, parts, len(batch), stats["skipped_unsupported"],
