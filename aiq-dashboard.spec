@@ -1,6 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import copy_metadata
+
+# P1-1：lightgbm 的 lib_lightgbm.dll 不会因 hiddenimports 自动收进来，
+# 必须显式 collect_dynamic_libs，否则面板里任何模型推理都 ImportError。
+_binaries = collect_dynamic_libs("lightgbm")
 
 datas = [('E:\\ai-quant\\dashboard\\app.py', 'dashboard'), ('E:\\ai-quant\\aiq', 'aiq')]
 datas += collect_data_files('streamlit')
@@ -12,13 +17,16 @@ datas += copy_metadata('numpy')
 a = Analysis(
     ['dashboard\\launcher.py'],
     pathex=[],
-    binaries=[],
+    binaries=_binaries,
     datas=datas,
-    hiddenimports=['pymysql'],
+    hiddenimports=['pymysql', 'pyarrow', 'requests', 'yaml', 'psutil', 'lightgbm'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'matplotlib', 'IPython', 'pytest', 'PyQt5', 'torch', 'tensorflow', 'jupyter', 'notebook', 'sphinx', 'catboost', 'ray', 'xgboost', 'plotly', 'pydeck', 'sympy', 'pyarrow'],
+    excludes=['tkinter', 'matplotlib', 'IPython', 'pytest', 'PyQt5', 'torch', 'tensorflow', 'jupyter', 'notebook', 'sphinx', 'catboost', 'ray', 'xgboost', 'plotly', 'pydeck', 'sympy'],          # P1-1（2026-10-25 审查，已复核·证实）：不能排除 pyarrow ——
+                    # streamlit 1.60 的 st.dataframe/st.line_chart 的 arrow 序列化
+                    # 是裸 import，无回退；实测打包版 _internal 无 pyarrow 目录，
+                    # 面板所有表格会在运行时抛错（源码模式有 pyarrow 所以看不出来）。
     noarchive=False,
     optimize=0,
 )

@@ -35,15 +35,37 @@ def _ensure_login() -> None:
         if _logged_in:
             return
         from aiq.data.rate_guard import DataProviderBanned, guarded_login
-        try:
-            ok = guarded_login(min_interval_s=2.0, max_logins=2)
-        except DataProviderBanned:
-            raise
-        if not ok:
-            raise RuntimeError(
-                "baostock 登录次数超限（本进程已登录 2 次）——"
-                "调用方疑似把 login 放进按实体的循环里，这正是 10-24 IP 被封的成因")
-        _logged_in = True
+
+        # 会话被服务端断开（Broken pipe / 10002007）时**必须能重连**——否则
+        # 一次网络抖动会让整批任务全灭（2026-10-25 服务器实测：8 并发被断连后
+        # 护栏拒绝重登，5,202 只全部失败）。重试间隔递增，仍受最小间隔与封禁码约束。
+        import time as _time
+
+        last = ""
+        for attempt in range(3):
+            try:
+                ok = guarded_login(min_interval_s=2.0 + 2.0 * attempt)
+            except DataProviderBanned:
+                raise
+            if ok:
+                _logged_in = True
+                return
+            last = "登录次数超限"
+            _time.sleep(2.0 * (attempt + 1))
+        raise RuntimeError(
+            f"baostock 登录失败（已重试 3 次）：{last}。若确为按实体循环登录，"
+            "这正是在 10-24 把本机 IP 送进黑名单的成因——先修调用方，别加次数")
+
+
+def reset_login() -> None:
+    """标记"当前会话已失效"，下次 `_ensure_login` 会重新登录。
+
+    调用时机：查询返回网络类错误码（如 10002007 网络接收错误）或抛 Broken pipe。
+    不这样做的话 `_logged_in` 恒为 True，断连后每个标的都会持续失败而不再重连。
+    """
+    global _logged_in
+    with _lock:
+        _logged_in = False
 
 
 def _bs_code(symbol: str) -> str:

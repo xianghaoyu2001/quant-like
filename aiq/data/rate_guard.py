@@ -45,12 +45,17 @@ class DataProviderBanned(RuntimeError):
     """数据源已把本机拉黑——必须停止任务，不要再重试。"""
 
 
-def guarded_login(min_interval_s: float = 2.0, max_logins: int = 2) -> bool:
+def guarded_login(min_interval_s: float = 2.0, max_logins: int = 12) -> bool:
     """带频率与次数限制的 baostock 登录。
 
     被拉黑时抛 `DataProviderBanned`（**不要捕获后继续重试**）。
-    超过 `max_logins` 时返回 False 并记 warning——这通常意味着调用方
-    把登录放进了循环，属于设计缺陷。
+    超过 `max_logins` 时返回 False 并记 warning——调用方通常把登录放进了循环。
+
+    2026-10-25 修：默认上限 2 → 12。原值把"长批量任务里会话被服务端断开后
+    正常重连"也判成了循环 bug——实测服务器上 8 个并发 worker 被 baostock 断连
+    （Broken pipe / 10002007）后，护栏直接拒绝重登，把可恢复的网络抖动放大成
+    整批 5,202 只全部失败。真循环 bug 的表现是**每次取数都重登**（数千次），
+    12 次仍能拦住；同时保留"封禁码立即抛错"这一最关键的刹车。
     """
     import baostock as bs
 

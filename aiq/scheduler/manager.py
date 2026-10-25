@@ -9,11 +9,32 @@ from pathlib import Path
 
 
 def aiq_command() -> list[str]:
-    """调度器可执行命令：便携版 exe 优先，否则用当前 python -m aiq.cli。"""
+    """aiq 可执行命令（**唯一实现**，面板/调度器/守护共用）。
+
+    优先级：AIQ_BIN 环境变量 > 同目录/上级目录 aiq.exe > 当前解释器 `-m aiq.cli`。
+
+    P1-1（2026-10-25 审查，已复核·证实）：旧实现的最后一级回退
+    `[sys.executable, "-m", "aiq.cli"]` 在**面板进程内是错的**——冻结版
+    sys.executable 是 aiq-dashboard.exe，而 launcher.py 会无条件改写 sys.argv，
+    于是面板上的"启动调度器"实际又拉起了一个面板进程（列表/按钮假成功）。
+    另外面板 exe 在 panel/ 子目录、aiq.exe 在上一级，只查 `parent` 必然落空。
+    """
+    import os
+
+    env_bin = os.environ.get("AIQ_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.exists():
+            return [str(cand)]
+        logger.warning("AIQ_BIN=%s 不存在，回退自动探测", env_bin)
     if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).parent / "aiq.exe"
-        if exe.exists():
-            return [str(exe)]
+        here = Path(sys.executable).parent
+        for cand in (here / "aiq.exe", here.parent / "aiq.exe"):
+            if cand.exists():
+                return [str(cand)]
+        raise RuntimeError(
+            "找不到 aiq.exe：AIQ_BIN 未设置，且 panel/ 与上级目录均无 aiq.exe。"
+            "请在启动脚本里设置 AIQ_BIN 指向 aiq.exe（面板会把这个错误显示出来）")
     exe = Path(__file__).resolve().parent.parent.parent / "aiq.exe"
     if exe.exists():
         return [str(exe)]

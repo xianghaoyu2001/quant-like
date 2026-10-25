@@ -65,16 +65,31 @@ def _fetch_one(symbol: str, start: str, end: str) -> list[dict]:
     import baostock as bs
 
     from aiq.common.constants import price_limit_ratio
-    from aiq.data.baostock_client import _bs_code, _ensure_login
+    from aiq.data.baostock_client import _bs_code, _ensure_login, reset_login
 
-    _ensure_login()
     code = _bs_code(symbol)
     fields = "date,open,high,low,close,preclose,volume,amount,tradestatus,isST"
-    rs = bs.query_history_k_data_plus(
-        code, fields=fields, start_date=str(start)[:10], end_date=str(end)[:10],
-        frequency="d", adjustflag="2")          # 2 = 前复权
-    if rs.error_code != "0":
-        raise RuntimeError(f"baostock {symbol}: {rs.error_code} {rs.error_msg}")
+
+    # 会话可能被服务端断开（Broken pipe / 10002007）：重置登录态并重试一次，
+    # 而不是让整批任务从第一个断点起全部失败。
+    rs = None
+    for _attempt in range(2):
+        _ensure_login()
+        rs = bs.query_history_k_data_plus(
+            code, fields=fields, start_date=str(start)[:10], end_date=str(end)[:10],
+            frequency="d", adjustflag="2")      # 2 = 前复权
+        if rs.error_code == "0":
+            break
+        if str(rs.error_code) in ("10002007", "10001001") or "网络" in str(rs.error_msg):
+            import time as _t
+            reset_login()
+            _t.sleep(2.0)
+            continue
+        break
+    if rs is None or rs.error_code != "0":
+        raise RuntimeError(
+            f"baostock {symbol}: {getattr(rs, 'error_code', '?')} "
+            f"{getattr(rs, 'error_msg', '?')}")
     rows = []
     while rs.next():
         rows.append(rs.get_row_data())
@@ -103,13 +118,22 @@ def _fetch_one(symbol: str, start: str, end: str) -> list[dict]:
     return out
 
 
-def _worker_chunk(args: tuple[str, list[str], str, str, str]) -> tuple[list[str], int, list[str]]:
-    """处理一个 symbol 分片，返回 (完成的 symbol, 写入行数, 失败信息)。"""
+def _worker_chunk(args: tuple[str, list[str], str, str, str, float]
+                  ) -> tuple[list[str], int, list[str]]:
+    """处理一个 symbol 分片，返回 (完成的 symbol, 写入行数, 失败信息)。
+
+    每个标的之间强制 sleep `delay_s` —— 见 docs/FETCH_POLICY.md：高频拉取会让
+    IP 进黑名单（实测 8 并发 2 分钟内被封，代价一整天不可用）。
+    """
+    import time as _time
+
     from aiq.data.sqlite_store import SqliteStore
-    name, syms, start, end, db_path = args
+    name, syms, start, end, db_path, delay_s = args
     store = SqliteStore(Path(db_path))
     done, n_rows, errs = [], 0, []
-    for sym in syms:
+    for _i, sym in enumerate(syms):
+        if _i and delay_s > 0:
+            _time.sleep(delay_s)
         try:
             rows = _fetch_one(sym, start, end)
             if rows:
@@ -126,7 +150,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2020-01-01")
     ap.add_argument("--end", default=None, help="默认取 v1 的最大交易日")
-    ap.add_argument("--workers", type=int, default=6)
+    # 见 docs/FETCH_POLICY.md：**默认单并发**。8 并发实测 2 分钟内被 baostock 封禁，
+    # 3 并发也会累积风险；唯一安全区间是 1 并发 + 请求间隔 ≥1.5s。
+    ap.add_argument("--workers", type=int, default=1,
+                    help="并发 worker 数，默认 1（>2 会显著提高被封风险）")
+    ap.add_argument("--delay-s", type=float, default=1.5,
+                    help="同一 worker 内每只股票之间的间隔秒数，默认 1.5")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 只（试跑）")
     ap.add_argument("--verify", action="store_true", help="只做 v1 vs v2 校验")
     ap.add_argument("--dry-run", action="store_true", help="只取数不写库")
@@ -179,10 +208,14 @@ def main() -> int:
         return 0
 
     n = max(1, int(args.workers))
+    if n > 2:
+        print(f"⚠️  workers={n} 超出安全区间（docs/FETCH_POLICY.md 规定 ≤1，>2 风险显著）。"
+              f"实测 8 并发 2 分钟内被封禁一整天。建议 --workers 1。", flush=True)
     chunks = [todo[i::n] for i in range(n)]
     t0 = time.time()
     total_rows, errors = 0, []
-    payloads = [(f"w{i}", c, args.start, end, db_path) for i, c in enumerate(chunks) if c]
+    payloads = [(f"w{i}", c, args.start, end, db_path, max(0.0, args.delay_s))
+                for i, c in enumerate(chunks) if c]
     with ProcessPoolExecutor(max_workers=len(payloads)) as ex:
         futs = {ex.submit(_worker_chunk, p): p[0] for p in payloads}
         for k, fut in enumerate(as_completed(futs), 1):

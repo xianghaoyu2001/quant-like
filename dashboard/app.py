@@ -998,12 +998,22 @@ with _TabSafe(tab_console, "控制台"):
     _ROOT = Path(__file__).resolve().parent.parent
 
     def _launch(argv: list[str]) -> int:
-        """后台子进程（冻结版调同目录 aiq.exe，源码版调当前解释器）。"""
-        if getattr(sys, "frozen", False):
-            exe = Path(sys.executable).resolve().parent / "aiq.exe"
-            cmd, cwd = [str(exe), *argv], str(exe.parent)
-        else:
-            cmd, cwd = [sys.executable, "-m", "aiq.cli", *argv], str(_ROOT)
+        """后台子进程：复用 manager.aiq_command() 的**唯一**可执行文件解析。
+
+        P1-1（2026-10-25 审查，已复核·证实）：旧实现冻结版取
+        `Path(sys.executable).parent / "aiq.exe"`（= panel/aiq.exe，实测不存在）
+        → 控制台四个"立即执行"按钮必抛 FileNotFoundError。现统一走
+        aiq_command()（支持 AIQ_BIN，且会往上一级目录找 aiq.exe）。
+        """
+        from aiq.scheduler.manager import aiq_command
+
+        try:
+            base = aiq_command()
+        except Exception as _e:  # noqa: BLE001
+            st.error(f"无法定位 aiq 可执行文件，操作未执行：{_e}")
+            return -1
+        cmd = [*base, *argv]
+        cwd = str(Path(base[0]).resolve().parent) if getattr(sys, "frozen", False) else str(_ROOT)
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         return subprocess.Popen(
