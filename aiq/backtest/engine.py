@@ -490,8 +490,18 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     rsi14=_rsi, bias_ma20=_bias, mom5=_m5, mom20=_m20)
                 if _reasons:
                     pending_next_sells[_sym] = ";".join(_reasons)
-        # 待卖清单滚动交接：T 收盘触发 → T+1 日首开盘撮合（停牌残留票自然顺延）
-        pending_sells = pending_next_sells
+        # 待卖清单滚动交接：T 收盘触发 → T+1 日首开盘撮合。
+        #
+        # P2-17（2026-10-25 审查）：**必须合并而不是替换**。旧实现
+        # `pending_sells = pending_next_sells` 会把今日因停牌/无开盘价而
+        # `continue` 跳过的待卖单**永久丢弃**——与上一行注释"停牌残留票自然顺延"
+        # 直接矛盾。后果：回测对停牌股的风控退出系统性偏乐观（该卖没卖，
+        # 复牌后继续享受上涨），而实盘该单会一直挂着。
+        #
+        # 已知边界：若个股长期停牌/退市，待卖单会一直顺延（这是刻意选择——
+        # 与实盘一致：持仓未卖出就该一直挂着）。回测的持仓估值用停牌前最后价，
+        # 不会因此虚增净值。
+        pending_sells = {**pending_sells, **pending_next_sells}
         pending_next_sells = {}
         broker.next_day()
 
