@@ -22,8 +22,15 @@ def main() -> int:
     else:
         app = Path(__file__).resolve().parent / "app.py"
     # 显式关闭 developmentMode（打包版默认开启且缺少开发静态资源，导致根路径 404）
+    # P0（2026-10-25 审查 P0-5，已复核·证实）：**必须绑 127.0.0.1**。
+    # 旧实现没写 --server.address → streamlit 默认监听所有网卡，打包版实测
+    # `Uvicorn server started on :::8501` 且日志直接打印 External URL；而面板上
+    # 有"重置账本/停调度器/改写生产 config"按钮且**无任何鉴权** → 内网/外网
+    # 任意主机可写生产库。源码模式（start_panel.ps1）本来就带 127.0.0.1，
+    # 打包版漏了——两种启动方式必须一致。
     sys.argv = ["streamlit", "run", str(app), "--server.headless", "true",
-                "--global.developmentMode", "false", "--server.port", "8501"]
+                "--global.developmentMode", "false",
+                "--server.address", "127.0.0.1", "--server.port", "8501"]
     return stcli.main()
 
 

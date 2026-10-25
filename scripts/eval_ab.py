@@ -195,6 +195,12 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
     spec = profile_spec(cfg, track)
     boards = tuple(str(b) for b in (spec.get("boards") or []))
 
+    # P1-4（2026-10-25 审查，已复核·证实）：标签口径取**本轨 profile 合并后**的值。
+    # 早于 fingerprint 计算，因为口径必须进指纹——否则按旧（错误）口径构造的面板
+    # 缓存会被直接复用，改完代码评估结论依然失真。
+    _label_ind_neutral = bool((spec.get("ml") or {}).get(
+        "label_industry_neutral", cfg["ml"].get("label_industry_neutral", True)))
+
     all_dates = _all_trade_dates(store)
     eval_dates = eval_window(all_dates, days, h, end)
     d0, d1 = eval_dates[0], eval_dates[-1]
@@ -210,7 +216,8 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
                    "min_n": MIN_N,
                    "lookback_days": lookback_days, "ctx_days": ctx_days,
                    "data_version": dv, "db_last_date": all_dates[-1],
-                   "boards": list(boards)}
+                   "boards": list(boards),
+                   "label_industry_neutral": _label_ind_neutral}
     cache_key = (f"eval_panel_{track}_{days}d_h{h}_lb{lookback_days}"
                  f"_{dv}_{d0}_{d1}.pkl")
     cache_path = dd / "cache" / cache_key
@@ -344,7 +351,11 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
     tick(f"标签 {len(lab):,} 行（每日中位 "
          f"{int(lab.groupby('date').size().median())} 只）")
 
-    lg = bool(cfg["ml"].get("label_industry_neutral", True))
+    # P1-4（2026-10-25 审查 P1-4，已复核·证实）：标签口径必须取**本轨 profile 合并后**
+    # 的配置。旧实现只读基础 cfg → star 轨（profile 里 label_industry_neutral=false，
+    # 市场中性）被当成行业中性去构造面板 → 所有 star 的 A/B 结论测在错误目标上。
+    # spec 在上文已由 profile_spec(cfg, track) 得到，与 train.py 同源。
+    lg = _label_ind_neutral
     if lg and "f_industry_code" in lab.columns:
         lab["ret_fwd_ind_neutral"] = (
             lab["ret_fwd_excess"]
@@ -354,8 +365,12 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
         target = "ret_fwd_excess"
     mg = int((spec.get("ml") or {}).get("label_min_group",
                                        cfg["ml"].get("label_min_group", 5)))
+    # 与 lgb_model.py:434 同口径：行业中性 → (日,行业) 分组；市场中性 → 只按日分组
+    # （用不存在的哨兵列名实现）。旧实现恒传 "f_industry_code"，把市场中性标签
+    # 在二值化这一步又拉回行业相对。
+    _ind_col = "f_industry_code" if lg else "__no_industry_group__"
     yb, _thr, minfo = binary_median_label(
-        lab, target_col=target, industry_col="f_industry_code", min_group_size=mg)
+        lab, target_col=target, industry_col=_ind_col, min_group_size=mg)
     lab["y_fit"] = yb
 
     # 面板指纹（两模型"同面板"判定用）
@@ -366,7 +381,12 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
                 "dates_key": f"{lab['date'].min()}~{lab['date'].max()}",
                 # sha1 而非 hash()：后者受 PYTHONHASHSEED 影响，跨进程不可复现
                 "symbols_key": hashlib.sha1(
-                    ",".join(syms).encode()).hexdigest()[:16]}
+                    ",".join(syms).encode()).hexdigest()[:16],
+                # P1-4：目标口径进指纹——否则修正后仍会复用按旧（错误）目标
+                # 构造的面板缓存，评估结论继续失真。
+                "target": target,
+                "label_industry_neutral": bool(lg),
+                "min_group": int(mg)}
     blob = {"frame": lab, "eval_dates": eval_dates, "h": h, "target": target,
             "raw_target": "ret_fwd", "cost_rate": cost_rate,
             "fingerprint": fingerprint, "panel_fp": panel_fp,

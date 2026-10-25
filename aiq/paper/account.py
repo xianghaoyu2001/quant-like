@@ -129,7 +129,17 @@ class PaperAccount:
         self._persist_positions()
 
     def _load_last_settle(self) -> str | None:
-        row = self.store.query_one("SELECT v FROM app_state WHERE k='paper_last_settle'")
+        """读"上次结算日"。
+
+        P0（2026-10-25 审查 P0-4，已复核·证实）：旧实现读**裸键**
+        `paper_last_settle`，而 `settle()` 写的是 `_state_key(...)`（分轨后为
+        `paper_last_settle:star`）——读与写键名不一致 → 分轨账户的幂等检查恒
+        失效 → PaperStage 每周期新建账户、同日重跑时再次结算 → **当日买入
+        30 分钟后即可卖（T+1 系统性失效）**，两轨 paper 账本偏离回测与真实规则。
+        legacy 轨 `_state_key` 返回裸键，行为与旧实现完全一致（向后兼容）。
+        """
+        key = self._state_key("paper_last_settle")
+        row = self.store.query_one("SELECT v FROM app_state WHERE k=?", (key,))
         return row["v"] if row else None
 
     def _persist_positions(self) -> None:

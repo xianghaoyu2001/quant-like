@@ -20,16 +20,29 @@ _logged_in = False
 
 
 def _ensure_login() -> None:
+    """确保本进程已登录 baostock（幂等）。
+
+    P2-2（2026-10-25）：此前这里是裸 `bs.login()`，而专门为此写的
+    `aiq/data/rate_guard.py` **零调用**——账本里"已加护栏"的表述不实。
+    现接入护栏，三件事：① 本进程登录次数上限（默认 2，超过说明调用方把
+    login 放进循环了）② 登录间隔 ≥2s ③ 识别 `10001011`（黑名单）立即抛
+    `DataProviderBanned`，不再"失败后继续重试"把封禁时间拉长。
+    """
     global _logged_in
     if _logged_in:
         return
-    import baostock as bs
     with _lock:
         if _logged_in:
             return
-        lg = bs.login()
-        if lg.error_code != "0":
-            raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+        from aiq.data.rate_guard import DataProviderBanned, guarded_login
+        try:
+            ok = guarded_login(min_interval_s=2.0, max_logins=2)
+        except DataProviderBanned:
+            raise
+        if not ok:
+            raise RuntimeError(
+                "baostock 登录次数超限（本进程已登录 2 次）——"
+                "调用方疑似把 login 放进按实体的循环里，这正是 10-24 IP 被封的成因")
         _logged_in = True
 
 
