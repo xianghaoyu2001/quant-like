@@ -133,7 +133,14 @@ def cmd_run(_args) -> int:
 def cmd_train(args) -> int:
     from aiq.pipeline.train import run_training
     cfg = load_config()
-    v = run_training(cfg, start=args.start, end=args.end)
+    # P1-8（2026-10-25 审查，已复核·证实）：支持按轨训练，供调度器把重训
+    # 子进程化后逐轨拉起（原先只能整进程内训两轨，撞 Guard2 的 2560MB 击杀线）。
+    _pf = getattr(args, "profile", None)
+    _boards = None
+    if getattr(args, "boards", None):
+        _boards = [b.strip() for b in str(args.boards).split(",") if b.strip()]
+    v = run_training(cfg, start=args.start, end=args.end,
+                     profile=_pf, boards=_boards)
     print(f"训练完成 model_version={v}")
     return 0
 
@@ -367,6 +374,10 @@ def main(argv: list[str] | None = None) -> int:
     p_train = sub.add_parser("train", help="训练 LightGBM")
     p_train.add_argument("--start", default=None)
     p_train.add_argument("--end", default=None)
+    p_train.add_argument("--profile", default=None,
+                         help="只训该轨（star/main）；空=全部分轨（P1-8）")
+    p_train.add_argument("--boards", default=None,
+                         help="逗号分隔的板块前缀，如 688,689（P1-8）")
     p_bt = sub.add_parser("backtest", help="离线回测")
     p_bt.add_argument("--start", default=None)
     p_bt.add_argument("--end", default=None)

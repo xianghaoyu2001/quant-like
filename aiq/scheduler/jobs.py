@@ -258,14 +258,25 @@ def retrain_check() -> None:
         logger.info("自训练触发：%s", reason)
         # P（2026-10-22 板块双轨）：逐轨重训。每轨只用自己的 boards 训练，
         # 特征在并集上只建一次（train.py 内部实现），第二轨命中缓存。
+        # P1-8（2026-10-25 审查，已复核·证实）：**必须子进程**。
+        # 旧实现把两轨完整训练留在调度器进程内跑（情绪全表 +5GB、特征帧 ~2.5GB），
+        # 而 Guard2 对 scheduler 进程 RSS>2560MB 强杀 → "重训一触发，调度器被杀、
+        # 训练报废、后续周期全丢"。cycle/fetch 早已子进程化，唯独这里漏了。
+        from aiq.scheduler.simple import _spawn_cli_subprocess
+
         _names = profile_names(cfg)
         for _pf in _names:
             _boards = [str(b) for b in (profile_spec(cfg, _pf).get("boards") or [])]
+            _argv = ["train", "--profile", _pf]
+            if _boards:
+                _argv += ["--boards", ",".join(_boards)]
             try:
-                _v = run_training(cfg, profile=_pf, boards=_boards or None)
-                logger.info("自训练完成（轨 %s）: %s", _pf, _v)
+                _spawn_cli_subprocess(*_argv)
+                logger.info("自训练已提交子进程（轨 %s，boards=%s）——"
+                            "内存与调度器隔离，进度见 train_progress.json",
+                            _pf, ",".join(_boards) or "全部")
             except Exception as _e:  # noqa: BLE001
-                logger.exception("自训练失败（轨 %s）: %s", _pf, _e)
+                logger.exception("自训练子进程启动失败（轨 %s）: %s", _pf, _e)
     except Exception as e:  # noqa: BLE001
         logger.exception("自训练失败: %s", e)
 

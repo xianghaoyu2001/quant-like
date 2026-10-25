@@ -18,6 +18,16 @@ logger = logging.getLogger(__name__)
 _MAX_OUTPUT = 8192
 
 
+class LLMUnavailable(RuntimeError):
+    """LLM 账号级不可用（401 未授权 / 402 欠费 / 403 禁止）——**不要重试**。
+
+    P1-9（2026-10-25 审查，已复核·证实）：2026-09-28 起 DeepSeek 402 欠费，
+    3,202 次调用全失败却只留 WARNING、周期仍记 ok，每轮照打 200~600 次注定失败的
+    请求（单周期被拖到 25 分钟），静默停摆 26 天。旧代码没有 402 熔断——仅有的
+    成本预算熔断对 402 无效（失败调用不产生费用，永远触发不了）。
+    """
+
+
 class DeepSeekClient:
     def __init__(self, base_url: str, model: str, api_key: str | None = None,
                  thinking_mode: bool = True, timeout_s: float = 60.0, max_retries: int = 3):
@@ -40,6 +50,27 @@ class DeepSeekClient:
         if isinstance(exc, APIStatusError) and exc.status_code >= 500:
             return True
         return False
+
+    def probe(self) -> None:
+        """1-token 探活：账号级不可用（401/402/403）立即抛 `LLMUnavailable`。
+
+        用途：每周期在做几百次情绪打分之前先花 1 个 token 确认账号活着，
+        避免把"注定失败"的请求打满整轮（P1-9）。
+        """
+        from openai import APIStatusError
+
+        try:
+            self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": "ok"}],
+                max_tokens=1,
+            )
+        except APIStatusError as e:  # noqa: PERF203
+            code = getattr(e, "status_code", None)
+            if code in (401, 402, 403):
+                raise LLMUnavailable(
+                    f"LLM 账号不可用 HTTP {code}: {str(e)[:120]}") from e
+            raise
 
     def chat(self, system: str, user: str, json_mode: bool = False,
              temperature: float | None = None,

@@ -92,6 +92,19 @@ class NewsStage(Stage):
                                     thinking_mode=ctx.cfg["llm"]["thinking_mode"],
                                     timeout_s=ctx.cfg["llm"]["timeout_s"],
                                     max_retries=ctx.cfg["llm"]["max_retries"])
+            # P1-9：账号级探活（1 token）。401/402/403 立刻熔断本轮，
+            # 而不是让 200~600 次注定失败的调用把周期拖到 25 分钟。
+            from aiq.llm.deepseek_client import LLMUnavailable
+
+            try:
+                client.probe()
+            except LLMUnavailable as _pe:
+                ctx.llm_available = False
+                ctx.llm_client = None
+                ctx.llm_degraded_reason = f"LLM 账号不可用（已熔断）: {_pe}"
+                logger.warning("[%s] %s → 本轮降级纯 ML，不再发起情绪/智能体调用",
+                               ctx.cycle_id, ctx.llm_degraded_reason)
+                return
             ctx.llm_client = client
             tracker = make_tracker(ctx.cfg, ctx.store)
             client.usage_hook = tracker.hook
@@ -120,6 +133,12 @@ class NewsStage(Stage):
                             for nid, d in fresh.items()])
                     except Exception as _e:  # noqa: BLE001
                         logger.warning("情绪落库失败（不影响周期）: %s", _e)
+                if not fresh and len(to_score) >= 5:
+                    # P1-9 配套可观测性：整批全失败时不要静默（旧实现在这里只有
+                    # 逐 symbol 的 WARNING，26 天没人发现）。
+                    logger.warning("[%s] 情绪打分整批失败：%d 条待打全部未返回"
+                                   "（查 LLM 状态；下一轮会先探活）",
+                                   ctx.cycle_id, len(to_score))
                 sentiment = {**cached, **fresh}
                 for sym in pool:
                     agg = aggregate_symbol_score(sentiment, news_view, sym)

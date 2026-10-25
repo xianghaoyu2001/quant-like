@@ -38,12 +38,16 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
     if prog:
         prog("数据", 10, f"行情加载完成（{len(bars_by_symbol)} 只，含预热）")
+    # P1-11（2026-10-25 审查，已复核·证实）：批量接口 load_fundamentals_many
+    # 早已存在却仍逐只发 SQL（5,535 只 → 数千次往返）。改批量。
     fund_by_symbol: dict[str, pd.DataFrame] = {}
-    for sym in bars_by_symbol:
-        f = pd.DataFrame(store.query(
-            "SELECT * FROM fundamental WHERE symbol=? AND data_version=?", (sym, dv)))
-        if not f.empty:
-            fund_by_symbol[sym] = f
+    try:
+        _fund_rows = store.load_fundamentals_many(list(bars_by_symbol.keys()), dv)
+        for sym, rows in _fund_rows.items():
+            if rows:
+                fund_by_symbol[sym] = pd.DataFrame(rows)
+    except Exception as e:  # noqa: BLE001
+        log.warning("基本面批量加载失败（退化为无基本面）: %s", e)
     idx_rows = store.load_bars("000300", dv, start=warmup_start, end=end)
     index_bars = None
     if len(idx_rows) >= 100:
@@ -51,7 +55,13 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
         index_bars["trade_date"] = pd.to_datetime(index_bars["trade_date"])
     valuation_by_symbol: dict[str, pd.DataFrame] = {}
     try:
-        val_rows = store.load_valuation_many(list(bars_by_symbol.keys()), dv)
+        # P1-11（2026-10-25 审查，已复核·证实）：**不传 start/end = 全市场全量**
+        # （daily_valuation 实测 666 万行）——docstring 自认这是"生产 OOM 的直接原因"。
+        # 特征只需要预热起点之后的数据；估值分位类特征按 3 年回看，故再前移 3 年。
+        _val_start = (pd.Timestamp(warmup_start)
+                      - pd.Timedelta(days=365 * 3)).strftime("%Y-%m-%d")
+        val_rows = store.load_valuation_many(
+            list(bars_by_symbol.keys()), dv, _val_start, end)
         for sym, rows in val_rows.items():
             if rows:
                 valuation_by_symbol[sym] = pd.DataFrame(rows)
