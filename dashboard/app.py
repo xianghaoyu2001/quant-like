@@ -476,24 +476,25 @@ def reset_paper(profile: str, init_cash: float) -> tuple[bool, str]:
     if not _write_enabled():
         return False, "只读模式（AIQ_PANEL_READONLY=1），已拒绝写库"
     try:
-        if _has_profile("paper_position"):
-            store.execute("DELETE FROM paper_position WHERE profile=?", (profile,))
-        else:
-            store.execute("DELETE FROM paper_position")
-        if _has_profile("paper_trade"):
-            store.execute("DELETE FROM paper_trade WHERE profile=?", (profile,))
-        else:
-            store.execute("DELETE FROM paper_trade")
-        if _has_profile("paper_equity"):
-            store.execute("DELETE FROM paper_equity WHERE profile=?", (profile,))
-        if _has_profile("paper_account"):
-            store.execute(
-                "UPDATE paper_account SET cash=?, market_value=0, total_asset=?, updated_at=? "
-                "WHERE profile=?", (init_cash, init_cash, datetime.now().isoformat(), profile))
-        else:
-            store.execute("UPDATE paper_account SET cash=?, market_value=0, total_asset=? "
-                          "WHERE id=1", (init_cash, init_cash))
-        return True, f"{_label(profile)} 账本已重置（现金 {init_cash:,.0f}）"
+        with store.transaction():   # P2-29：4 条写库必须原子
+            if _has_profile("paper_position"):
+                store.execute("DELETE FROM paper_position WHERE profile=?", (profile,))
+            else:
+                store.execute("DELETE FROM paper_position")
+            if _has_profile("paper_trade"):
+                store.execute("DELETE FROM paper_trade WHERE profile=?", (profile,))
+            else:
+                store.execute("DELETE FROM paper_trade")
+            if _has_profile("paper_equity"):
+                store.execute("DELETE FROM paper_equity WHERE profile=?", (profile,))
+            if _has_profile("paper_account"):
+                store.execute(
+                    "UPDATE paper_account SET cash=?, market_value=0, total_asset=?, updated_at=? "
+                    "WHERE profile=?", (init_cash, init_cash, datetime.now().isoformat(), profile))
+            else:
+                store.execute("UPDATE paper_account SET cash=?, market_value=0, total_asset=? "
+                              "WHERE id=1", (init_cash, init_cash))
+            return True, f"{_label(profile)} 账本已重置（现金 {init_cash:,.0f}）"
     except Exception as e:  # noqa: BLE001
         return False, f"重置失败：{e}"
 
@@ -522,80 +523,81 @@ def record_manual_trade(profile: str, side: str, symbol: str, qty: int, price: f
         return False, (f"{sym} 已在「{_tags(row.get('profile'))}」账本持仓，"
                        "不能记到另一轨（先在本轨卖出）")
     try:
-        if side == "buy":
-            amt = qty * price + fee
-            if has_acct:
-                store.execute("UPDATE paper_account SET cash=cash-? WHERE profile=?",
-                              (round(amt, 2), profile))
-            else:
-                store.execute("UPDATE paper_account SET cash=cash-?", (round(amt, 2),))
-            if row:
+        with store.transaction():   # P2-29：现金/持仓/成交三表必须原子
+            if side == "buy":
+                amt = qty * price + fee
+                if has_acct:
+                    store.execute("UPDATE paper_account SET cash=cash-? WHERE profile=?",
+                                  (round(amt, 2), profile))
+                else:
+                    store.execute("UPDATE paper_account SET cash=cash-?", (round(amt, 2),))
+                if row:
+                    old_q = int(row["qty"])
+                    new_q = old_q + qty
+                    avg = (float(row["avg_cost"]) * old_q + price * qty) / new_q
+                    peak = max(float(row.get("peak_price") or 0), price)
+                    q = ("UPDATE paper_position SET qty=?, available_qty=qty, avg_cost=?, "
+                         "last_price=?, peak_price=?, buy_date=COALESCE(buy_date,?) "
+                         "WHERE symbol=?" + (" AND profile=?" if has_pos else ""))
+                    params = (new_q, round(avg, 4), price, peak, date, sym,
+                              *([profile] if has_pos else []))
+                    store.execute(q, params)
+                else:
+                    if has_pos:
+                        store.execute(
+                            "INSERT OR REPLACE INTO paper_position(symbol, qty, available_qty, "
+                            "avg_cost, last_price, realized_pnl, buy_date, peak_price, profile) "
+                            "VALUES(?,?,?,?,?,0,?,?,?)",
+                            (sym, qty, qty, price, price, date, price, profile))
+                    else:
+                        store.execute(
+                            "INSERT OR REPLACE INTO paper_position(symbol, qty, available_qty, "
+                            "avg_cost, last_price, realized_pnl, buy_date, peak_price) "
+                            "VALUES(?,?,?,?,?,0,?,?)", (sym, qty, qty, price, price, date, price))
+            else:  # sell
+                if not row:
+                    return False, f"本轨无 {sym} 持仓"
                 old_q = int(row["qty"])
-                new_q = old_q + qty
-                avg = (float(row["avg_cost"]) * old_q + price * qty) / new_q
-                peak = max(float(row.get("peak_price") or 0), price)
-                q = ("UPDATE paper_position SET qty=?, available_qty=qty, avg_cost=?, "
-                     "last_price=?, peak_price=?, buy_date=COALESCE(buy_date,?) "
-                     "WHERE symbol=?" + (" AND profile=?" if has_pos else ""))
-                params = (new_q, round(avg, 4), price, peak, date, sym,
-                          *([profile] if has_pos else []))
-                store.execute(q, params)
-            else:
-                if has_pos:
-                    store.execute(
-                        "INSERT OR REPLACE INTO paper_position(symbol, qty, available_qty, "
-                        "avg_cost, last_price, realized_pnl, buy_date, peak_price, profile) "
-                        "VALUES(?,?,?,?,?,0,?,?,?)",
-                        (sym, qty, qty, price, price, date, price, profile))
+                avg = float(row["avg_cost"])
+                sell_q = min(qty, old_q)
+                pnl = (price - avg) * sell_q - fee
+                amt = sell_q * price - fee
+                new_q = old_q - sell_q
+                if has_acct:
+                    store.execute("UPDATE paper_account SET cash=cash+? WHERE profile=?",
+                                  (round(amt, 2), profile))
+                else:
+                    store.execute("UPDATE paper_account SET cash=cash+?", (round(amt, 2),))
+                if new_q <= 0:
+                    store.execute("DELETE FROM paper_position WHERE symbol=?"
+                                  + (" AND profile=?" if has_pos else ""),
+                                  (sym, *([profile] if has_pos else [])))
                 else:
                     store.execute(
-                        "INSERT OR REPLACE INTO paper_position(symbol, qty, available_qty, "
-                        "avg_cost, last_price, realized_pnl, buy_date, peak_price) "
-                        "VALUES(?,?,?,?,?,0,?,?)", (sym, qty, qty, price, price, date, price))
-        else:  # sell
-            if not row:
-                return False, f"本轨无 {sym} 持仓"
-            old_q = int(row["qty"])
-            avg = float(row["avg_cost"])
-            sell_q = min(qty, old_q)
-            pnl = (price - avg) * sell_q - fee
-            amt = sell_q * price - fee
-            new_q = old_q - sell_q
-            if has_acct:
-                store.execute("UPDATE paper_account SET cash=cash+? WHERE profile=?",
-                              (round(amt, 2), profile))
-            else:
-                store.execute("UPDATE paper_account SET cash=cash+?", (round(amt, 2),))
-            if new_q <= 0:
-                store.execute("DELETE FROM paper_position WHERE symbol=?"
-                              + (" AND profile=?" if has_pos else ""),
-                              (sym, *([profile] if has_pos else [])))
-            else:
+                        "UPDATE paper_position SET qty=?, available_qty=qty, "
+                        "realized_pnl=COALESCE(realized_pnl,0)+? WHERE symbol=?"
+                        + (" AND profile=?" if has_pos else ""),
+                        (new_q, round(pnl, 2), sym, *([profile] if has_pos else [])))
                 store.execute(
-                    "UPDATE paper_position SET qty=?, available_qty=qty, "
-                    "realized_pnl=COALESCE(realized_pnl,0)+? WHERE symbol=?"
-                    + (" AND profile=?" if has_pos else ""),
-                    (new_q, round(pnl, 2), sym, *([profile] if has_pos else [])))
+                    ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
+                     "realized_pnl, cycle_id, profile) VALUES(?,?,?,?,?,?,?,?,?,?)")
+                    if has_trd else
+                    ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
+                     "realized_pnl, cycle_id) VALUES(?,?,?,?,?,?,?,?,?)"),
+                    (ts, sym, side, price, sell_q if side == "sell" else qty, fee, None,
+                     round(pnl, 2) if side == "sell" else None, cid,
+                     *([profile] if has_trd else [])))
+                return True, f"已记录卖出 {sym} {sell_q}股 @{price}"
+            # buy 落成交
             store.execute(
                 ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
                  "realized_pnl, cycle_id, profile) VALUES(?,?,?,?,?,?,?,?,?,?)")
                 if has_trd else
                 ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
                  "realized_pnl, cycle_id) VALUES(?,?,?,?,?,?,?,?,?)"),
-                (ts, sym, side, price, sell_q if side == "sell" else qty, fee, None,
-                 round(pnl, 2) if side == "sell" else None, cid,
+                (ts, sym, side, price, qty, fee, None, None, cid,
                  *([profile] if has_trd else [])))
-            return True, f"已记录卖出 {sym} {sell_q}股 @{price}"
-        # buy 落成交
-        store.execute(
-            ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
-             "realized_pnl, cycle_id, profile) VALUES(?,?,?,?,?,?,?,?,?,?)")
-            if has_trd else
-            ("INSERT INTO paper_trade(ts, symbol, side, price, qty, fee, cash_after, "
-             "realized_pnl, cycle_id) VALUES(?,?,?,?,?,?,?,?,?)"),
-            (ts, sym, side, price, qty, fee, None, None, cid,
-             *([profile] if has_trd else [])))
-        return True, f"已记录买入 {sym} {qty}股 @{price}"
+            return True, f"已记录买入 {sym} {qty}股 @{price}"
     except Exception as e:  # noqa: BLE001
         return False, f"记账失败：{e}"
 
