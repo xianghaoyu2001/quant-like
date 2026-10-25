@@ -281,7 +281,7 @@ profiles:
       # 且 eval_ab 未合并 profile → star 轨所有 A/B 结论曾测在错误的行业中性目标上
       # （P1-4 已修）。
       label_industry_neutral: false
-      fixed_n_estimators: 100   # 星轨容量标定
+      fixed_n_estimators: 200   # 2026-10-26 修正：100 棵严重欠拟合（单调性 0.115 vs 158 棵的 0.733），改 200
   main:
     enabled: true
     label: 普通A股

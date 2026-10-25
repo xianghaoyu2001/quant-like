@@ -325,7 +325,7 @@ profiles:
       # 保留行业相对差异），让模型能表达"哪个行业在走强"。
       # 主板轨保留行业中性（8 只持仓、行业分散，行业中性有效）。
       label_industry_neutral: false
-      fixed_n_estimators: 100   # 星轨容量标定
+      fixed_n_estimators: 200   # 2026-10-26 修正：100 棵严重欠拟合（单调性 0.115 vs 158 棵的 0.733），改 200
   main:
     enabled: true
     label: 普通A股
