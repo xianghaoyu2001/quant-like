@@ -522,7 +522,12 @@ class SqliteStore:
             # （增量窗口首根 shift NaN 曾把最新交易日的参考价整体清成 NULL）
             "limit_up=COALESCE(excluded.limit_up, daily_bar.limit_up), "
             "limit_down=COALESCE(excluded.limit_down, daily_bar.limit_down), "
-            "suspended=excluded.suspended, "
+            # P2-4（2026-10-25 审查）：与涨跌停价同一语义 —— **未知不得覆盖已知**。
+            # 旧实现无条件覆盖，而 :534 又把"未提供 suspended"变成 0，于是一个
+            # 不带停牌信息的源（如 sina_raw）会把它行清零：实测有 8,006 行真停牌
+            # 被 derive_suspended_series 修正后又被同源重写清零，直接影响停牌过滤
+            # 与 ST 5% 涨跌停档位判定。
+            "suspended=COALESCE(excluded.suspended, daily_bar.suspended), "
             # 覆盖后 source 必须跟着变成新源（否则闸门下次判断用的是旧标签）
             "source=excluded.source "
             "WHERE daily_bar.source = excluded.source "
@@ -531,7 +536,10 @@ class SqliteStore:
         self.executemany(sql, [
             (r["symbol"], r["trade_date"], r.get("open"), r.get("high"), r.get("low"),
              r.get("close"), r.get("volume"), r.get("amount"),
-             r.get("limit_up"), r.get("limit_down"), int(bool(r.get("suspended"))),
+             r.get("limit_up"), r.get("limit_down"),
+             # P2-4：缺失 → None（交给 COALESCE 保留旧值），而不是变成 0
+             (None if r.get("suspended") is None
+              else int(bool(r.get("suspended")))),
              data_version, source)
             for r in rows
         ])

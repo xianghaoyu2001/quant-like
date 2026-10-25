@@ -18,13 +18,41 @@ from aiq.features.pipeline import (build_market_state, compute_features_bulk,
                                    compute_features_cached, load_sentiment_by_date)
 from tests.conftest import DATA_VERSION, seed_store
 
-MODEL_PATH = Path(r"E:/aiq-portable/data/models/lgb_lgb_20260804_193622.joblib")
+# P2-8（2026-10-25 审查）：**不能钉死某个旧模型文件**。
+# 旧实现指向 2026-08-04 的 90 列模型，而现役模型 106 列——63 列（含全部估值/
+# 行业状态/情绪列）不在契约保护内，等于"测试绿但不设防"，重蹈"仓库缺列 →
+# predict KeyError → 0 信号"的历史事故时不会有任何报警。
+LEGACY_MODEL_PATH = Path(r"E:/aiq-portable/data/models/lgb_lgb_20260804_193622.joblib")
+
+
+def _active_model_path() -> Path | None:
+    """优先取注册表里现役 active 模型（两轨取 main），退化为旧文件。"""
+    try:
+        from aiq.config import load_config
+        from aiq.data.sqlite_store import SqliteStore
+        from aiq.ml.registry import resolve_model_path
+
+        cfg = load_config()
+        data = Path(cfg["paths"]["data_dir"])
+        store = SqliteStore(data / cfg["paths"]["db_file"])
+        row = store.query_one(
+            "SELECT path FROM model_registry WHERE kind='lgb' AND profile='main' "
+            "AND regime IS NULL AND (status IS NULL OR status!='retired') "
+            "ORDER BY trained_at DESC LIMIT 1")
+        if row and row["path"]:
+            cand = Path(resolve_model_path(row["path"], data))
+            if cand.exists():
+                return cand
+    except Exception:  # noqa: BLE001
+        pass
+    return LEGACY_MODEL_PATH if LEGACY_MODEL_PATH.exists() else None
 
 
 def _model_cols() -> list[str] | None:
-    if not MODEL_PATH.exists():
+    p = _active_model_path()
+    if p is None:
         return None
-    return list(joblib.load(MODEL_PATH)["cols"])
+    return list(joblib.load(p)["cols"])
 
 
 def _seed_sentiment(store) -> None:
