@@ -50,6 +50,33 @@ class NewsStage(Stage):
             pool = pool[:cap]
         ctx.llm_pool = pool  # type: ignore[attr-defined]
 
+        # P0-3（2026-10-25 审查，已复核·证实）：**新闻抓取与 LLM 解耦**。
+        # 抓取是纯网络 I/O（东财/新浪公告），不花 LLM 一分钱，却是
+        # 「立案调查等关键词硬过滤」与「新闻情绪强利空卖出」的**唯一数据来源**。
+        # 旧实现把抓取放在 `if not llm.enabled: return` 之后 → 关掉 LLM 后新闻表
+        # 停在 2026-09-29，两道防线同时静默失效 26 天。
+        concurrency = int(ctx.cfg["llm"].get("agent_concurrency", 3))
+        try:
+            _news_rows: list[dict] = []
+            with ThreadPoolExecutor(max_workers=concurrency) as ex:
+                futures = {sym: ex.submit(run_with_deadline,
+                                          lambda s=sym: ctx.provider.news(s), 15,
+                                          default=None, desc=f"新闻 {sym}")
+                           for sym in pool}
+                for sym in pool:
+                    try:
+                        ndf = futures[sym].result(timeout=30)
+                        if ndf is not None and not ndf.empty:
+                            _news_rows.extend(ndf.to_dict("records"))
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("新闻获取失败 %s: %s", sym, e)
+            if _news_rows:
+                ctx.store.upsert_news(_news_rows)
+                logger.info("[%s] 新闻抓取入库 %d 条（不依赖 LLM）",
+                            ctx.cycle_id, len(_news_rows))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("新闻抓取阶段失败（不影响周期）: %s", e)
+
         if not ctx.cfg["llm"].get("enabled", True):
             ctx.llm_available = False
             ctx.llm_degraded_reason = "llm.enabled=false"
@@ -68,22 +95,7 @@ class NewsStage(Stage):
             ctx.llm_client = client
             tracker = make_tracker(ctx.cfg, ctx.store)
             client.usage_hook = tracker.hook
-            # 新闻（as-of 过滤后）+ 情绪 —— 抓取并行（网络 IO 为主）
-            concurrency = int(ctx.cfg["llm"].get("agent_concurrency", 3))
-            news_rows: list[dict] = []
-            with ThreadPoolExecutor(max_workers=concurrency) as ex:
-                futures = {sym: ex.submit(run_with_deadline,
-                                          lambda s=sym: ctx.provider.news(s), 15,
-                                          default=None, desc=f"新闻 {sym}")
-                           for sym in pool}
-                for sym in pool:
-                    try:
-                        ndf = futures[sym].result(timeout=30)
-                        if ndf is not None and not ndf.empty:
-                            news_rows.extend(ndf.to_dict("records"))
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning("新闻获取失败 %s: %s", sym, e)
-            ctx.store.upsert_news(news_rows)
+            # 新闻已在 LLM 检查之前抓取并入库（P0-3）；这里只做情绪打分。
             news_view = ctx.view.news(pool) if ctx.view is not None else pd.DataFrame()
             if not news_view.empty:
                 # 先读缓存（任一版本最近结果），未命中的新闻才调 LLM

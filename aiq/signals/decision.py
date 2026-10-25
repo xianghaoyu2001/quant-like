@@ -434,21 +434,29 @@ def build_decision_chain(cfg: dict,
                 for _s, _n in news_scores.items():
                     if _n is not None and _n <= _event_thr:
                         _bad_news[_s] = f"新闻情绪 {_n:.2f} 重大利空"
-            if _bad_news:
-                _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
-                # P（2026-08-16 回放未来函数修复）：利空查询加上界（决策时刻）——
-                # 回放历史日期时无上界会把决策日之后发布的立案调查等公告拉进来，
-                # 历史买入被未来利空误杀。REPLACE 兼容历史空格格式（同 load_news）。
-                _nrows = store.query(
-                    "SELECT symbol, title FROM news "
-                    "WHERE REPLACE(publish_time, ' ', 'T')>=? "
-                    "AND REPLACE(publish_time, ' ', 'T')<=?",
-                    (f"{_d}T00:00:00", _asof_upper(now)))
-                for _nr in _nrows:
-                    _sym = str(_nr["symbol"] or "").zfill(6)
-                    _t = str(_nr["title"] or "")
-                    if any(_k in _t for _k in _hard_bad):
-                        _bad_news[_sym] = f"公告标题含硬性利空：{_t[:40]}"
+            # P0-3（2026-10-25 审查，已复核·证实）：**关键词硬过滤不得依赖 news_scores**。
+            # 旧实现把整段嵌在 `if _bad_news:` 里，而 _bad_news 只由 LLM 情绪分产生
+            # → llm.enabled=false 期间 news_scores 恒空 → 立案调查/退市风险等硬利空
+            # 从 2026-09-29 起 26 天零拦截。叠加"新闻表本身也不再更新"形成双重失效。
+            # 关键词匹配只需要 news 表，与 LLM 无关，必须无条件执行。
+            _d = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
+            # P（2026-08-16 回放未来函数修复）：利空查询加上界（决策时刻）——
+            # 回放历史日期时无上界会把决策日之后发布的立案调查等公告拉进来，
+            # 历史买入被未来利空误杀。REPLACE 兼容历史空格格式（同 load_news）。
+            _nrows = store.query(
+                "SELECT symbol, title FROM news "
+                "WHERE REPLACE(publish_time, ' ', 'T')>=? "
+                "AND REPLACE(publish_time, ' ', 'T')<=?",
+                (f"{_d}T00:00:00", _asof_upper(now)))
+            _kw_hits = 0
+            for _nr in _nrows:
+                _sym = str(_nr["symbol"] or "").zfill(6)
+                _t = str(_nr["title"] or "")
+                if any(_k in _t for _k in _hard_bad):
+                    _bad_news[_sym] = f"公告标题含硬性利空：{_t[:40]}"
+                    _kw_hits += 1
+            if _kw_hits:
+                logger.warning("关键词硬过滤命中 %d 只（不受 llm.enabled 影响）", _kw_hits)
             _blocked_bad = 0
             for _r in recs:
                 if _r["action"] == "buy" and _r["symbol"] in _bad_news:

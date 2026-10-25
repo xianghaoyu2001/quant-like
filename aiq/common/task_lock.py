@@ -20,13 +20,26 @@ _locks: dict[str, threading.Lock] = {}
 def _pid_alive(pid: int) -> bool:
     """进程存活检查（Windows 用 OpenProcess，避免 os.kill(pid,0) 的 CTRL_C 副作用）。"""
     if os.name == "nt":
+        # P1-7（2026-10-25 审查，已复核·证实）：仅凭 OpenProcess 成功就判"存活"
+        # 会把**僵尸**（已退出但句柄/进程对象尚未释放）当成活进程 → 任务锁被
+        # 永久占用 → 之后的训练/回测恒 `skipped_busy`（现象：任务"成功"了但
+        # 进度停在某个百分比不再前进）。必须再查 GetExitCodeProcess，只有仍是
+        # STILL_ACTIVE(259) 才算活。
         import ctypes
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not h:
             return False
-        ctypes.windll.kernel32.CloseHandle(h)
-        return True
+        try:
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            if not ok:
+                return False
+            return int(code.value) == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True

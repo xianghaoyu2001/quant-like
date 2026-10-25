@@ -208,6 +208,88 @@ class SinaProvider:
         return pd.DataFrame(sorted(rows, key=lambda r: r["trade_date"]))
 
 
+# ---------------------------------------------------------------------------
+# 东财（akshare 版）归一化
+# ---------------------------------------------------------------------------
+# P1-10（2026-10-25 审查，已复核·证实）：这三个函数在 2026-10 的"死代码清理"中被
+# 删除，但 spot_snapshot / daily_hist / news 的**降级分支仍在调用** → 东财一解封就
+# NameError；异常被 `_em_trip()` 捕获后把通道**自锁 5 分钟**，表现为"解封后依然拿
+# 不到数据"，且日志只留一句 warning。现按 EmQuoteProvider 的输出口径重建，
+# akshare 返回的是中文列名原始 DataFrame，这里负责转标准列。
+_EM_SPOT_MAP = {
+    "代码": "symbol", "名称": "name", "最新价": "price", "昨收": "prev_close",
+    "今开": "open", "最高": "high", "最低": "low", "成交量": "volume",
+    "成交额": "amount", "涨跌幅": "change_pct", "换手率": "turnover_rate",
+    "市盈率-动态": "pe", "市净率": "pb", "总市值": "market_cap",
+    "流通市值": "float_cap",
+}
+
+_EM_BAR_MAP = {
+    "日期": "trade_date", "开盘": "open", "收盘": "close", "最高": "high",
+    "最低": "low", "成交量": "volume", "成交额": "amount",
+    "涨跌幅": "change_pct", "换手率": "turnover_rate",
+}
+
+_EM_NEWS_MAP = {
+    "新闻标题": "title", "新闻内容": "content", "发布时间": "publish_time",
+    "文章来源": "source", "新闻链接": "url",
+}
+
+
+def _norm_em_spot(df: pd.DataFrame) -> pd.DataFrame:
+    """akshare 全市场快照 → 标准快照列（与 EmQuoteProvider.spot_snapshot 同口径）。"""
+    out = df.rename(columns=_EM_SPOT_MAP)
+    keep = [c for c in _EM_SPOT_MAP.values() if c in out.columns]
+    if "symbol" not in keep:
+        return pd.DataFrame()
+    out = out[keep].copy()
+    out["symbol"] = out["symbol"].astype(str).str.zfill(6)
+    for c in keep:
+        if c not in ("symbol", "name"):
+            out[c] = pd.to_numeric(out[c], errors="coerce")
+    return out.reset_index(drop=True)
+
+
+def _norm_em_bars(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
+    """akshare 个股日线（adjust=qfq）→ 标准日线列。
+
+    单位：akshare 的"成交量"是**手**（1 手 = 100 股），统一 ×100 换成股，
+    与 baostock / sina 的口径一致（否则量类特征差 100 倍）。
+    """
+    out = df.rename(columns=_EM_BAR_MAP)
+    out["symbol"] = str(symbol).zfill(6)
+    keep = ["symbol"] + [c for c in _EM_BAR_MAP.values() if c in out.columns]
+    out = out[[c for c in keep if c in out.columns]].copy()
+    if "trade_date" not in out.columns:
+        return pd.DataFrame()
+    out["trade_date"] = pd.to_datetime(
+        out["trade_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    for c in out.columns:
+        if c not in ("symbol", "trade_date"):
+            out[c] = pd.to_numeric(out[c], errors="coerce")
+    if "volume" in out.columns:
+        out["volume"] = out["volume"] * 100.0
+    return out.dropna(subset=["trade_date"]).reset_index(drop=True)
+
+
+def _norm_em_news(symbol: str, df: pd.DataFrame) -> pd.DataFrame:
+    """akshare 个股新闻 → 标准新闻列（与 EmQuoteProvider.news 同口径）。"""
+    out = df.rename(columns=_EM_NEWS_MAP)
+    out["symbol"] = str(symbol).zfill(6)
+    if "title" not in out.columns:
+        return pd.DataFrame()
+    for c, default in (("content", ""), ("source", "eastmoney"), ("url", ""),
+                       ("publish_time", "")):
+        if c not in out.columns:
+            out[c] = default
+    out = out[["symbol", "title", "content", "publish_time",
+               "source", "url"]].copy()
+    out["publish_time"] = (out["publish_time"].astype(str)
+                           .str.replace(" ", "T", regex=False).str.slice(0, 19))
+    out = out[out["title"].astype(str).str.len() > 0]
+    return out.reset_index(drop=True)
+
+
 class EmQuoteProvider:
     """东财直连抓取器（绕开被封锁的 push2 CDN 节点）。
 
