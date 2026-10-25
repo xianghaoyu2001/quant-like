@@ -366,6 +366,13 @@ class SqliteStore:
             for _ddl in (
                 "CREATE INDEX IF NOT EXISTS idx_daily_bar_date ON daily_bar(trade_date)",
                 "CREATE INDEX IF NOT EXISTS idx_daily_val_date ON daily_valuation(trade_date)",
+            # P2-3（2026-10-25 审查）：估值新鲜度自检要 `MAX(trade_date) WHERE
+            # data_version=? AND pe_ttm IS NOT NULL`。普通索引无法同时服务
+            # data_version + pe_ttm IS NOT NULL → 退化成 666 万行全表 SCAN（实测
+            # 8.2s，期间持全局 RLock 阻塞所有读写）。部分索引把索引本身限定在
+            # 有 pe_ttm 的行上，MAX 变成一次索引尾部 seek。
+            "CREATE INDEX IF NOT EXISTS idx_daily_val_pe_date "
+            "ON daily_valuation(data_version, trade_date) WHERE pe_ttm IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS idx_signal_profile_ts ON signal(profile, ts)",
                 "CREATE INDEX IF NOT EXISTS idx_reco_profile_ts ON recommendation(profile, ts)",
                 "CREATE INDEX IF NOT EXISTS idx_model_profile ON model_registry(profile, kind, trained_at)",

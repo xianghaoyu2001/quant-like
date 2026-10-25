@@ -132,9 +132,14 @@ def check_valuation_freshness(store: SqliteStore, data_version: str,
     last_td = (store.query_one(
         "SELECT MAX(trade_date) AS d FROM daily_bar WHERE trade_date<=?", (today,)) or {}
     ).get("d")
+    # P2-3（2026-10-25 审查，已复核·证实）：旧实现这条查询带
+    # `SUM(turnover_rate IS NOT NULL)`，对 666 万行**全表 SCAN 实测 8,227ms**，
+    # 且 SqliteStore 是单连接 + RLock → 期间同进程所有读写排队。
+    # 而那个 SUM 的返回值**从未被使用**（换手率/市值另有下方 @trade_date 的受限
+    # 查询判定）。去掉它，并配合部分索引 idx_daily_val_pe_date 让 MAX 走索引。
     row = store.query_one(
-        "SELECT MAX(trade_date) AS mx, SUM(turnover_rate IS NOT NULL) AS tr_n "
-        "FROM daily_valuation WHERE data_version=? AND pe_ttm IS NOT NULL", (data_version,))
+        "SELECT MAX(trade_date) AS mx FROM daily_valuation "
+        "WHERE data_version=? AND pe_ttm IS NOT NULL", (data_version,))
     mx = (row or {}).get("mx")
     if not mx:
         return False, "daily_valuation 无 pe_ttm 数据（从未回补）"

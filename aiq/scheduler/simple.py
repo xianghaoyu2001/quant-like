@@ -51,8 +51,12 @@ def parse_spec(spec: str) -> tuple[int | None, int, int]:
     return _WEEKDAY.get(day.lower(), None), int(hh), int(mm)
 
 
+# P2-20（2026-10-25 审查，已复核·证实）：允许的**补跑宽限**（分钟）。
+_GRACE_MINUTES = 15
+
+
 def match(now: datetime, spec: str) -> bool:
-    """当前时刻是否命中 spec（分钟级窗口）。"""
+    """当前时刻是否**精确命中** spec 的分钟（保留给需要严格判定的调用方）。"""
     wd, hh, mm = parse_spec(spec)
     if now.hour != hh or now.minute != mm:
         return False
@@ -61,10 +65,52 @@ def match(now: datetime, spec: str) -> bool:
     return now.weekday() < 5  # 未指定星期 = 工作日（周一~周五）
 
 
+def _target_today(now: datetime, spec: str) -> datetime | None:
+    """今日该 spec 的目标时刻；若 spec 的星期与今日不符返回 None。"""
+    wd, hh, mm = parse_spec(spec)
+    if wd is not None:
+        if now.weekday() != wd:
+            return None
+    elif now.weekday() >= 5:
+        return None
+    return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def should_fire(now: datetime, spec: str,
+                grace_minutes: int = _GRACE_MINUTES) -> bool:
+    """是否落在触发窗口 [目标时刻, 目标时刻+宽限] 内（P2-20）。
+
+    旧实现要求 `now.hour==hh and now.minute==mm`（精确到分钟），而 tick 间隔
+    20 秒、`_fired` 按日去重且**无补跑** —— 只要主循环在目标那一分钟没跑到
+    （大作业持 GIL、进程刚被拉起、线程争用），该槽位就**永久静默丢弃**。
+    实证：10-23 的 14:00 槽位连 skip 行都没有，liveness 14:56 才以
+    "最近成功周期 116 分钟 > 90"告警，止损/止盈空窗近 2 小时。
+    """
+    tgt = _target_today(now, spec)
+    if tgt is None:
+        return False
+    delta = (now - tgt).total_seconds()
+    return 0 <= delta <= max(0, int(grace_minutes)) * 60
+
+
+def missed(now: datetime, spec: str,
+           grace_minutes: int = _GRACE_MINUTES) -> bool:
+    """今日该槽位是否已**彻底错过**（超出宽限仍未执行）——用于告警，不补跑。
+
+    宽限之外不再补跑是刻意的：60 分钟间隔的盘中作业若补跑 40 分钟前的槽位，
+    会与下一槽位撞车，历史/推送语义都会乱。所以只把"静默丢失"变成"显式告警"。
+    """
+    tgt = _target_today(now, spec)
+    if tgt is None:
+        return False
+    return (now - tgt).total_seconds() > max(0, int(grace_minutes)) * 60
+
+
 class SimpleScheduler:
     def __init__(self, jobs: list[Job]):
         self.jobs = jobs
         self._fired: dict[str, str] = {}     # job_id -> date（按日去重）
+        self._missed: dict[str, str] = {}    # job_id -> date（已告警过"错过"的日子）
         self._running: set[str] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -78,7 +124,15 @@ class SimpleScheduler:
         for job in self.jobs:
             if self._fired.get(job.job_id) == day:
                 continue  # 今日已执行
-            if not match(now, job.spec):
+            if not should_fire(now, job.spec):
+                # P2-20：超出宽限仍未执行 → 每天告警一次（把静默丢失变显式）
+                if (missed(now, job.spec)
+                        and self._missed.get(job.job_id) != day):
+                    self._missed[job.job_id] = day
+                    logger.warning(
+                        "job %s 错过今日 %s 槽位（宽限 %d 分钟内容器未能执行）"
+                        "——查调度主循环是否停滞、进程是否被拉起",
+                        job.job_id, job.spec, _GRACE_MINUTES)
                 continue
             with self._lock:
                 if job.job_id in self._running:
