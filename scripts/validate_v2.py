@@ -94,17 +94,30 @@ def main(argv: list[str]) -> int:
     cfg = load_config()
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
 
-    active = store.query_one(
-        "SELECT COUNT(*) n FROM instrument WHERE status='active'")["n"]
+    # 判据分母只算**交易池内**的标的：北交所（920/8xx/4xx）baostock 不支持、
+    # 且本系统的 universe.boards 里也没有它（见 config.yaml profiles.*.boards），
+    # 把它们算进分母会让判据永远不可能达标——那是"不支持"而不是"数据损伤"。
+    act_rows = store.query(
+        "SELECT symbol FROM instrument WHERE status='active'")
+    active_all = len(act_rows)
+    _trade = [r["symbol"] for r in act_rows
+              if not str(r["symbol"]).startswith(("920", "8", "4"))]
+    active = len(_trade)
     res = analyse(store, args.dv, args.start)
     if not res.get("rows"):
         print(f"[{args.dv}] 无数据")
         return 1
 
-    cover = res["symbols"] / max(active, 1)
+    # 覆盖只对交易池内标的计算
+    v2_syms = {r["symbol"] for r in store.query(
+        "SELECT DISTINCT symbol FROM daily_bar WHERE data_version=?", (args.dv,))}
+    covered = len(v2_syms & set(_trade))
+    cover = covered / max(active, 1)
     print(f"=== {args.dv} 校验（窗口 {args.start} ~ 至今）===")
-    print(f"  覆盖: {res['symbols']:,} 只 / active {active:,} 只 = {cover:.1%}"
+    print(f"  覆盖(交易池): {covered:,} / {active:,} = {cover:.1%}"
           f"  {'OK' if cover >= 0.99 else '不足 99%（切换判据未满足）'}")
+    print(f"  全 active: {res['symbols']:,} / {active_all:,}"
+          f"（差额主要为北交所 {active_all - active} 只，源不支持且不在交易池）")
     print(f"  总行数: {res['rows']:,}")
     print(f"  超涨跌幅限制的日收益: {res['bad_all']:,} 行")
     print(f"    其中合法事件（新股前5日/长期停牌复牌）: {res['bad_legit']:,}")
