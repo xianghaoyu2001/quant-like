@@ -54,7 +54,9 @@ ml:
   feature_workers: 16                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
   cv_folds: 2                       # walk-forward 折数
   # P1-12：服务器配置此前缺这两个键（repo 独有）
-  tree_count_selection: walk_forward_median
+  tree_count_selection: fixed
+  # 2026-10-25 验证集标定：main 200 / star 100（见 config_schema 注释）
+  fixed_n_estimators: 200
   drop_features: []
                                     # P（2026-10-23）：4→2 提速。折数只用于
                                     # tree_count_selection=walk_forward_median 的稳健
@@ -205,6 +207,7 @@ push:
   alert_drop_pct: 3.0               # 持仓盘中跌幅 ≥ 此值（%）即时告警
   # 2026-10-25：服务器不推送，但配置需与 repo 同构（契约测试）
   weixin_enabled: false
+  heartbeat_enabled: true   # 每日首周期必发心跳邮件（无信号也发）
 
   webhook_url: ""                   # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
 
@@ -322,6 +325,7 @@ profiles:
       # 保留行业相对差异），让模型能表达"哪个行业在走强"。
       # 主板轨保留行业中性（8 只持仓、行业分散，行业中性有效）。
       label_industry_neutral: false
+      fixed_n_estimators: 100   # 星轨容量标定
   main:
     enabled: true
     label: 普通A股

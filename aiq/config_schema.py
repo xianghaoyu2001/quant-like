@@ -197,8 +197,16 @@ class MlConfig(BaseModel):
     regime_models: bool = False
     lgb_params: LgbParams = Field(default_factory=LgbParams)
     cv_folds: int = 4
+    # 2026-10-25：新增 "fixed"。实测根因：早停的 best_iteration 是"验证集逐日 IC
+    # 曲线的 argmax"，在 ~500 只的小验证集上该位置基本由噪声决定（科创轨两折
+    # [66, 6] → 中位数 36 棵 = 严重欠拟合，十分位单调性 -0.103；主轨 [630, 45] →
+    # 338 棵）。容量是超参数，应在验证集上**标定后锁死**，不能让噪声每次重新决定。
+    # 标定结论（2026-10-25，85 缓存特征，验证集 IC）：
+    #   main: 100→0.1194 / 200→0.1205(最优) / 300→0.1196 / 500→0.1191
+    #   star: 100→0.0919(最优) / 200→0.0895 / 300→0.0866 / 500→0.0854
     tree_count_selection: Literal["walk_forward_median", "seed_median_terminal",
-                                  "terminal"] = "walk_forward_median"
+                                  "terminal", "fixed"] = "walk_forward_median"
+    fixed_n_estimators: int = 0      # >0 且 selection="fixed" 时用它作为回灌树数
     n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
     sample_decay_halflife_days: int = 365  # 样本时间衰减半衰期（0 = 不衰减）
     refit_full: bool = True          # M1：验证集选定树数后在 train+valid 全窗口
@@ -416,6 +424,10 @@ class PushConfig(BaseModel):
     # 邮件成功 133/134（99.3%），故可关闭微信直接走邮件（省一次白等 + 少堆 failed 噪音）。
     weixin_enabled: bool = True     # 默认 true 保持旧行为；生产配置已设为 false
 
+    # 2026-10-25 用户要求"明早必须收到邮件"：only_on_signal 模式下无信号就零推送，
+    # 用户无法区分"今天没信号"和"系统挂了"。每日**首个周期**无条件发一封心跳，
+    # 含状态/股票池/信号数/模型版本/数据版本——这是运维可观测性，不是营销推送。
+    heartbeat_enabled: bool = True
 
 class ScheduleConfig(BaseModel):
     timezone: str = "Asia/Shanghai"

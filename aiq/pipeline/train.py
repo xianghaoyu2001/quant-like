@@ -1035,7 +1035,14 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         if refit_full:
             terminal_it = int(art_sel.metrics.get("best_iteration") or 0)
             cv_it = int((cv_report or {}).get("best_iteration") or 0)
-            if tree_count_selection == "walk_forward_median" and cv_it >= 1:
+            _fixed = int(cfg["ml"].get("fixed_n_estimators") or 0)
+            if tree_count_selection == "fixed" and _fixed >= 1:
+                # 2026-10-25：容量锁死。早停 argmax 在小验证集上由噪声主导，
+                # 实测科创轨被掐到 36 棵（十分位单调性 -0.103）、主轨 338 棵。
+                # 容量改为在验证集上标定后写进配置（可按 profile 覆盖）。
+                best_it = _fixed
+                tree_count_source = "fixed_validated"
+            elif tree_count_selection == "walk_forward_median" and cv_it >= 1:
                 best_it = cv_it
                 tree_count_source = "walk_forward_median"
             else:

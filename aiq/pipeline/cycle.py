@@ -407,6 +407,7 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
             logger.error("周期 %s 失败: %s", cycle_id, ctx.error)
             store.log_cycle(cycle_id, now.isoformat(), duration,
                             ctx.n_universe, ctx.n_recs, "error", ctx.error)
+            _maybe_heartbeat(store, cfg, cycle_id, now, ctx)   # 失败也要通知
             return {"status": "error", "cycle_id": cycle_id, "error": ctx.error}
 
         prog("完成", 100, f"周期完成：{ctx.n_recs} 条买卖信号", status="done")
@@ -415,6 +416,7 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
                     f"（降级：{ctx.llm_degraded_reason}）" if ctx.llm_degraded_reason else "")
         store.log_cycle(cycle_id, now.isoformat(), duration,
                         ctx.n_universe, ctx.n_recs, "ok", None)
+        _maybe_heartbeat(store, cfg, cycle_id, now, ctx)
         return {"status": "ok", "cycle_id": cycle_id,
                 "n_universe": ctx.n_universe, "n_recs": ctx.n_recs}
     except Exception as _te:  # noqa: BLE001
@@ -424,6 +426,57 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
                 "error": f"收尾失败: {_te}"}
     finally:
         _release_cycle_lock(cfg)
+
+
+def _maybe_heartbeat(store, cfg, cycle_id: str, now, ctx) -> None:
+    """每日首个周期发一封心跳邮件（无信号也发）。
+
+    2026-10-25 用户要求："明早必须收到邮件"。`push.mode=only_on_signal` 下
+    无信号 → 零推送 → 用户无法区分"今天没机会"和"程序挂了"。心跳只发每日首次，
+    不刷屏；失败不影响周期结果。
+    """
+    try:
+        if not bool((cfg.get("push") or {}).get("heartbeat_enabled", True)):
+            return
+        since = now.strftime("%Y-%m-%d 00:00:00")
+        n = store.query_one(
+            "SELECT COUNT(*) AS n FROM push_log WHERE channel='email' "
+            "AND title LIKE '%心跳%' AND ts>=?", (since,))["n"]
+        if n:
+            return
+        from aiq.ml import registry as _reg
+        try:
+            dv = _reg.current_data_version()
+        except Exception:  # noqa: BLE001
+            dv = "?"
+        rows = store.query(
+            "SELECT profile, model_version FROM model_registry "
+            "WHERE kind='lgb' AND regime IS NULL AND (status IS NULL OR status!='retired') "
+            "ORDER BY trained_at DESC")
+        seen, models = set(), []
+        for r in rows:
+            pf = r["profile"] or "?"
+            if pf in seen:
+                continue
+            seen.add(pf)
+            models.append(f"{pf}={r['model_version']}")
+        status_cn = {"ok": "正常完成", "error": "失败"}.get(ctx.status, ctx.status)
+        title = f"AIQ 周期心跳 {now.strftime('%m-%d %H:%M')} {status_cn}"
+        text = (f"周期 ID: {cycle_id}\n"
+                f"状态: {status_cn}\n"
+                f"股票池: {ctx.n_universe} 只\n"
+                f"信号数: {ctx.n_recs}\n"
+                f"数据版本: {dv}\n"
+                f"现役模型: {', '.join(models) or '无'}\n"
+                f"降级原因: {ctx.llm_degraded_reason or '无'}\n"
+                f"错误: {ctx.error or '无'}\n\n"
+                "本邮件由每日首周期自动发送（push.heartbeat_enabled），"
+                "收到即说明程序在正常运行。")
+        from aiq.notify.notifier import push_with_fallback
+        ok = push_with_fallback(store, title, text, cfg=cfg)
+        logger.info("[%s] 心跳邮件 %s", cycle_id, "已发送" if ok else "发送失败")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("心跳邮件失败（不影响周期）: %s", e)
 
 
 def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,

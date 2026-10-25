@@ -48,7 +48,9 @@ ml:
   feature_workers: 0                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
   cv_folds: 4                       # walk-forward 折数（便携版为 2：训练机内存差异，
                                     # 见 tests/test_config_contract.py 的允许差异清单）
-  tree_count_selection: walk_forward_median  # 用各折稳健树数中位数回灌，避免终端窗口过拟合
+  tree_count_selection: fixed  # 用各折稳健树数中位数回灌，避免终端窗口过拟合
+  # 2026-10-25 验证集标定：main 200 / star 100（见 config_schema 注释）
+  fixed_n_estimators: 200
   n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
   sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
   refit_full: true                  # M1（2026-08-16）：验证集选定树数后在 train+valid 全窗口
@@ -187,6 +189,7 @@ push:
   # 2026-10-25：实测 168 次推送微信失败 140 次(84%)、邮件 133/134 成功(99.3%)
   # → 关闭微信直接发邮件，不再白等也不往 push_log 堆 failed 噪音。
   weixin_enabled: false
+  heartbeat_enabled: true   # 每日首周期必发心跳邮件（无信号也发）
 
 schedule:
   timezone: Asia/Shanghai
@@ -278,6 +281,7 @@ profiles:
       # 且 eval_ab 未合并 profile → star 轨所有 A/B 结论曾测在错误的行业中性目标上
       # （P1-4 已修）。
       label_industry_neutral: false
+      fixed_n_estimators: 100   # 星轨容量标定
   main:
     enabled: true
     label: 普通A股
