@@ -344,7 +344,11 @@ def build_decision_chain(cfg: dict,
     _ind_cfg = sig.get("industry_selection") or {}
     _ind_cap = int(_ind_cfg.get("max_per_industry")
                    or sig.get("max_per_industry_topk", 2) or 0)
-    _ind_on = bool(_ind_cfg.get("enabled", _ind_cap > 0)) and _ind_cap > 0
+    # P2-15（2026-10-25 审查）：**默认关闭**（此前默认 True，与 combine 的 docstring
+    # "默认关闭 = 与旧行为逐位一致"直接矛盾）。研究侧该改动的净 alpha t=1.50，
+    # 未达采纳线（≥2.5）；且生产库 0 条"行业补位"理由 = 部署版从未真正走过这条路径。
+    # 新构建上线会**首次激活未验证行为**——必须先显式开启（config 里 enabled: true）。
+    _ind_on = bool(_ind_cfg.get("enabled", False)) and _ind_cap > 0
     # 行业映射有**两个**消费方：选股阶段（_ind_on）和漏斗末端的行业贝塔闸门。
     # 旧实现只在 _ind_on 时加载，导致"选股关、贝塔开"时闸门拿到 None 静默空转
     # （test_chain_beta_gate_only_when_enabled 暴露）。

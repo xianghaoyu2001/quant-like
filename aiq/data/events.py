@@ -192,9 +192,14 @@ def load_events_asof(store: SqliteStore, date: str,
             f"SELECT symbol, change_pct_max, change_pct_min FROM forecast_event "
             f"WHERE announce_date<=?{sym_clause} "
             f"ORDER BY announce_date DESC", params)
+        # P2-1（2026-10-25 审查）：as-of 语义是"取**最近一次**已公告的预告"。
+        # 旧实现按 announce_date DESC 取行后**逐行无条件赋值** → 最后一次赋值
+        # 来自**最旧**的一行，等于整个 as-of 取反。当前每 symbol 仅 1 行故未显形，
+        # 表积累后会静默出错。改为"已有值就不再覆盖"（DESC 下第一行即最新）。
         for r in fc:
             d = out.setdefault(r["symbol"], {})
-            d.setdefault("f_forecast_change_pct", None)
+            if d.get("f_forecast_change_pct") is not None:
+                continue
             mx, mn = r["change_pct_max"], r["change_pct_min"]
             if mx is not None or mn is not None:
                 d["f_forecast_change_pct"] = (float(mx or 0) + float(mn or 0)) / 2

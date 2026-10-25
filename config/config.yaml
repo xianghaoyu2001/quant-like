@@ -251,7 +251,7 @@ profiles:
       max_star_frac: 0             # 双轨后该参数语义消失
       max_drop: 2
       industry_selection:              # P1-12：只存在于便携版的配额层
-        enabled: true
+        enabled: false
         max_per_industry: 2
       regime:
         neutral: {position_frac: 0.25}
@@ -293,7 +293,10 @@ profiles:
       max_star_frac: 0
       max_drop: 2
       industry_selection:              # P1-12：只存在于便携版的配额层
-        enabled: true
+        # P2-15：默认关闭。研究侧净 alpha t=1.50 未达采纳线（≥2.5），
+        # 且生产从未实际走过该路径（DB 0 条"行业补位"理由）——
+        # 新构建上线不应首次激活一个未验证的行为。
+        enabled: false
         max_per_industry: 2
       regime:
         neutral: {position_frac: 0.12}
