@@ -469,6 +469,41 @@ class AppConfig(BaseModel):
         return self
 
 
+# profile 段允许的元字段 + 可覆盖的子段（与 profiles.profile_cfg 的可覆盖段一致）
+_PROFILE_META_KEYS = frozenset({
+    "enabled", "label", "boards", "account_name", "initial_capital",
+})
+_PROFILE_SECTION_MODELS = {
+    "signals": "SignalsConfig",
+    "risk_rules": "RiskRulesConfig",
+    "ml": "MlConfig",
+    "llm": "LlmConfig",
+    "paper": "PaperConfig",
+    "universe": "UniverseConfig",
+    "push": "PushConfig",
+}
+
+
+def _warn_profile_unknown(profiles: dict, warnings: list[str], warn_fn) -> None:
+    """逐个 profile 检查未知键与各子段的未知键（P2-32）。"""
+    import sys as _sys
+
+    _mod = _sys.modules[__name__]
+    for _name, _spec in (profiles or {}).items():
+        if not isinstance(_spec, dict):
+            continue
+        for _k in _spec:
+            if _k not in _PROFILE_META_KEYS and _k not in _PROFILE_SECTION_MODELS:
+                warnings.append(f"未知配置项 profiles.{_name}.{_k}（已忽略）")
+        for _sec, _model_name in _PROFILE_SECTION_MODELS.items():
+            _d = _spec.get(_sec)
+            if not isinstance(_d, dict):
+                continue
+            _model = getattr(_mod, _model_name, None)
+            if _model is not None:
+                warn_fn(_model, _d, f"profiles.{_name}.{_sec}.")
+
+
 def validate_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """校验原始 dict 配置，返回 (规范化的 dict, 警告列表)。
 
@@ -495,6 +530,11 @@ def validate_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         _warn_unknown(PushConfig, raw.get("push", {}), "push.")
         _warn_unknown(ScheduleConfig, raw.get("schedule", {}), "schedule.")
         _warn_unknown(LoggingConfig, raw.get("logging", {}), "logging.")
+        # P2-32（2026-10-25 审查）：**profiles 段此前完全绕过校验**——`_warn_unknown`
+        # 只查上面 12 个基础段，而生产实际生效的恰恰是 profiles 里的覆盖
+        # （label_industry_neutral / industry_selection / drop_features …）。
+        # 拼错一个键会**静默丢弃**，类型错则盘中崩而非启动报错。
+        _warn_profile_unknown(raw.get("profiles") or {}, warnings, _warn_unknown)
         cfg = AppConfig(**raw)
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"配置校验失败：{e}") from e

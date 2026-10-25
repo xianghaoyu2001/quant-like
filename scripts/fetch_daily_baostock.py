@@ -25,7 +25,10 @@ from aiq.ml import registry  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-FIELDS = "date,open,high,low,close,volume,amount,turn,pctChg"
+# P2-4 缺口（2026-10-25 审查）：必须带 `tradestatus` 才能判定停牌。
+# 旧实现 `"suspended": 0` 是**硬编码**——存储层虽已改成 COALESCE 保护"未提供"，
+# 但这里显式给了 0，等于每次重跑都把真停牌标记清零。
+FIELDS = "date,open,high,low,close,volume,amount,turn,pctChg,tradestatus"
 FIELDS_RAW = "date,close"   # 不复权收盘价（用于真实涨跌停价）
 
 
@@ -78,7 +81,9 @@ def _worker(args: tuple[list[str], str, str, str, set[str]]) -> list[dict]:
                     "amount": float(r[6]) if r[6] else None,
                     "limit_up": round(prev_close * (1 + ratio), 2) if prev_close else None,
                     "limit_down": round(prev_close * (1 - ratio), 2) if prev_close else None,
-                    "suspended": 0,
+                    # baostock tradestatus: "0"=停牌, "1"=正常交易（权威字段）
+                    "suspended": (None if len(r) <= 9 or r[9] == ""
+                                  else (1 if str(r[9]) == "0" else 0)),
                 })
                 prev_raw_adj = close
                 if r[0] in raw_close:

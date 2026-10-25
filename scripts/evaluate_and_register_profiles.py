@@ -222,7 +222,10 @@ def main() -> int:
             # 不是评估窗口末端（09-16）——否则 walk_forward.model_for_date 会
             # 误判该模型可用于 09-17 以后的日期，造成回放前视。
             "train_end_date": str(all_dates[-1]), "regime": None, "profile": pf,
-        })
+        # P1-6 缺口（2026-10-25 审查）：**必须传 keep_active**。不传则落到默认 1 →
+        # 同桶只留最新 1 代 active，直接把 auto_ensemble_k=3 的时序集成打回单模型
+        # （ml.py 现在会告警，但功能已降级）。K 与 train.py 保持一致。
+        }, keep_active=int((cfg.get("ml") or {}).get("auto_ensemble_k", 1) or 1))
         print(f"  已注册：{ver}（profile={pf}，status=active）")
 
     print("\n" + json.dumps(results, ensure_ascii=False, indent=2, default=str))

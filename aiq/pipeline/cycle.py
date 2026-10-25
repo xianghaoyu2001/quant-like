@@ -52,15 +52,29 @@ def _lock_ttl_minutes(cfg: dict) -> float:
 
 
 def _pid_alive(pid: int) -> bool:
-    """进程存活检查（Windows 用 OpenProcess，os.kill(pid,0) 会误发 CTRL_C_EVENT）。"""
+    """进程存活检查（Windows）。
+
+    P1-7①（2026-10-25 审查）：**必须与 aiq.common.task_lock._pid_alive 同修**。
+    本轮只修了 task_lock 那一处，cycle.py 与 scheduler/manager.py 两处复制仍是
+    "OpenProcess 成功即存活"——同一僵尸进程（已退出但句柄未释放）在这里仍判活。
+    后果：周期锁靠 45 分钟 TTL 兜底（不会永久占死），但会白等一个周期。
+    """
     if os.name == "nt":
         import ctypes
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not h:
             return False
-        ctypes.windll.kernel32.CloseHandle(h)
-        return True
+        try:
+            code = ctypes.c_ulong(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            if not ok:
+                return False
+            return int(code.value) == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
