@@ -27,7 +27,11 @@ SCP = r"C:\Windows\System32\OpenSSH\scp.exe"
 
 
 def run(cmd: list[str]) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    # 2026-10-26：**必须显式指定 utf-8**。远端 `json.dumps(..., ensure_ascii=False)`
+    # 输出含中文（metrics_json 里的 label_mode/reasons），而 Windows 默认用 GBK 解码
+    # → 读线程抛 UnicodeDecodeError，stdout 变成 None → json.loads(None) 崩。
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                       encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(f"{cmd[0]} 失败: {r.stderr[:400]}")
     return r.stdout
@@ -59,7 +63,7 @@ def main(argv: list[str]) -> int:
                f"python3 -c \"import sqlite3,json;c=sqlite3.connect('{a.remote_root}/aiq.db');"
                f"c.row_factory=sqlite3.Row;"
                f"rows=[dict(r) for r in c.execute(\\\"{sql}\\\")];"
-               f"print(json.dumps(rows,ensure_ascii=False))\""
+               f"print(json.dumps(rows,ensure_ascii=True))\""
                ])
     rows = json.loads(out)
     print(f"远端 active 模型 {len(rows)} 个：")
