@@ -292,8 +292,12 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
         "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily "
         "WHERE trade_date >= ?", (lookback_start,)))
     pv = pd.DataFrame(store.query(
+        # 双版本共存必须按 data_version 过滤：v1/v2 各有一份同内容行时，
+        # (trade_date, symbol) 会重复 -> build_industry_state 的 pivot 直接崩
+        # （Index contains duplicate entries）。2026-10-25 切 v2 时实测。
         "SELECT trade_date, symbol, pb_mrq FROM daily_valuation "
-        "WHERE pb_mrq IS NOT NULL AND trade_date >= ?", (lookback_start,)))
+        "WHERE pb_mrq IS NOT NULL AND trade_date >= ? AND data_version = ?",
+        (lookback_start, dv)))
     try:
         cm = pd.DataFrame(store.query(
             "SELECT trade_date, symbol, close FROM commodity_daily "

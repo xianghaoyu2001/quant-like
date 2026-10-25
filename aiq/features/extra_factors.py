@@ -121,7 +121,8 @@ def _load_shares_anchors(store, cfg: dict) -> pd.DataFrame | None:
         _dd = _Path(str((cfg.get("paths") or {}).get("data_dir") or ".")) / "cache"
         _sig_row = store.query_one(
             "SELECT MAX(trade_date) AS mx, COUNT(*) AS n FROM daily_valuation "
-            "WHERE market_cap IS NOT NULL AND market_cap > 0") or {}
+            "WHERE market_cap IS NOT NULL AND market_cap > 0 "
+            "AND data_version = ?", (_cur_dv(),)) or {}
         _sig = f"{_sig_row.get('mx')}|{_sig_row.get('n')}"
         # ⚠️ 必须用**稳定哈希**：Python 的字符串 hash() 每个进程加盐随机化
         # （PYTHONHASHSEED），用它做文件名会导致**跨进程永不命中缓存** →
@@ -252,12 +253,28 @@ def _add_cap_log_rep(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
                           on=["symbol", "date"], how="left")
 
 
+def _cur_dv() -> str:
+    """当前 data_version（延迟导入）。
+
+    2026-10-25 教训：切 v2 后 daily_valuation/fundamental 有 v1+v2 两份同内容行，
+    不带过滤的查询会让同一 (symbol, date) 重复 → merge_asof/pivot 语义错乱。
+    """
+    try:
+        from aiq.ml import registry
+        return registry.current_data_version()
+    except Exception:  # noqa: BLE001
+        return "v1"
+
+
 def _add_float_ratio(features: pd.DataFrame, store) -> pd.DataFrame:
     """f_float_ratio = 流通市值 / 总市值（总市值按 report_date as-of 前向）。"""
     # 1) 总市值（报告期粒度；只保留正数）
     fc = pd.DataFrame(store.query(
+        # 双版本共存必须过滤 data_version（v1/v2 各一份会让同 (symbol, report_date)
+        # 重复，merge_asof 语义错乱）。2026-10-25 切 v2 实测。
         "SELECT symbol, report_date, total_cap FROM fundamental "
-        "WHERE total_cap IS NOT NULL AND total_cap > 0"))
+        "WHERE total_cap IS NOT NULL AND total_cap > 0 "
+        "AND data_version = ?", (_cur_dv(),)))
     if fc.empty:
         logger.warning("float_ratio: fundamental.total_cap 全空，跳过")
         return features
@@ -274,7 +291,8 @@ def _add_float_ratio(features: pd.DataFrame, store) -> pd.DataFrame:
     # 2) 流通市值（日频）
     mv = pd.DataFrame(store.query(
         "SELECT symbol, trade_date, market_cap FROM daily_valuation "
-        "WHERE market_cap IS NOT NULL AND market_cap > 0"))
+        "WHERE market_cap IS NOT NULL AND market_cap > 0 "
+        "AND data_version = ?", (_cur_dv(),)))
     mv["symbol"] = mv["symbol"].astype(str).str.zfill(6)
     mv["d"] = pd.to_datetime(mv["trade_date"], errors="coerce")
     mv["market_cap"] = pd.to_numeric(mv["market_cap"], errors="coerce")

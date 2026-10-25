@@ -935,6 +935,35 @@ def _bulk_one_serial(symbol: str, bars: pd.DataFrame | None,
 _FEATURE_SRC_FILES = ("pipeline.py", "technical.py", "fundamental.py", "incremental.py")
 
 
+def _data_fingerprint(bars_by_symbol: dict) -> str:
+    """输入数据的轻量指纹：标的数 | 总行数 | 最大交易日。
+
+    P0-2 补充（2026-10-25 实测教训）：缓存键原先只有 `data_version | 特征源码 mtime`，
+    **不含数据内容**。于是补齐数据后缓存不会失效——当天把指数 000300 复制进 v2
+    （使 f_rel_ret_5/20/60 得以生成）后，训练仍复用旧缓存，三个特征永远不出现，
+    直到手工删缓存才恢复。这个指纹让"数据变了"自动使缓存失效。
+    """
+    n_sym = n_rows = 0
+    dmax = ""
+    for _s, _b in (bars_by_symbol or {}).items():
+        if _b is None or len(_b) == 0:
+            continue
+        n_sym += 1
+        n_rows += len(_b)
+        try:
+            _m = str(_b["trade_date"].max())[:10]
+            if _m > dmax:
+                dmax = _m
+        except Exception:  # noqa: BLE001
+            pass
+    return f"{n_sym}|{n_rows}|{dmax}"
+
+
+def _fp_sidecar(cache_path) -> "Path":
+    from pathlib import Path as _P
+    return _P(str(cache_path) + ".datafp")
+
+
 def feature_cache_path(data_dir, data_version: str) -> "Path":
     """特征缓存文件路径：键 = 数据版本 + 特征代码 mtime（改特征自动失效）。
 
@@ -1051,9 +1080,17 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
         return pd.DataFrame()
 
     raw: pd.DataFrame | None = None
+    _cur_fp = _data_fingerprint(bars_by_symbol)
+    _sc = _fp_sidecar(cache_path)
     if _Path(cache_path).exists():
         try:
             raw = pd.read_pickle(cache_path)
+            # P0-2 补充：数据内容变了（补齐标的/指数/修正价格）→ 缓存必须作废
+            _old_fp = _sc.read_text(encoding="utf-8").strip() if _sc.exists() else ""
+            if _old_fp and _old_fp != _cur_fp:
+                logger.info("特征缓存数据指纹变化（%s -> %s）→ 全量重算",
+                            _old_fp, _cur_fp)
+                raw = None
         except Exception as e:  # noqa: BLE001
             logger.warning("特征缓存读取失败，全量重算: %s", e)
             raw = None
@@ -1114,6 +1151,8 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
         try:
             _Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             raw.to_pickle(cache_path)
+            # P0-2 补充：同时写数据指纹旁车，供下次判定缓存是否仍对应这份数据
+            _fp_sidecar(cache_path).write_text(_cur_fp, encoding="utf-8")
         except Exception as e:  # noqa: BLE001
             logger.warning("特征缓存写入失败: %s", e)
     if raw is None or raw.empty:
