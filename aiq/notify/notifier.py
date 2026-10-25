@@ -40,8 +40,11 @@ def push_with_fallback(store, title: str, text: str, cfg: dict | None = None) ->
     text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     now_iso = None
     try:
-        from datetime import datetime
-        now_iso = datetime.now().astimezone().isoformat()
+        # 2026-10-26：改用 aiq 的时区工具。裸 datetime.now() 会被环境里的 TZ
+        # 变量污染（Windows CPython 把 TZ=Asia/Shanghai 解析成 UTC+1，实测
+        # push_log.ts 出现 +01:00 / +00:00 两种错误偏移，导致心跳"每日一次"守卫失效）
+        from aiq.common.timezone import now as _tz_now
+        now_iso = _tz_now().isoformat()
     except Exception:  # noqa: BLE001
         pass
 

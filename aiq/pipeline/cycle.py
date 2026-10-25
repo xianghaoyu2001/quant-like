@@ -438,10 +438,15 @@ def _maybe_heartbeat(store, cfg, cycle_id: str, now, ctx) -> None:
     try:
         if not bool((cfg.get("push") or {}).get("heartbeat_enabled", True)):
             return
-        since = now.strftime("%Y-%m-%d 00:00:00")
+        # 用**标题里的日期（MM-DD，本地时间）**判断今天是否已发，而不是拿 ts 做
+        # 字符串比较。2026-10-26 实测踩坑：push_log.ts 存的是带时区偏移的 ISO
+        # 串（曾出现 +01:00 / +00:00 两种），与本地 "YYYY-MM-DD 00:00:00" 做字符串
+        # 比较永远命中 0 条 → 守卫失效 → 每个周期都发一封（一天 4~5 封）。
+        _md = now.strftime("%m-%d")
         n = store.query_one(
             "SELECT COUNT(*) AS n FROM push_log WHERE channel='email' "
-            "AND title LIKE '%心跳%' AND ts>=?", (since,))["n"]
+            "AND title LIKE ? AND status='ok'",
+            (f"%心跳 {_md}%",))["n"]
         if n:
             return
         from aiq.ml import registry as _reg
