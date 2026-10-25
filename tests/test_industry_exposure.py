@@ -4,8 +4,9 @@
 覆盖三层：
 1. `aggregator._industry_capped_picks` / `combine`：行业计数上限 + **次优补位**
    （名额不丢），关闭时与旧行为逐位一致；
-2. `decision.build_decision_chain`：默认沿用 `signals.max_per_industry_topk`
-   开启行业感知选股，显式 `industry_selection.enabled=false` 回退；
+2. `decision.build_decision_chain`：行业感知选股**默认关闭**，必须显式
+   `industry_selection.enabled=true` 才生效（P2-15：研究侧 t=1.50 未达采纳线，
+   且生产从未实际走过该路径，不能靠默认值首次激活未验证行为）；
 3. `decision._industry_beta_gate`：默认关闭；开启后按 "skip / downsize" 降仓，
    且实测方向为负（docstring 记录），测试只锁定"开关语义"不锁定收益方向。
 """
@@ -125,15 +126,34 @@ def test_normalize_pool_pool_extra_keeps_backfill_score():
 
 
 # ---------------------------------------------------------------- 2. chain
-def test_chain_industry_selection_on_by_default_when_cap_configured():
-    """默认（未配 industry_selection）沿用 max_per_industry_topk=2 的行业上限。"""
+def test_chain_industry_selection_requires_explicit_enable():
+    """P2-15：行业感知选股**默认关闭**——未配置 industry_selection 时走纯分数 top-K。
+
+    旧实现 `enabled` 缺省为 `_ind_cap > 0`（即 max_per_industry_topk>0 就开），
+    与 combine 的 docstring"默认关闭 = 与旧行为逐位一致"直接矛盾。
+    研究侧该改动净 alpha t=1.50 未达采纳线（≥2.5），生产库 0 条"行业补位"理由
+    = 从未实际运行过；靠默认值在新构建上首次激活未验证行为是不可接受的。
+    """
     ml = {"688001": 0.99, "688002": 0.98, "688003": 0.97,
           "600001": 0.50, "300001": 0.40}
     ind = {"688001": "A", "688002": "A", "688003": "A",
            "600001": "B", "300001": "C"}
-    store = _FakeStore(ind)
     recs = _chain({"top_k_recommend": 3, "max_per_industry_topk": 2},
-                  ml, store=store)
+                  ml, store=_FakeStore(ind))
+    assert _buys(recs) == {"688001", "688002", "688003"}, \
+        "未显式开启时必须回到纯分数 top-K（P2-15）"
+
+
+def test_chain_industry_selection_works_when_explicitly_enabled():
+    """显式开启后，行业上限 + 次优补位仍然生效（能力本身没被删掉）。"""
+    ml = {"688001": 0.99, "688002": 0.98, "688003": 0.97,
+          "600001": 0.50, "300001": 0.40}
+    ind = {"688001": "A", "688002": "A", "688003": "A",
+           "600001": "B", "300001": "C"}
+    recs = _chain({"top_k_recommend": 3, "max_per_industry_topk": 2,
+                   "industry_selection": {"enabled": True,
+                                          "max_per_industry": 2}},
+                  ml, store=_FakeStore(ind))
     assert _buys(recs) == {"688001", "688002", "600001"}
 
 
@@ -168,7 +188,10 @@ def test_chain_posthoc_cap_is_idempotent_after_selection():
     ml = {"688001": 0.99, "688002": 0.98, "688003": 0.97,
           "600001": 0.5, "300001": 0.4}
     ind = {"688001": "A", "688002": "A", "688003": "A", "600001": "B", "300001": "C"}
-    recs = _chain({"top_k_recommend": 3, "max_per_industry_topk": 2}, ml,
+    # P2-15：选股阶段默认关闭，本用例测"选股已限行业"的幂等，需显式开启
+    recs = _chain({"top_k_recommend": 3, "max_per_industry_topk": 2,
+                   "industry_selection": {"enabled": True,
+                                          "max_per_industry": 2}}, ml,
                   store=_FakeStore(ind))
     before = {r["symbol"]: r["action"] for r in recs}
     after = {r["symbol"]: r["action"]
