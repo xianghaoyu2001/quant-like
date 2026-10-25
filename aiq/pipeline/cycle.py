@@ -377,26 +377,39 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
     _enforce_stage_invariants(ctx, prog)
 
     # 4. 收尾
+    #
+    # P2-23（2026-10-25 审查）：**收尾必须用 try/finally 释放周期锁**。
+    # 旧实现是 `prog → log_cycle → _release_cycle_lock` 直线排列——只要
+    # `store.log_cycle` 抛异常（SQLite busy_timeout=5000 在并发写时可耗尽），
+    # 线程锁永不释放，本进程后续**所有**周期都会被"已有周期在本进程运行中"
+    # 永久跳过，只能重启进程。收尾段的任何异常都不得阻断解锁。
     duration = (time.time() - t0) * 1000
-    if ctx.skip:
-        _release_cycle_lock(cfg)
-        return {"status": ctx.skip, "cycle_id": cycle_id}
-    if ctx.status == "error":
-        prog("失败", 100, f"周期失败：{ctx.error}", status="error", error=(ctx.error or "")[:300])
-        logger.error("周期 %s 失败: %s", cycle_id, ctx.error)
-        store.log_cycle(cycle_id, now.isoformat(), duration,
-                        ctx.n_universe, ctx.n_recs, "error", ctx.error)
-        _release_cycle_lock(cfg)
-        return {"status": "error", "cycle_id": cycle_id, "error": ctx.error}
+    try:
+        if ctx.skip:
+            return {"status": ctx.skip, "cycle_id": cycle_id}
+        if ctx.status == "error":
+            prog("失败", 100, f"周期失败：{ctx.error}",
+                 status="error", error=(ctx.error or "")[:300])
+            logger.error("周期 %s 失败: %s", cycle_id, ctx.error)
+            store.log_cycle(cycle_id, now.isoformat(), duration,
+                            ctx.n_universe, ctx.n_recs, "error", ctx.error)
+            return {"status": "error", "cycle_id": cycle_id, "error": ctx.error}
 
-    prog("完成", 100, f"周期完成：{ctx.n_recs} 条买卖信号", status="done")
-    logger.info("[%s] 完成: universe=%d recs=%d%s", cycle_id, ctx.n_universe, ctx.n_recs,
-                f"（降级：{ctx.llm_degraded_reason}）" if ctx.llm_degraded_reason else "")
-    store.log_cycle(cycle_id, now.isoformat(), duration,
-                    ctx.n_universe, ctx.n_recs, "ok", None)
-    _release_cycle_lock(cfg)
-    return {"status": "ok", "cycle_id": cycle_id,
-            "n_universe": ctx.n_universe, "n_recs": ctx.n_recs}
+        prog("完成", 100, f"周期完成：{ctx.n_recs} 条买卖信号", status="done")
+        logger.info("[%s] 完成: universe=%d recs=%d%s", cycle_id, ctx.n_universe,
+                    ctx.n_recs,
+                    f"（降级：{ctx.llm_degraded_reason}）" if ctx.llm_degraded_reason else "")
+        store.log_cycle(cycle_id, now.isoformat(), duration,
+                        ctx.n_universe, ctx.n_recs, "ok", None)
+        return {"status": "ok", "cycle_id": cycle_id,
+                "n_universe": ctx.n_universe, "n_recs": ctx.n_recs}
+    except Exception as _te:  # noqa: BLE001
+        # 收尾失败仍要把状态返回给调用方（不能吞成"正常完成"）
+        logger.exception("周期 %s 收尾失败: %s", cycle_id, _te)
+        return {"status": "error", "cycle_id": cycle_id,
+                "error": f"收尾失败: {_te}"}
+    finally:
+        _release_cycle_lock(cfg)
 
 
 def _maybe_push(store: SqliteStore, cfg: dict, cycle_id: str, now: datetime,
