@@ -916,6 +916,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             rejected.append(f"{v}: {_gate}")
             return False
         metrics_json = dict(art.metrics)
+        # 2026-10-25：**必须记录训练用的 data_version**。切 v2 时实测：
+        # `switch_to_data_version.py` 的模型检查因 metrics 里没有这个字段而
+        # 对"用 v1 训的模型"误判为可用（假通过）——数据与模型错配是最难事后
+        # 发现的一类问题，必须让模型自证它的数据来源。
+        metrics_json.setdefault("data_version", dv)
         # P0-5（2026-10-22）：标签定义必须进注册 metrics——否则 08-26 的
         # ret_fwd_excess → ret_fwd_ind_neutral 口径切换在 DB 层不可追溯。
         metrics_json.setdefault("target_col", _target_col)
