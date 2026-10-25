@@ -447,7 +447,17 @@ def build_decision_chain(cfg: dict,
                 "SELECT symbol, title FROM news "
                 "WHERE REPLACE(publish_time, ' ', 'T')>=? "
                 "AND REPLACE(publish_time, ' ', 'T')<=?",
-                (f"{_d}T00:00:00", _asof_upper(now)))
+                # P2-12（2026-10-25 审查）：窗口从"决策日零点"扩到 **48 小时**。
+                # A 股立案调查/退市风险公告多发于盘后，昨日 15:05~今日 00:00 的
+                # 公告此前完全漏拦（且 news_scores 在 LLM 关闭时为空，两道防线都
+                # 覆盖不到隔夜公告）。
+                # 注意 now 既可能是 datetime 也可能是 "YYYY-MM-DD" 字符串
+                # （回放/测试传字符串）——必须统一用 pd.Timestamp 解析，
+                # 否则字符串分支会退回旧的"当日零点"窗口，bug 静默保留
+                # （第一版实现就是这样被新增的回归测试抓到的）。
+                ((pd.Timestamp(now) - pd.Timedelta(hours=48))
+                 .strftime("%Y-%m-%dT%H:%M:%S"),
+                 _asof_upper(now)))
             _kw_hits = 0
             for _nr in _nrows:
                 _sym = str(_nr["symbol"] or "").zfill(6)

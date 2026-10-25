@@ -84,3 +84,22 @@ def test_hard_bad_news_risky_keywords_blocked(store):
     _seed_news(store, "688001", "2026-03-05T08:30:00", "关于公司股票被实施退市风险警示的公告")
     acts = _run(store, "2026-03-05", news_scores={})
     assert acts["688001"] == "hold"
+
+
+def test_hard_bad_news_covers_overnight_announcements(store):
+    """P2-12 回归锁：**隔夜利空公告必须拦**（窗口 48h）。
+
+    A 股立案调查/退市风险公告多发于盘后：昨日 15:05 ~ 今日 00:00 发布的公告，
+    旧实现的查询起点是"决策日零点"，完全漏拦。改为 `now - 48h` 后必须命中。
+    """
+    _seed_news(store, "688981", "2026-03-04T20:00:00", "某公司被立案调查")  # 前一日盘后
+    acts = _run(store, "2026-03-05", news_scores={})
+    assert acts["688981"] == "hold", (
+        "隔夜（前一日盘后）的立案调查公告未被拦截 → P2-12 复发")
+
+
+def test_hard_bad_news_window_not_infinite(store):
+    """窗口放大到 48h 后，两天前的旧公告不应再误杀（避免矫枉过正）。"""
+    _seed_news(store, "688981", "2026-03-01T10:00:00", "某公司被立案调查")  # 4 天前
+    acts = _run(store, "2026-03-05", news_scores={})
+    assert acts["688981"] == "buy"

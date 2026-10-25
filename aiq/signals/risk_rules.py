@@ -405,6 +405,10 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                 r["action"] = "hold"
                 r["reasons"].append(
                     f"行业 {ind} 仓位 {cur_share:.0%}（+本次预估 {nominal:.0%}）超上限 {max_ind:.0%}")
+                # P2-14（2026-10-25 审查）：**先落 out 再 continue**。
+                # 旧实现直接 continue，被否决的候选连同理由从 signal 表蒸发——
+                # 与 2026-08-26 已修的 max_pos 分支同类缺陷（当时只修了满仓分支）。
+                out.append(r)
                 continue
             # 本批已放行新买计入行业仓位（同批互查）
             ind_val[ind] = ind_val.get(ind, 0.0) + nominal * total_val
@@ -455,7 +459,8 @@ def enforce_topk_industry_cap(recs: list[dict], industry_map: dict | None,
 
 def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
                          now, top_k: int = 5,
-                         underperform_gap: float = -0.05) -> None:
+                         underperform_gap: float = -0.05,
+                         cfg: dict | None = None) -> None:
     """P（2026-08-24 行业偏离监控）：模型 TOP-K 主导行业 vs 市场实际强势行业。
 
     主线切换早期烟雾报警：模型 TOP-K 中占比 ≥40% 的"主导行业"，若其近 20 日
@@ -518,7 +523,8 @@ def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
                 (_today, "industry_drift", "-", "行业偏离告警", _msg, "open"))
             try:
                 from aiq.notify.notifier import push_with_fallback
-                push_with_fallback(store, "⚠ 行业偏离告警", _msg)
+                # P2-24：传 cfg，否则仍会先试失效的微信通道
+                push_with_fallback(store, "⚠ 行业偏离告警", _msg, cfg=cfg)
             except Exception as _pe:  # noqa: BLE001
                 logger.warning("行业偏离告警推送失败（已落库）: %s", _pe)
             logger.warning("行业偏离告警：%s 近20日 %+.1f%% vs 市场中位 %+.1f%%",
@@ -527,7 +533,8 @@ def check_industry_drift(store, recs: list[dict], industry_map: dict | None,
         logger.warning("行业偏离监控失败（跳过）: %s", e)
 
 
-def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float) -> bool:
+def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float,
+                             profile: str | None = None) -> bool:
     """组合熔断判定：历史峰值回撤超阈值 → 当日减半仓（日级去风险动作）。
 
     阈值取 cfg["risk_rules"]["circuit_breaker_drawdown"]，≤0 关闭。
@@ -538,8 +545,17 @@ def circuit_breaker_drawdown(store, cfg: dict, today: str, total_asset: float) -
     thr = float((cfg.get("risk_rules") or {}).get("circuit_breaker_drawdown", 0.0))
     if thr <= 0:
         return False
-    row = store.query_one(
-        "SELECT MAX(total_asset) AS peak FROM paper_equity WHERE ts<?", (today,))
+    # P2-16（2026-10-25 审查）：**峰值必须按轨**。旧实现不分 profile，
+    # 三轨并存时 legacy 峰值 1,000,000 / main 699,897 / star 300,000 混在一起取 MAX
+    # → star 轨会被判成"相对 legacy 峰值回撤 70%"，一旦该阈值被启用就每日减半磨光。
+    # 注：当前该函数在生产路径**无调用方**（仅测试），此修属再启用前置条件。
+    if profile:
+        row = store.query_one(
+            "SELECT MAX(total_asset) AS peak FROM paper_equity "
+            "WHERE ts<? AND profile=?", (today, profile))
+    else:
+        row = store.query_one(
+            "SELECT MAX(total_asset) AS peak FROM paper_equity WHERE ts<?", (today,))
     peak = float(row["peak"]) if row and row["peak"] is not None else 0.0
     if peak <= 0:
         return False

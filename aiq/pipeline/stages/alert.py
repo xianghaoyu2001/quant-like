@@ -52,7 +52,11 @@ class AlertStage(Stage):
                 title = f"持仓异动 {ctx.now.strftime('%H:%M')}"
                 # P（2026-08-11 统一）：微信失败自动邮件兜底（原实现失败静默丢失）
                 from aiq.notify.notifier import push_with_fallback
-                push_with_fallback(ctx.store, title, "\n".join(lines[:8]))
+                # P2-24（2026-10-25 审查）：**必须传 cfg** —— 不传时 notifier 里
+                # weixin_on 恒为 True，会先试早已失效 8 周的微信（每次最多 3×20s
+                # 超时 + 退避）再走邮件兜底。持仓急跌告警是时效性最强的一类，
+                # 8 周的无效等待不能留。
+                push_with_fallback(ctx.store, title, "\n".join(lines[:8]), cfg=ctx.cfg)
                 logger.info("持仓异动告警推送: %s", "、".join(lines[:8]))
         except Exception as e:  # noqa: BLE001
             logger.warning("盘中告警失败: %s", e)

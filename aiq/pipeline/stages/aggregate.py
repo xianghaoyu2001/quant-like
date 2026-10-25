@@ -126,7 +126,7 @@ class AggregateStage(Stage):
         # P（2026-08-24 行业偏离监控）：主导行业近 20 日实际跑输市场 5pt+ →
         # 告警落库（主线切换早期烟雾报警；异常静默不阻断周期）
         if ind_map and not ctx.dry_run:
-            check_industry_drift(ctx.store, recs, ind_map, ctx.now,
+            check_industry_drift(ctx.store, recs, ind_map, ctx.now, cfg=ctx.cfg,
                                  top_k=int(_sig_k.get("top_k_recommend", 5)))
         # P（2026-08-04 第一性原理重写）：删除 RL veto 层——审计 R8：RL 训练在
         sig = ctx.cfg.get("signals", {})
