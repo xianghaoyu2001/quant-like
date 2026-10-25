@@ -34,6 +34,25 @@ def _ensure_login() -> None:
     with _lock:
         if _logged_in:
             return
+        # 2026-10-25：**跨进程登录预算**。rate_guard 的计数是进程内的，重启即归零；
+        # 而当天的封禁正是"会话退化后反复重启"（26 分钟 3 次登录）+ 当天多次探测
+        # 累计约 20 次造成的。这里在真正登录前先消费一次预算，超限直接抛错不发请求。
+        try:
+            from aiq.config import load_config
+            from aiq.data.login_budget import consume_login
+
+            consume_login(load_config()["paths"]["data_dir"])
+        except ImportError:
+            pass
+        except Exception as _be:
+            from aiq.data.login_budget import LoginBudgetExceeded
+
+            if isinstance(_be, LoginBudgetExceeded):
+                raise
+            # 配置/文件系统异常不应阻断取数，但要在日志里留痕
+            import logging as _lg
+            _lg.getLogger(__name__).warning("登录预算检查失败（继续）: %s", _be)
+
         from aiq.data.rate_guard import DataProviderBanned, guarded_login
 
         # 会话被服务端断开（Broken pipe / 10002007）时**必须能重连**——否则
