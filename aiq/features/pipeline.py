@@ -1036,8 +1036,16 @@ def _rotation_cutoff_after(cache_path) -> str | None:
             return None
         raw_ts = str(at["v"]).split("|")[0]
         ts = pd.Timestamp(raw_ts)
-        if ts.tzinfo is not None:
-            ts = ts.tz_convert("Asia/Shanghai").tz_localize(None)
+        # 2026-10-26 修复：**必须保持 tz-aware 再取 epoch**。
+        # 旧实现 `tz_convert("Asia/Shanghai").tz_localize(None)` 把时间戳变成
+        # naive 的上海本地时间，而 naive Timestamp 的 `.timestamp()` 被 pandas
+        # 按 **UTC** 解释 → 整体偏晚 8 小时 → "轮转是否晚于缓存写盘"的判断系统性
+        # 偏向"晚"。后果：更早的轮转会被误判成更晚 → 无谓全量重算（安全方向，
+        # 但每次训练都白算）。测试 test_feature_cache_rotation 实测暴露。
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("Asia/Shanghai")
+        else:
+            ts = ts.tz_convert("Asia/Shanghai")
         if float(ts.timestamp()) <= float(cache_mtime):
             return None          # 轮转早于缓存写盘 → 缓存已是新价
         if not ws or not ws.get("v"):
