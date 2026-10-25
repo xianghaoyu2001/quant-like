@@ -59,12 +59,21 @@ def _find_scheduler() -> list[str]:
       - ``...\aiq\cli.py run`` → "aiq\cli.py run" / "aiq/cli.py run"
     """
     pattern = SCHED_PATTERN
+    # 2026-10-25：调度器现在有两种运行形态，**都必须认**：
+    #   ① 源码模式： python.exe -m aiq.cli run / python.exe ...\aiq\cli.py run
+    #   ② 打包模式： aiq.exe run   ← 用户要求日常使用打包版后成为默认形态
+    # 只认 ① 会让看门狗在打包版正常运行时误报"进程不存在"（实测过）。
+    _ps = (
+        "$o=@();"
+        "$o+=Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -match '{pattern}' }};"
+        "$o+=Get-CimInstance Win32_Process -Filter \"Name='aiq.exe'\" | "
+        "Where-Object { $_.CommandLine -match '\\brun\\b' };"
+        "$o | ForEach-Object { $_.ProcessId }"
+    )
     try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-             f"Where-Object {{ $_.CommandLine -match '{pattern}' }} | "
-             "ForEach-Object { $_.ProcessId }"],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _ps],
             capture_output=True, text=True, timeout=30,
             # 2026-10-24 用户反馈"一直在弹终端"：看门狗每 30 分钟跑一次，
             # 每次 subprocess 起 powershell 都会闪一个黑框。CREATE_NO_WINDOW

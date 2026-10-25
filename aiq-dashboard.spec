@@ -24,12 +24,15 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# 2026-10-25：**onefile -> onedir**。onefile 模式下 streamlit 1.60 的静态资源
+# 在每次启动解压的临时目录里解析不稳（历史现象：health 端点 200 但根路径 404
+# = "假健康"）。onedir 与 aiq.spec 保持一致，静态文件直接就在 _internal 下，
+# _MEIPASS 指向该目录，路径解析稳定。
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='aiq-dashboard',
     debug=False,
     bootloader_ignore_signals=False,
@@ -43,4 +46,14 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='aiq-dashboard',
 )

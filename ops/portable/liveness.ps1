@@ -46,8 +46,13 @@ W ("watchdog exit=$code :: " + ($out -replace "`r?`n", ' | ').Trim())
 
 if ($code -ne 0 -and $AutoRestart) {
     # 只在"调度器进程不存在"时尝试拉起；watchdog 已发过告警邮件
-    $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+    # 2026-10-25：两种形态都要认——源码(python -m aiq.cli run) 与 打包(aiq.exe run)。
+    # 只认前者会在打包版正常运行时误判"缺失"→ 每次巡检都尝试重启（虽被单例挡住，但噪音）。
+    $running = @()
+    $running += Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
         Where-Object { $_.CommandLine -match 'aiq\.cli run|aiq[\\/]cli\.py run' }
+    $running += Get-CimInstance Win32_Process -Filter "Name='aiq.exe'" |
+        Where-Object { $_.CommandLine -match '\brun\b' }
     if (-not $running) {
         W 'scheduler absent → inline restart (not via start_source.ps1)'
         # 2026-10-24 实测 BUG：原实现 `& powershell ... start_source.ps1 *>&1 | Out-File`。
@@ -56,12 +61,24 @@ if ($code -ne 0 -and $AutoRestart) {
         # 因此这里**内联**启动：本脚本开头已设好 4 个必需环境变量，直接用 Start-Process
         # 重定向文件（不经管道），不会挂起。
         try {
-            $np = Start-Process -FilePath $VenvPy `
-                -ArgumentList '-X','utf8','-m','aiq.cli','run' `
-                -WorkingDirectory $Portable -WindowStyle Hidden `
-                -RedirectStandardOutput (Join-Path $LogDir 'scheduler_console.log') `
-                -RedirectStandardError  (Join-Path $LogDir 'scheduler_console_err.log') `
-                -PassThru
+            # 2026-10-25：用户要求**日常使用打包版**。优先 aiq.exe（onedir，随源码重建），
+            # 缺失时回退源码模式。注意：exe 是快照——改了源码必须重新打包才生效。
+            $AiQExe = Join-Path $Portable 'aiq.exe'
+            if (Test-Path $AiQExe) {
+                $np = Start-Process -FilePath $AiQExe `
+                    -ArgumentList 'run' `
+                    -WorkingDirectory $Portable -WindowStyle Hidden `
+                    -RedirectStandardOutput (Join-Path $LogDir 'scheduler_console.log') `
+                    -RedirectStandardError  (Join-Path $LogDir 'scheduler_console_err.log') `
+                    -PassThru
+            } else {
+                $np = Start-Process -FilePath $VenvPy `
+                    -ArgumentList '-X','utf8','-m','aiq.cli','run' `
+                    -WorkingDirectory $Portable -WindowStyle Hidden `
+                    -RedirectStandardOutput (Join-Path $LogDir 'scheduler_console.log') `
+                    -RedirectStandardError  (Join-Path $LogDir 'scheduler_console_err.log') `
+                    -PassThru
+            }
             # ⚠️ **绝对不要**在这里写 data/scheduler.pid —— 调度器启动时会读该文件，
             # 若读到自己的 pid 会误判"已在运行"而自杀（`cli.py` 单例保护的姊妹坑，
             # `ops/start_all.ps1:59` 早有同一警告）。让它自己写。
