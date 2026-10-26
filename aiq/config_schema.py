@@ -183,6 +183,12 @@ class MlConfig(BaseModel):
     # False（默认）= ERROR 日志继续预测（不中断交易）；
     # True = 抛异常（CI / 上线前校验用）。
     strict_feature_contract: bool = False
+
+    # 2026-10-27（Codex 验收 §二.1）：旧模型缺 data_version/label_h/
+    # label_mode/契约版本时，**默认视为不兼容**（不再自动放行）。
+    # 迁移期如需继续使用某些旧模型，在这里显式列出其 model_version
+    # —— "由经过核验的迁移清单明确授权"。
+    legacy_compat_models: list[str] = Field(default_factory=list)
     residual_neutral_cols: list[str] = Field(default_factory=list)
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，

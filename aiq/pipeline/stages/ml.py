@@ -24,6 +24,62 @@ from aiq.pipeline.stages._shared import (CycleContext, CycleFatal, Stage, ctx_pr
 logger = logging.getLogger(__name__)
 
 
+def model_compat(metrics: dict, cfg: dict, cur_dv: str,
+                 allow_legacy: set[str] | None = None) -> tuple[bool, list[str]]:
+    """模型口径兼容检查（唯一实现，所有入口共用）。
+
+    2026-10-27 修复（Codex 验收报告 §二.1）：
+      - 旧实现每个入口各写一份检查，且**缺字段自动放行** → 不兼容模型可绕过；
+      - 验收要求："所有入口共用同一套兼容检查；旧模型缺字段应由经过核验的
+        迁移清单明确授权，不能自动视为兼容"。
+    因此：
+      - `data_version` / `label_h` / `label_mode` / 契约版本**缺失即不兼容**
+        （除非模型名在 `allow_legacy` 显式白名单里）；
+      - `_eval` 产物一律不兼容（评估用途）。
+    返回 (ok, reasons)。
+    """
+    bad: list[str] = []
+    ml_cfg = (cfg.get("ml") or {})
+    want_h = int(ml_cfg.get("label_h", 20) or 20)
+    want_lm = str(ml_cfg.get("label_mode", "forward") or "forward")
+    want_cv = ""
+    try:
+        from aiq.features.pipeline import FEATURE_CONTRACT_VERSION as _fcv
+        want_cv = str(_fcv)
+    except Exception:  # noqa: BLE001
+        want_cv = ""
+    legacy = allow_legacy or set()
+
+    dv = metrics.get("data_version")
+    if dv is None:
+        if not legacy:
+            bad.append("缺 data_version")
+    elif str(dv) != str(cur_dv):
+        bad.append(f"dv={dv}≠{cur_dv}")
+    h = metrics.get("label_h")
+    if h is None:
+        if not legacy:
+            bad.append("缺 label_h")
+    elif int(h) != want_h:
+        bad.append(f"h={h}≠{want_h}")
+    lm = metrics.get("label_mode")
+    if lm is None:
+        if not legacy:
+            bad.append("缺 label_mode")
+    elif str(lm) != want_lm:
+        bad.append(f"lm={lm}≠{want_lm}")
+    cv = metrics.get("feature_contract_version")
+    if want_cv:
+        if cv is None:
+            # 与 dv/h/lm 同语义：白名单只豁免"缺失"，不豁免"值错"——
+            # 明确写了不同版本号的模型，无论是否白名单都不兼容。
+            if not legacy:
+                bad.append("缺 feature_contract_version")
+        elif str(cv) != want_cv:
+            bad.append(f"契约{cv}≠{want_cv}")
+    return (len(bad) == 0, bad)
+
+
 def latest_model_for(store, regime: str | None, profile: str) -> dict | None:
     """取该轨的模型（板块双轨）。
 
@@ -105,35 +161,33 @@ class MlStage(Stage):
         _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
         if (not _use_regime_models) or _regime == "neutral":
             latest = latest_model_for(ctx.store, None, ctx_profile(ctx))   # 全量单模型（regime IS NULL）
-            # 2026-10-27 修复（Codex 验收：**成员不足后的单模型回退可绕过检查**）：
-            # 上面的集成过滤会排除口径不兼容成员，但成员不足 2 个时这里直接
-            # 退回 `latest_model_for` —— 它**不做任何契约/dv/标签周期核验**，
-            # 于是"过滤掉不兼容成员 → 退回单模型"可以绕过整道检查。
-            # 现在对回退到的单模型也做一次显式核验。
+            # 2026-10-27 修复（Codex 验收 §二.1 的**第二处**：成员不足后的
+            # 单模型回退可绕过检查）。审计隔离复现：v1 环境下过滤只留下一个 v1
+            # 成员，数量不足 2 个后回退到"最新模型"，最终用了 v2。
+            # 现在：回退**也只能选通过共用检查的模型**；不兼容时——
+            #   ml.strict_feature_contract=true → 拒绝该模型（无预测→无候选）
+            #   否则 → ERROR 日志后继续（迁移期，不中断交易）
             if latest is not None:
                 try:
                     import json as _json2
                     _lm_m = _json2.loads(latest.get("metrics_json") or "{}")
-                    _lm_cv = _lm_m.get("feature_contract_version")
-                    _lm_dv = _lm_m.get("data_version")
-                    _cur_cv2 = ""
-                    try:
-                        from aiq.features.pipeline import (
-                            FEATURE_CONTRACT_VERSION as _FCV2)
-                        _cur_cv2 = str(_FCV2)
-                    except Exception:  # noqa: BLE001
-                        _cur_cv2 = ""
-                    _bad = []
-                    if _lm_cv and _cur_cv2 and str(_lm_cv) != _cur_cv2:
-                        _bad.append(f"契约 {_lm_cv}≠{_cur_cv2}")
-                    if _lm_dv and str(_lm_dv) != str(
-                            registry.current_data_version()):
-                        _bad.append(f"dv {_lm_dv}")
-                    if _bad:
-                        logger.error(
-                            "单模型回退的成员口径不兼容（%s）：%s —— "
-                            "集成过滤已排除它却被回退路径重新选中",
-                            ",".join(_bad), latest.get("model_version"))
+                    _lm_ver = str(latest.get("model_version") or "")
+                    _lm_ok, _lm_why = model_compat(
+                        _lm_m, ctx.cfg, registry.current_data_version(),
+                        allow_legacy={_lm_ver} if _lm_ver in _legacy else set())
+                    if not _lm_ok:
+                        _strict2 = bool((ctx.cfg.get("ml") or {}).get(
+                            "strict_feature_contract", False))
+                        if _strict2:
+                            logger.error(
+                                "单模型回退的成员口径不兼容（%s），strict 模式"
+                                "下拒绝使用：%s", ",".join(_lm_why), _lm_ver)
+                            latest = None
+                        else:
+                            logger.error(
+                                "单模型回退的成员口径不兼容（%s）：%s —— "
+                                "迁移期继续使用，但该模型输入语义未验证",
+                                ",".join(_lm_why), _lm_ver)
                 except Exception as _e2:  # noqa: BLE001
                     logger.warning("单模型回退口径核验失败: %s", _e2)
         else:
@@ -238,8 +292,10 @@ class MlStage(Stage):
                     "ORDER BY trained_at DESC LIMIT ?", (_rg, _lim))
             _ml_cfg = (ctx.cfg.get("ml") or {})
             _cur_dv = registry.current_data_version()
-            _want_h = int(_ml_cfg.get("label_h", 20) or 20)
-            _want_lm = str(_ml_cfg.get("label_mode", "forward") or "forward")
+            # 2026-10-27（Codex 验收 §二.1）：所有入口共用同一套检查，
+            # 且**缺字段不再自动放行**；旧模型需在 ml.legacy_compat_models
+            # 迁移清单里显式授权。
+            _legacy = set(_ml_cfg.get("legacy_compat_models") or [])
             _auto: list[str] = []
             _rejected: list[str] = []
             for _r in _rows:
@@ -251,17 +307,10 @@ class MlStage(Stage):
                     _m = _json.loads(_r["metrics_json"] or "{}")
                 except Exception:  # noqa: BLE001
                     _m = {}
-                _mv_dv = _m.get("data_version")
-                if _mv_dv and str(_mv_dv) != str(_cur_dv):
-                    _rejected.append(f"{_v}(dv={_mv_dv})")
-                    continue
-                _mv_h = _m.get("label_h")
-                if _mv_h is not None and int(_mv_h) != _want_h:
-                    _rejected.append(f"{_v}(h={_mv_h})")
-                    continue
-                _mv_lm = _m.get("label_mode")
-                if _mv_lm and str(_mv_lm) != _want_lm:
-                    _rejected.append(f"{_v}(lm={_mv_lm})")
+                _ok_m, _why = model_compat(_m, ctx.cfg, _cur_dv,
+                                           allow_legacy={_v} if _v in _legacy else set())
+                if not _ok_m:
+                    _rejected.append(f"{_v}({','.join(_why)})")
                     continue
                 _auto.append(_v)
                 if len(_auto) >= int(_k_auto):

@@ -16,6 +16,22 @@ _PARAMS = {"n_estimators": 12, "learning_rate": 0.1, "num_leaves": 4,
            "min_child_samples": 5, "seed": 42}
 
 
+def _compat_metrics_json() -> str:
+    """2026-10-27（Codex 验收 §二.1）：缺口径字段**不再自动放行**，
+    fixture 必须提供完整字段，否则集成会正确地拒绝这些假模型。"""
+    import json as _j
+    try:
+        from aiq.features.pipeline import FEATURE_CONTRACT_VERSION as _v
+        _cv = str(_v)
+    except Exception:  # noqa: BLE001
+        _cv = "2026-10-26"
+    return _j.dumps({"ic_valid": 0.05, "degenerate": False,
+                     "data_version": "v1", "label_h": 20,
+                     "label_mode": "forward",
+                     "feature_contract_version": _cv})
+
+
+
 def _mini_model(tmp_path, seed: int):
     rng = np.random.default_rng(seed)
     rows = []
@@ -47,7 +63,7 @@ def _register(store, version, path, trained_at, regime=None, status=None):
         "params_json, metrics_json, train_end_date, regime, status) "
         "VALUES(?,?,?,?,?,?,?,?,?)",
         (version, "lgb", path, trained_at, "{}",
-         '{"ic_valid": 0.05, "degenerate": false}', "2026-08-01",
+         _compat_metrics_json(), "2026-08-01",
          regime, status))
 
 
