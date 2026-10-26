@@ -36,6 +36,9 @@ class CycleContext:
     prog: Callable[[str, int, str, str, str | None], None]
     # 阶段产物
     snapshot: pd.DataFrame | None = None
+    # 2026-10-26 审计 P1-7：快照**采集时刻**（ISO 串）。旧实现只把 ts 写进 DB 的
+    # realtime_snapshot 表，内存 DataFrame 里没有 ts 列 → 报价新鲜度检查无从下手。
+    snapshot_ts: str | None = None
     universe: list[str] = field(default_factory=list)
     view: PointInTimeView | None = None
     features: pd.DataFrame | None = None

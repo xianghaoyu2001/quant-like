@@ -48,6 +48,9 @@ class SnapshotStage(Stage):
                 _time.sleep(self._RETRY_WAIT_S)
         if snapshot is None or snapshot.empty:
             raise CycleFatal(f"快照为空（已重试 {self._RETRIES} 次，数据源疑似故障）")
+        # 2026-10-26 审计 P1-7：记录快照**采集时刻**供后续报价新鲜度检查。
+        # 旧实现只把 ts 写进库表，内存帧无 ts 列 → paper 阶段无法判断报价年龄。
+        ctx.snapshot_ts = ctx.now.isoformat()
         ctx.store.upsert_snapshot(snapshot.to_dict("records"), ctx.now.isoformat())
         ctx.snapshot = snapshot
         ctx.prog("行情", 5, f"快照完成（{len(snapshot)} 条）")

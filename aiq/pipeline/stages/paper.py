@@ -141,9 +141,17 @@ class PaperStage(Stage):
             # **跳过新买入**（卖出与持仓风控照常执行，不阻断止损），并在信号里写明原因。
             _max_age = float((ctx.cfg.get("paper") or {}).get("max_quote_age_minutes", 20) or 20)
             _q_age: float | None = None
-            if snap is not None and "ts" in snap.columns:
+            # 优先用 ctx.snapshot_ts（采集时刻，2026-10-26 起 SnapshotStage 记录）；
+            # 兜底才看快照帧的 ts 列（旧路径/回放可能带）。两者都没有 → 不判断。
+            _qts_raw = getattr(ctx, "snapshot_ts", None)
+            if _qts_raw is None and snap is not None and "ts" in snap.columns:
                 try:
-                    _qts = pd.to_datetime(snap["ts"].iloc[0])
+                    _qts_raw = snap["ts"].iloc[0]
+                except Exception:  # noqa: BLE001
+                    _qts_raw = None
+            if _qts_raw is not None:
+                try:
+                    _qts = pd.to_datetime(_qts_raw)
                     if pd.notna(_qts):
                         if getattr(_qts, "tzinfo", None) is None:
                             _qts = _qts.tz_localize(ctx.now.tzinfo)
