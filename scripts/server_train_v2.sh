@@ -32,11 +32,22 @@ PY
 echo "=== [2/4] v2 校验 ==="
 python3 scripts/validate_v2.py --dv v2
 
-echo "=== [3/4] 训练 科创板 ==="
-python3 -m aiq.cli train --profile star
+# 2026-10-26 复核（第 3 轮）：**训练范围单一来源**。
+# 旧脚本写死 `--profile star`（科创轨已停用，用户无科创板权限）+
+# `--profile main`，且不传 --boards —— 与 server_grid.py/CLI 的新口径
+# （ml.train_boards 为空 = 全 A 股）虽然结果一致，但语义靠巧合。
+# 现在：只训启用的 profile，blocks 由 cli 内部按 ml.train_boards 决定。
+echo "=== [3/4] 训练启用的 profile（训练板块由 ml.train_boards 决定）==="
+for PF in $(python3 -c "
+import yaml
+c = yaml.safe_load(open('/home/xianghaoyu/config_server.yaml'))
+print(' '.join(k for k, v in (c.get('profiles') or {}).items() if (v or {}).get('enabled', True)))
+"); do
+    echo "  → profile=$PF"
+    python3 -m aiq.cli train --profile "$PF"
+done
 
-echo "=== [4/4] 训练 普通A股 ==="
-python3 -m aiq.cli train --profile main
+echo "=== [4/4] 训练完成 ==="
 
 echo "=== 完成，注册表最新两轨模型 ==="
 python3 - <<'PY'

@@ -553,8 +553,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     h = int(horizon or _cfg_h)
     if h != _cfg_h:
         logger.info("多周期训练：h=%d（覆盖配置 ml.label_h=%d）", h, _cfg_h)
+    # 2026-10-26：max_abs_ret 可配置（ml.label_max_abs_ret），用于 A/B 验证
+    # "保留极端收益样本是否伤害 rank IC"。缺省 0/None = h 自适应公式。
     labeled = make_labels(features, track_bars, h,
-                          cfg["ml"]["label_threshold"], cost_rate=cost_rate)
+                          cfg["ml"]["label_threshold"], cost_rate=cost_rate,
+                          max_abs_ret=(cfg.get("ml", {}) or {}).get(
+                              "label_max_abs_ret"))
     # P（2026-08-07 性能 + HuntPipeline 修复）：训练前释放特征大帧（5.9M×109
     # float32 ≈ 2.5GB）——训练峰值由分块 scaler + 后处理原地化控制后，features
     # 驻留仍是 16GB 机器 OOM 的边际压力。
@@ -657,6 +661,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                        "本模式跳过（避免两个变量叠加）", _label_mode)
     # 2026-10-26：`_neutral_cols` 需在旧 residual_neutral_size 块之前定义
     # （旧块的守卫引用了它；此前移动代码块导致 UnboundLocalError）。
+    # 2026-10-26 复核（第 3 轮）：记录"是否做过行业中性化"的**显式标记**。
+    # 旧实现靠目标列名反推（ret_fwd_ind_neutral），而残差中性化后目标列叫
+    # ret_fwd_neutral → 被判成"非行业中性"，两个后果：
+    #   ① 注册指标 label_industry_neutral 谎报 False；
+    #   ② **二值化分组退化成全市场**（本该按 (date, 行业) 分组）——功能性错误。
+    _did_ind_neutral = False
     _neutral_cols = [str(c) for c in (cfg.get("ml", {}).get("residual_neutral_cols") or [])]
     _neutral_cols = [c for c in _neutral_cols if c in labeled.columns]
 
@@ -695,6 +705,7 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         logger.info("行业中性标签生成: %d 行（占比 %.1f%%，目标列 ret_fwd_ind_neutral）",
                     _n_valid, _n_valid / max(len(labeled), 1) * 100)
         _target_col = "ret_fwd_ind_neutral"
+        _did_ind_neutral = True
     # ⚠️ 本块**必须在行业中性之后**执行。
     # 2026-10-26 复核发现的真实 bug：初版放在行业中性块之前，
     # 而生产 label_industry_neutral=True 使 L761 无条件把 _target_col 覆盖成
@@ -916,8 +927,13 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # task-13：TB 模式的行业中性化目标是 ret_tb_ind_neutral，同样要标 True。
     # 2026-10-23：必须用**变换前**的目标列名——label_transform=rank_pct 会把
     # `_target_col` 改成 ret_rank_pct，直接比它会把这轨误标成"非行业中性"。
-    _label_ind_neutral = (_pre_transform_target_col in
-                          ("ret_fwd_ind_neutral", "ret_tb_ind_neutral"))
+    # 2026-10-26 复核（第 3 轮）：不能只靠列名反推。残差中性化的目标列叫
+    # ret_fwd_neutral，虽在行业中性之后生成、语义上仍属"行业中性"（只是又多剥
+    # 一层风格），按列名判断会判 False → 二值化分组退化为全市场（功能性错误）。
+    # 现在以显式标记为准，列名判断只作 TB 模式的兜底。
+    _label_ind_neutral = bool(
+        _did_ind_neutral
+        or _pre_transform_target_col in ("ret_fwd_ind_neutral", "ret_tb_ind_neutral"))
     # P1-2（2026-10-22）：AUC 的 y 必须与训练目标同源——y_buy_q = 当日 ret_fwd
     # 截面 top 20%（无牛熊基率漂移）；旧 label_col=y_buy（绝对收益>3%）含市场/
     # 行业 beta，与行业中性目标不同源，min_auc 质量门对它无效。
@@ -1127,9 +1143,23 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             if best_it >= 1:
                 _best_it = best_it              # 供 deploy_refit_all 复用
                 _tree_src = tree_count_source
-                # 回灌只用 train+valid（test 保持不可见）
-                full_df = (pd.concat([tr, va], ignore_index=True)
+                # 2026-10-26 新增 ml.train_on_all（生产模式）：
+                #   研究模式（默认 false）：回灌只用 train+valid，test 保持不可见
+                #     → 部署文件可算 ic_test_refit（有独立 holdout）。
+                #   生产模式（true）：把 test 也并入训练 —— 这才是审计说的
+                #     "生产阶段用截至训练时**标签已成熟**的全部数据重训"。
+                #     代价：部署文件**没有独立 holdout 成绩**（test 已进训练），
+                #     metrics 里标注 trained_on_test / deploy_has_independent_oos。
+                _train_on_all = bool((cfg.get("ml") or {}).get("train_on_all", False))
+                _use_test = bool(_train_on_all and tst is not None
+                                 and not tst.empty)
+                _parts = [tr, va] + ([tst] if _use_test else [])
+                full_df = (pd.concat(_parts, ignore_index=True)
                            .sort_values(group_cols).reset_index(drop=True))
+                if _use_test:
+                    logger.info("生产模式 ml.train_on_all=true：回灌并入 test，"
+                                "训练行数 %d（研究模式为 %d）",
+                                len(full_df), len(tr) + len(va))
                 groups_full = full_df.groupby(group_cols).size().tolist()
                 final_params = dict(params)
                 final_params["n_estimators"] = best_it
@@ -1158,7 +1188,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "selection_ic_test": art_sel.metrics.get("ic_test"),
                                "selection_icir_test": art_sel.metrics.get("icir_test"),
                                "selection_n_estimators": terminal_it,
-                               "deployed_n_estimators": best_it}
+                               "deployed_n_estimators": best_it,
+                               # 生产模式把 test 并入训练 → 部署文件无独立 OOS
+                               "trained_on_test": bool(_use_test),
+                               "deploy_has_independent_oos": (not _use_test)}
                 # 回灌文件在 held-out test 上的真实表现（一次性，不参与任何选择）
                 if tst is not None and not tst.empty:
                     try:

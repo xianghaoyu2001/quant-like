@@ -1032,12 +1032,17 @@ def _data_fingerprint(bars_by_symbol: dict) -> str:
             # 对 close + open 两列各 7.7M 个 float32 ≈ 120MB，约 0.2~0.5 秒，
             # 缓存构建本身要几分钟，这点开销可忽略，但能捕获**任何**价格修订。
             # NaN 的 float32 位模式是确定的（0x7fc00000），不会造成指纹抖动。
-            _c = pd.to_numeric(_b["close"], errors="coerce").to_numpy(dtype="float32")
-            _h.update(f"{_s}|{len(_c)}|{_m}|".encode())
-            _h.update(_c.tobytes())
-            if "open" in _b.columns:
-                _o = pd.to_numeric(_b["open"], errors="coerce").to_numpy(dtype="float32")
-                _h.update(_o.tobytes())
+            _h.update(f"{_s}|{len(_b)}|{_m}|".encode())
+            # 2026-10-26 复核（第 3 轮）：上一版只哈希 close+open，审计指出
+            # **最高价/最低价/成交量**的修订仍会漏。这些列直接参与技术特征
+            # （f_high_/f_low_/f_hl_/f_vol_*/f_amihud 等），漏检会让缓存与数据
+            # 不一致。现在哈希全部 OHLCV 列（含 amount 若存在）。
+            # 全市场 ≈ 5 列 × 7.7M float32 ≈ 150MB，哈希约 0.3~0.6 秒，可接受。
+            for _col in ("open", "high", "low", "close", "volume", "amount"):
+                if _col in _b.columns:
+                    _arr = pd.to_numeric(_b[_col], errors="coerce")\
+                        .to_numpy(dtype="float32")
+                    _h.update(_arr.tobytes())
         except Exception:  # noqa: BLE001
             _h.update(f"{_s}|err".encode())
     return f"{n_sym}|{n_rows}|{dmax}|{_h.hexdigest()[:16]}"

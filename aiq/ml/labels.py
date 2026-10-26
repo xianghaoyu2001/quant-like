@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 
 
 def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
-                    cost_rate: float = 0.0) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+                    cost_rate: float = 0.0,
+                    max_abs_ret: float | None = None
+                    ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """前向收益口径单点（P 重写）：{symbol: (bar_dates, ret_fwd, vol20)}。
 
     ret_fwd = close_{t+1+h} / open_{t+1} - 1 - cost_rate（T 收盘信号 → T+1 开盘入场
@@ -59,7 +61,13 @@ def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
             # （1.1^20-1=572%、1.2^20-1=3738%），该阈值前提不成立。
             # 现：gap/hold_jump 两道过滤已按路径覆盖除权与污染；这里的绝对护栏
             # 只用于拦截数据损坏造成的不可能数值（如 +-30000%），并按 h 放大。
-            _max_ret = float((1.25 ** max(1, int(h))) - 1.0) * 2.0
+            # 2026-10-26：上限可覆盖（ml.label_max_abs_ret）。
+            # 缺省 0/None = 用 h 自适应公式；显式给值（如 1.0）用于 A/B 验证
+            # "保留极端收益样本是否伤害 rank IC"——实测取消 1.0 上限后训练行数
+            # +10%、cv.ic 从 0.1463 掉到 0.1351，怀疑极端样本侵蚀中段排序。
+            _cap = float(max_abs_ret) if (max_abs_ret and float(max_abs_ret) > 0) else 0.0
+            _max_ret = (_cap if _cap > 0
+                        else float((1.25 ** max(1, int(h))) - 1.0) * 2.0)
             ok = ok & (np.abs(r) <= _max_ret)
             # P（2026-08-09 持有期除权防护）：持有窗口 (p+1, p+1+h] 内存在
             # |单日收益|>21% 跳变（高送转除权/污染）→ 标签 NaN——gap 过滤只护
@@ -182,7 +190,8 @@ def binary_median_label(
 
 
 def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
-                h: int, threshold: float, cost_rate: float = 0.0) -> pd.DataFrame:
+                h: int, threshold: float, cost_rate: float = 0.0,
+                max_abs_ret: float | None = None) -> pd.DataFrame:
     """为特征表附加 ret_fwd 与 y_buy 标签列。
 
     cost_rate: 双边交易成本（佣金+印花税+滑点）从收益中扣除；0 表示不扣。
@@ -196,7 +205,8 @@ def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
     ret = np.full(len(out), np.nan, dtype=float)
     vol20 = np.full(len(out), np.nan, dtype=float)
 
-    sym_bars = forward_returns(bars_by_symbol, h, cost_rate)
+    sym_bars = forward_returns(bars_by_symbol, h, cost_rate,
+                               max_abs_ret=max_abs_ret)
 
     date_vals = pd.to_datetime(out["date"]).values
     symbols = out["symbol"].values

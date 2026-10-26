@@ -82,6 +82,11 @@ class AggregateStage(Stage):
             ind_map = load_industry_map(ctx.store)
         except Exception:  # noqa: BLE001
             ind_map = None
+        # 2026-10-26 复核（第 3 轮）：_nav 必须在**风控开关之外**初始化。
+        # 上一轮把 `_nav = None` 写在了 `if rules_cfg.enabled` 块内，而下方
+        # 计算买单股数时（块外）无条件读 _nav → **关闭风控时 NameError**。
+        # 当前生产风控开启所以没触发，但这是真实崩溃路径。
+        _nav: float | None = None
         if rules_cfg.get("enabled", True):
             meta = _holdings_meta(ctx.store, ctx.snapshot, ctx_profile(ctx))
             bars_lookup = {}

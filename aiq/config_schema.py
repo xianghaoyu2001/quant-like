@@ -168,6 +168,16 @@ class MlConfig(BaseModel):
     # 若训练池跟着收窄会少 40% 样本、25% 的行业组不足 5 只 → 行业中性标签退化。
     # 用户明确要求"全 A 股训练然后分出来"，故训练默认全市场、交易只主板。
     train_boards: list[str] = Field(default_factory=list)
+
+    # 2026-10-26：**研究评估 / 生产更新分离**（审计：生产阶段应用截至训练时标签
+    # 已成熟的全部数据重训）。false = 研究模式，最后 ~160 日留作 test（可算诚实
+    # ic_test_refit）；true = 生产模式，test 并入训练，部署文件无独立 OOS 成绩。
+    train_on_all: bool = False
+
+    # 2026-10-26：标签极值上限（|20 日前向收益| 超过即置 NaN）。0 = 用 h 自适应
+    # 公式（h=20 时约 171，只拦数据损坏）。显式给 1.0 等价于旧的"删掉 20 日翻倍
+    # 以上样本"口径，用于 A/B 验证极端样本对 rank IC 的影响。
+    label_max_abs_ret: float = 0.0
     residual_neutral_cols: list[str] = Field(default_factory=list)
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，
