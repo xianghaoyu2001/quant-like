@@ -213,7 +213,12 @@ class AggregateStage(Stage):
         active_recs = [r for r in recs if r["action"] in ("buy", "sell")]
         ctx.active_recs = active_recs
         ctx.n_recs = len(active_recs)
-        paper_capital = float(ctx.cfg["paper"]["initial_capital"])
+        # 2026-10-26 复核（第 2 轮）：**买单金额的资金基准也必须是真实 NAV**。
+        # 上一轮只把组合约束的分母改成 NAV，而这里计算目标股数仍按
+        # initial_capital —— 审计指出"实际买单仍按初始资金计算，仍可能超限"。
+        # 现在两者同源：NAV 可用则用它（_nav 在本函数前段已算好），否则回退。
+        paper_capital = (float(_nav) if _nav
+                         else float(ctx.cfg["paper"]["initial_capital"]))
         # P（2026-08-16 parity）：仓位语义单一实现 = signals.sizing.effective_sizing
         # （实盘/回放/回测引擎三处共用；熊市宽度减半在内——breadth 从快照重算，
         # 仅用于仓位减半，非决策）

@@ -1022,6 +1022,14 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     # P（2026-08-04 H3）：scaler 只 transform 数值列——类别列（f_industry_code）
     # 原样进模型（LGB categorical 需要非负整数 code；中心化负值会被转 NaN）
     _sc = rt["scaler_cols"]
+    # 2026-10-26 复核：事件列必须与**训练侧同口径**——缩放前在原始空间填 0。
+    # 训练侧已改为"先填 0（无事件语义）再 scale"，但 predict 这里此前仍是
+    # "先 scale 再 _fill(0)"，两边输入分布不一致（比不修更糟）。
+    # 用模块级 is_event_col 重算事件列集，不依赖 artifact 持久化，旧模型也能受益。
+    if _sc:
+        _ecols = [c for c in _sc if is_event_col(c)]
+        if _ecols:
+            x[_ecols] = x[_ecols].fillna(0.0)
     if _sc:
         x[_sc] = scaler.transform(x[_sc]).astype("float32")
         # P（2026-08-09）：推理侧与训练侧一致的 winsorize（clip ±3）

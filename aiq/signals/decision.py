@@ -235,7 +235,9 @@ def _adaptive_trend_filter(recs: list[dict],
     # P（2026-08-26 可观测性）：盘中 recs=0 时无法区分"没候选"和"被谁拦"——
     # 漏斗打点让每轮决策透明化（signal 表只有 reasons 文本，无汇总视角）。
     logger.info("趋势过滤(mode=%s): 候选 %d -> 通过 %d / 拦截 %d",
-                "loose" if trend_loose else "strict", len(buys), _kept,
+                # 2026-10-26：必须打**真实生效的 _mode**。旧实现打 `"loose" if trend_loose else "strict"`
+                # ——配 trend_mode=cliff 后日志仍显示 loose（行为对、观测错），会让人误判配置没生效。
+                _mode, len(buys), _kept,
                 len(buys) - _kept)
     return recs
 

@@ -139,6 +139,14 @@ def cmd_train(args) -> int:
     _boards = None
     if getattr(args, "boards", None):
         _boards = [b.strip() for b in str(args.boards).split(",") if b.strip()]
+    else:
+        # 2026-10-26 复核（第 2 轮）：**训练范围必须单一来源**。
+        # server_grid.py 已按 ml.train_boards 决定训练板块，而 CLI 入口此前
+        # 只看 --boards（不给就全 A 股），批量脚本 server_train_v2.sh 走 CLI →
+        # 两个入口口径不一致。现在 CLI 也读 ml.train_boards：
+        #   为空 = 全 A 股（boards=None）；非空 = 按它限制。
+        _tb = (cfg.get("ml", {}) or {}).get("train_boards") or []
+        _boards = [str(b) for b in _tb] or None
     v = run_training(cfg, start=args.start, end=args.end,
                      profile=_pf, boards=_boards)
     print(f"训练完成 model_version={v}")

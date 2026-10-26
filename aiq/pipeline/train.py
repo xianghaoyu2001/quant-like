@@ -660,41 +660,20 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     _neutral_cols = [str(c) for c in (cfg.get("ml", {}).get("residual_neutral_cols") or [])]
     _neutral_cols = [c for c in _neutral_cols if c in labeled.columns]
 
-    # 2026-10-26 BUG 修复：旧检查 `"f_market_cap" in labeled.columns` **永远为 False**
-    # —— features/pipeline.py:643 只生成 `f_market_cap_log`，全仓库不存在名为
-    # `f_market_cap` 的列。因此 `ml.residual_neutral_size: true` 自 2026-08-10 起
-    # 一直是**空操作**；train.py 注释里那条"实证：市值中性 IC=0.0000"的结论
-    # 就是在没有真正执行的实验上得出的，无效。现接受两种列名。
-    _size_col = next((c for c in ("f_market_cap", "f_market_cap_log")
-                      if c in labeled.columns), None)
-    if _label_mode == "forward" \
-            and not _neutral_cols \
-            and bool(cfg.get("ml", {}).get("residual_neutral_size", False)) \
-            and _size_col is not None:
-        try:
-            labeled["ret_fwd_neutral"] = np.nan
-            _cap = pd.to_numeric(labeled[_size_col], errors="coerce")
-            for _dt, _g in labeled.groupby("date"):
-                _sub = pd.DataFrame({
-                    "y": pd.to_numeric(_g["ret_fwd_excess"], errors="coerce"),
-                    "cap": _cap.loc[_g.index]}).dropna()
-                if len(_sub) < 30:
-                    continue
-                _X = np.column_stack([np.ones(len(_sub)),
-                                     np.log1p(_sub["cap"].to_numpy())])
-                _y = _sub["y"].to_numpy()
-                _beta, *_ = np.linalg.lstsq(_X, _y, rcond=None)
-                labeled.loc[_sub.index, "ret_fwd_neutral"] = _y - _X @ _beta
-            _n = int(labeled["ret_fwd_neutral"].notna().sum())
-            logger.info("市值中性标签生成: %d 行（占比 %.1f%%）", _n, _n / len(labeled) * 100)
-            if _n > len(labeled) * 0.5:
-                _target_col = "ret_fwd_neutral"
-                # 特征删市值列（模型不再直接看到 size——与残差标签双保险）
-                for _c in [c for c in labeled.columns
-                           if "market_cap" in c or "f_size" in c]:
-                    labeled = labeled.drop(columns=[_c])
-        except Exception as _e:  # noqa: BLE001
-            logger.warning("市值中性标签失败（回退 ret_fwd_excess）: %s", _e)
+    # 2026-10-26 复核（第 2 轮）：旧的 residual_neutral_size 分支与
+    # residual_neutral_cols 重复，且整块位置在行业中性块**之前** —— 它写出的
+    # ret_fwd_neutral 会被行业中性无条件覆盖（与上一轮修掉的动量分支同一个
+    # 目标覆盖 bug，只是发生在另一条分支上）。审计明确指出"旧市值分支仍有遗漏"。
+    # 现在统一：开关为真时等价于 residual_neutral_cols=["f_market_cap_log"]，
+    # 交由**行业中性之后**的统一块处理，保证市值中性作用在行业中性残差之上，
+    # 而不是被丢弃。旧分支的"同时删市值特征"也由统一块负责。
+    if not _neutral_cols and bool(
+            (cfg.get("ml") or {}).get("residual_neutral_size", False)):
+        _neutral_cols = [c for c in ("f_market_cap_log",) if c in labeled.columns]
+        if _neutral_cols:
+            logger.info("residual_neutral_size=true → 转为 residual_neutral_cols=%s"
+                        "（在行业中性之后执行）", _neutral_cols)
+
     # P（2026-08-25 行业中性标签·两层架构 P1）：按 (日期, 行业) 对超额收益去均值，
     # 训练目标变为"个股相对行业的 alpha"。根因链（Codex 第一性原理诊断实证）：
     # 行业间方差占目标方差 ~22%，静态 f_industry_code 因此成为标签代理
