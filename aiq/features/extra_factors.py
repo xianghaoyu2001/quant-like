@@ -272,14 +272,24 @@ def _add_float_ratio(features: pd.DataFrame, store) -> pd.DataFrame:
     fc = pd.DataFrame(store.query(
         # 双版本共存必须过滤 data_version（v1/v2 各一份会让同 (symbol, report_date)
         # 重复，merge_asof 语义错乱）。2026-10-25 切 v2 实测。
-        "SELECT symbol, report_date, total_cap FROM fundamental "
+        # 2026-10-26 修复（Codex 特征审计 四.4，**前视**）：旧实现用
+        # report_date 作 as-of 键 —— 3/31 报告期、4/30 才公布的总市值，
+        # 在 4/1 就参与计算（审计复现得 0.5）。改用真实披露日 announce_date。
+        "SELECT symbol, COALESCE(announce_date, report_date) AS asof_date, "
+        "report_date, total_cap FROM fundamental "
         "WHERE total_cap IS NOT NULL AND total_cap > 0 "
         "AND data_version = ?", (_cur_dv(),)))
     if fc.empty:
         logger.warning("float_ratio: fundamental.total_cap 全空，跳过")
         return features
     fc["symbol"] = fc["symbol"].astype(str).str.zfill(6)
-    fc["d"] = pd.to_datetime(fc["report_date"], errors="coerce")
+    fc["d"] = pd.to_datetime(fc["asof_date"], errors="coerce")
+    _n_fb = int(fc["d"].isna().sum())
+    if _n_fb:
+        fc.loc[fc["d"].isna(), "d"] = pd.to_datetime(
+            fc.loc[fc["d"].isna(), "report_date"], errors="coerce")
+        logger.warning("float_ratio: %d/%d 条缺 announce_date，回退 report_date"
+                       "（存在前视风险）", _n_fb, len(fc))
     fc = fc.dropna(subset=["d"]).sort_values(["symbol", "d"])
     fc["total_cap"] = pd.to_numeric(fc["total_cap"], errors="coerce")
     fc = fc[fc["total_cap"] > 0][["symbol", "d", "total_cap"]]
@@ -417,14 +427,20 @@ def _add_margin(features: pd.DataFrame, store, names: tuple[str, ...]) -> pd.Dat
                (m.margin_buy - COALESCE(m.margin_repay, 0))
                    / NULLIF(v.market_cap, 0)                             AS f_margin_net
           FROM margin_daily m
+          -- 2026-10-26 修复（Codex 特征审计 四.3，**JOIN 扩行**）：旧 JOIN
+          -- 未限制 data_version，双版本共存时一只股票一天变成 4 行、并得到
+          -- 不同的比率。现在两个 JOIN 都锁定版本。
           JOIN daily_valuation v
             ON v.symbol = m.symbol AND v.trade_date = m.trade_date
+           AND v.data_version = ?
           LEFT JOIN daily_bar b
             ON b.symbol = m.symbol AND b.trade_date = m.trade_date
+           AND b.data_version = ?
          WHERE m.trade_date BETWEEN ? AND ?
     """
     try:
-        mg = pd.DataFrame(store.query(sql, (lo, hi)))
+        _dv = _cur_dv()
+        mg = pd.DataFrame(store.query(sql, (_dv, _dv, lo, hi)))
     except Exception as e:  # noqa: BLE001
         logger.warning("两融 JOIN 查询失败: %s", e)
         return features

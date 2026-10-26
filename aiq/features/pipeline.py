@@ -44,6 +44,20 @@ def _window_sql(col: str, start: str | None, end: str | None) -> tuple[str, tupl
     return (("WHERE " + " AND ".join(conds)) if conds else "", tuple(params))
 
 
+def _cur_dv() -> str:
+    """当前 data_version（延迟导入；与 extra_factors._cur_dv 同口径）。
+
+    2026-10-26 修复（Codex 特征审计 四.2，**JOIN 无版本**）：资金流关联日线时
+    未限制 data_version，双版本共存下同一条资金流会匹配多条日线金额。
+    审计隔离样例：目标版本应为 10/100=0.1，实际拿到另一版本 10/200=0.05。
+    """
+    try:
+        from aiq.ml import registry
+        return registry.current_data_version()
+    except Exception:  # noqa: BLE001
+        return "v1"
+
+
 def load_sentiment_by_date(store, start: str | None = None,
                            end: str | None = None) -> dict[str, dict[str, dict]]:
     """从库读取情绪快照 → {date: {symbol: {f_xxx: value}}}。
@@ -79,7 +93,8 @@ def load_sentiment_by_date(store, start: str | None = None,
                 FROM fund_flow_daily ff
                 LEFT JOIN daily_bar b
                   ON b.trade_date = ff.trade_date AND b.symbol = ff.symbol
-                {where_ff}""", p_ff)
+                 AND b.data_version = ?
+                {where_ff}""", (_cur_dv(),) + tuple(p_ff))
         zt = _q("SELECT trade_date, symbol, change_pct, first_limit_time, "
                 f"last_limit_time, open_times, limit_stat FROM limit_up_pool "
                 f"{where_zt}", p_zt)
@@ -381,17 +396,27 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
     # 输出确定性——下游 merge 的列序会受字典迭代顺序影响）
     _cu_names = sorted({n for n in set(industry_map.values()) if is_cu_industry(n)})
     parts = []
+    parts_amt = []
     for sym, bars in bars_by_symbol.items():
         if (bars is None or bars.empty or "close" not in bars.columns
                 or sym == "000300" or sym not in industry_map):
             continue
         parts.append(bars[["trade_date", "close"]].assign(symbol=sym))
+        # 2026-10-26：行业资金流强度的分母改用**成交额**（审计 #1），需要 amount
+        if "amount" in bars.columns:
+            parts_amt.append(bars[["trade_date", "amount"]].assign(symbol=sym))
     if not parts:
         return {}
     close = (pd.concat(parts, ignore_index=True)
              .pivot(index="trade_date", columns="symbol", values="close")
              .sort_index())
     close.index = pd.Index([str(d)[:10] for d in close.index])
+    amt = None
+    if parts_amt:
+        amt = (pd.concat(parts_amt, ignore_index=True)
+               .pivot(index="trade_date", columns="symbol", values="amount")
+               .sort_index())
+        amt.index = pd.Index([str(d)[:10] for d in amt.index])
     ind_of = pd.Series({s: industry_map.get(s, "未知") for s in close.columns},
                        name="industry").rename_axis("symbol")
 
@@ -401,6 +426,10 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
     def _ind_med(frame: pd.DataFrame) -> pd.DataFrame:
         return frame.T.join(ind_of).groupby("industry").median().T
 
+    def _ind_sum(frame: pd.DataFrame) -> pd.DataFrame:
+        """行业内**求和**（skipna：只累加当时有效成分）。"""
+        return frame.T.join(ind_of).groupby("industry").sum(min_count=1).T
+
     out: dict[str, dict[str, dict[str, float]]] = {}
 
     def _put(d: str, ind_name: str, key: str, v) -> None:
@@ -408,13 +437,30 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
             out.setdefault(str(d), {}).setdefault(str(ind_name), {})[key] = float(v)
 
     # ---- NEWHIGH 占比 + RSI 中位（均由 close 派生）----
-    newhigh = close >= close.rolling(60, min_periods=40).max()
-    nh_by_ind = _ind_mean(newhigh.astype(float))          # 行业均值 = 占比
+    # 2026-10-26 修复（Codex 特征审计 #3，**未来函数**）：旧实现
+    #   newhigh = close >= close.rolling(60, min_periods=40).max()
+    # 对"当时还没上市"或"历史不足 40 根"的股票，rolling.max() 为 NaN →
+    # 比较得 False → astype(float)=0 → **仍计入行业分母**。
+    # 后果：给某个行业**加入一只未来才上市的股票**，过去某日的"新高占比"
+    # 会从 1.0 变成 0.5（审计隔离复现）。这违反"未来数据不能改变历史特征"。
+    # 修法：先算"有效成分掩码"（当日该股有收盘且滚动窗口满 40 根），
+    # 无效位置置 NaN；_ind_mean 用 groupby.mean(skipna) → 只在有效成分上取均值。
+    _nh_win = close.rolling(60, min_periods=40)
+    _nh_valid = _nh_win.count().ge(40) & close.notna()
+    newhigh = (close >= _nh_win.max()).astype(float).where(_nh_valid)
+    nh_by_ind = _ind_mean(newhigh)                        # 行业均值 = 有效成分占比
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
+    # 2026-10-26 修复（Codex 特征审计 #2）：连续上涨时 avg_loss==0 →
+    #   rs = gain / NaN = NaN → 整个行业 RSI 变**缺失**（个股实现却是 100）。
+    # 标准 RSI 边界：单边上涨 100、单边下跌 0、全平 50。
     rs = gain / loss.where(loss > 0)
     rsi = (100 - 100 / (1 + rs)).clip(0, 100)
+    _warm = gain.notna() & loss.notna()               # 滚动窗口已预热
+    rsi = rsi.where(~(_warm & (loss == 0) & (gain > 0)), 100.0)   # 单边上涨
+    rsi = rsi.where(~(_warm & (gain == 0) & (loss == 0)), 50.0)   # 全平
+    rsi = rsi.where(_warm)                                        # 预热期保持 NaN
     rsi_med = _ind_med(rsi)
     for d in close.index:
         for ind_name, v in nh_by_ind.loc[d].items():
@@ -435,13 +481,26 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
         net = (ff.pivot(index="trade_date", columns="symbol",
                         values="main_net").sort_index())
         net.index = pd.Index([str(d)[:10] for d in net.index])
-        net_per_sym = _ind_mean(net)                      # 行业每股净流入均值
-        close_mean = _ind_mean(close)                     # 行业每股收盘价均值
+        # 2026-10-26 修复（Codex 特征审计 #1）：**分母错了**。旧实现是
+        #   净流入和 ÷ 收盘价和
+        # ——注释声称的却是"÷ 行业日均成交额同窗和"。审计隔离复现：把成交额
+        # 放大 10 倍特征完全不变，样例算出 81,178.75，而真实净流量/成交额
+        # 应为 0.01。这是"量纲算错但仍能训练"的典型（模型只是学了一个
+        # 由股价倒数加权的伪强度）。
+        # 修法：行业**有效成分净流量之和 ÷ 成交额之和**（都是金额，无量纲）。
+        net_sum = _ind_sum(net)
+        if amt is not None:
+            amt_sum = _ind_sum(amt)
+        else:
+            # 兜底：无成交额列时退化为旧口径，但显式告警（不再静默）。
+            logger.warning("行业资金流强度：bars 缺 amount 列，回退收盘价和口径"
+                           "（结果与注释不符，仅应急）")
+            amt_sum = _ind_sum(close)
         for k in (5, 20):
-            flow_sum = net_per_sym.rolling(k, min_periods=max(2, k // 2)).sum()
-            price_sum = close_mean.reindex(flow_sum.index).rolling(
+            flow_sum = net_sum.rolling(k, min_periods=max(2, k // 2)).sum()
+            amt_win = amt_sum.reindex(flow_sum.index).rolling(
                 k, min_periods=max(2, k // 2)).sum()
-            strength = (flow_sum / price_sum.where(price_sum > 0)).shift(1)
+            strength = (flow_sum / amt_win.where(amt_win > 0)).shift(1)
             for d, row in strength.iterrows():
                 for ind_name, v in row.items():
                     _put(d, ind_name, f"f_ind_flow_{k}", v)
@@ -457,8 +516,19 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
                       values="pb_mrq").sort_index()
         pb.index = pd.Index([str(d)[:10] for d in pb.index])
         pb_med = _ind_med(pb)
+        # 2026-10-26 修复（Codex 特征审计 #4）：旧 lambda 用含 NaN 的整个窗口
+        #   (s.iloc[-1] >= s).mean() —— NaN 比较得 False，**计入分母**。
+        # 审计隔离复现：当前 PB 其实是有效历史最高值，却算成 0.48 而非 1.0。
+        # 修法：只在**有限值**上算分位；当前值本身缺失则输出 NaN。
+        def _pct_rank_valid(s: "pd.Series") -> float:
+            cur = s.iloc[-1]
+            if pd.isna(cur):
+                return float("nan")
+            v = s.dropna()
+            return float("nan") if len(v) == 0 else float((cur >= v).mean())
+
         pb_pct = pb_med.rolling(250, min_periods=120).apply(
-            lambda s: (s.iloc[-1] >= s).mean(), raw=False)
+            _pct_rank_valid, raw=False)
         for d, row in pb_pct.iterrows():
             for ind_name, v in row.items():
                 _put(d, ind_name, "f_ind_pb_pct", v)
@@ -1048,6 +1118,30 @@ def _data_fingerprint(bars_by_symbol: dict) -> str:
     return f"{n_sym}|{n_rows}|{dmax}|{_h.hexdigest()[:16]}"
 
 
+def _fund_fingerprint(fund_by_symbol: dict) -> str:
+    """财务数据内容指纹（2026-10-26，Codex 特征审计 四.5）。
+
+    问题：缓存键 = data_version | 特征源码 mtime，侧车指纹 = 日线内容；**两者
+    都不含财务数据内容**。于是源 ROE 从 1 改为 99 后，缓存仍返回 1（审计隔离
+    复现），重算才返回 99。财务修订由公告驱动、不改变日线 → 必须纳入失效判据。
+
+    用 `pd.util.hash_pandas_object` 对每只股票的财务帧整体哈希（列+索引+值），
+    仍是 O(股票数×财务行数)，财务帧很小，开销可忽略。
+    """
+    import hashlib as _hl
+    h = _hl.md5()
+    for sym, f in sorted((fund_by_symbol or {}).items()):
+        if f is None or len(f) == 0:
+            continue
+        try:
+            hv = pd.util.hash_pandas_object(f, index=True).to_numpy(dtype="uint64")
+            h.update(str(sym).encode())
+            h.update(hv.tobytes())
+        except Exception:  # noqa: BLE001
+            h.update(f"{sym}|err".encode())
+    return h.hexdigest()[:16]
+
+
 def _fp_sidecar(cache_path) -> "Path":
     from pathlib import Path as _P
     return _P(str(cache_path) + ".datafp")
@@ -1177,7 +1271,10 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
         return pd.DataFrame()
 
     raw: pd.DataFrame | None = None
-    _cur_fp = _data_fingerprint(bars_by_symbol)
+    # 2026-10-26：指纹 = 日线内容 + **财务内容**（审计 四.5：财务修订此前
+    # 不会使缓存失效）
+    _cur_fp = (_data_fingerprint(bars_by_symbol)
+               + "|f:" + _fund_fingerprint(fund_by_symbol))
     _sc = _fp_sidecar(cache_path)
     if _Path(cache_path).exists():
         try:

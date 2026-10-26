@@ -10,7 +10,11 @@ from __future__ import annotations
 class FakeStore:
     """按 SQL 关键字返回罐头数据的假 store。"""
 
-    def query(self, sql: str):
+    def query(self, sql: str, params=None):
+        # 2026-10-26：load_sentiment_by_date 的资金流 JOIN 已加 data_version
+        # 参数（Codex 特征审计 四.2：双版本共存下会匹配多行日线）。桩函数
+        # 接受并可忽略 params。
+        self._params = params
         if "fund_flow_daily" in sql:
             return [
                 {"td": "2026-08-21", "sym": "600519", "mn": 1.5e8,
