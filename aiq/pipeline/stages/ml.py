@@ -172,7 +172,14 @@ class MlStage(Stage):
         # 集成平滑之；同 regime 不足 2 个时保持单模型（含 bull/bear 缺失回退）
         _k_auto = int(ctx.cfg.get("ml", {}).get("auto_ensemble_k", 1) or 1)
         if not ens and _k_auto > 1:
-            _rg = _regime if _regime in ("bull", "bear") else None
+            # 2026-10-26 复核 P1-4：**仅在启用牛熊子模型时**才按 regime 过滤。
+            # 旧实现在 regime_models=false 时仍把 _rg 设为 bull/bear，而生产
+            # 注册表只有 regime=NULL 的成员 → 牛熊日查不到成员（0 个）→
+            # 静默退回单模型，三版本集成在牛熊日失效（与"关闭子模型"意图相反）。
+            _regime_models_on = bool(
+                (ctx.cfg.get("ml") or {}).get("regime_models", False))
+            _rg = (_regime if (_regime_models_on and _regime in ("bull", "bear"))
+                   else None)
             # 板块双轨：时序集成只能在同一轨内做（跨轨模型分数语义不同）
             _pf_col = has_column(ctx.store, "model_registry")
             if _pf_col and ctx_profile(ctx) != LEGACY:

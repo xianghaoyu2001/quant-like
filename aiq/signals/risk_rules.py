@@ -212,7 +212,7 @@ def apply_risk_rules(recs: list[dict], holdings_meta: dict[str, dict],
     return out
 
 
-def rebalance_due(store, now, every: int) -> bool:
+def rebalance_due(store, now, every: int, profile: str | None = None) -> bool:
     """距上次持仓替换是否已达 every 个交易日（对齐回测 rebalance_every 语义）。
 
     P（2026-09-10 换仓收敛）：实盘原为"每个周期（30 分钟）都可替换、每天至少
@@ -225,8 +225,16 @@ def rebalance_due(store, now, every: int) -> bool:
     if every <= 1 or store is None or now is None:
         return True
     try:
-        row = store.query_one(
-            "SELECT MAX(ts) m FROM signal WHERE reasons LIKE '%持仓替换%'")
+        # 2026-10-26 复核 P1-6：按 profile 隔离调仓时钟。
+        # 旧实现查全表，A 轨产生"持仓替换"信号会推进 B 轨的 20 日间隔判断
+        # （两轨共享同一 store）。
+        if profile:
+            row = store.query_one(
+                "SELECT MAX(ts) m FROM signal "
+                "WHERE reasons LIKE '%持仓替换%' AND profile=?", (profile,))
+        else:
+            row = store.query_one(
+                "SELECT MAX(ts) m FROM signal WHERE reasons LIKE '%持仓替换%'")
         last = str((row or {}).get("m") or "")[:10]
     except Exception:  # noqa: BLE001
         return True
@@ -331,7 +339,8 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
 def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                            industry_map: dict[str, str] | None,
                            cfg_rules: dict,
-                           position_frac: float | None = None) -> list[dict]:
+                           position_frac: float | None = None,
+                           account_capital: float | None = None) -> list[dict]:
     """组合层约束：单行业持仓上限（按市值占比）、持仓数上限（超出则抑制新买入）。
 
     P：max_industry_frac 原实现为"行业已有持仓即禁买"的二值判断，配置的占比
@@ -356,7 +365,16 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
         total_val += v
         if industry_map:
             ind_val[industry_map.get(sym, "未知")] = ind_val.get(industry_map.get(sym, "未知"), 0.0) + v
-    total_val = total_val or 1.0
+    # 2026-10-26 复核 P1-5 收口：分母从"已投资持仓市值"改为**账户权益**
+    # （现金 + 持仓，实盘用 paper.initial_capital 作为当期权益基准，与
+    # effective_sizing 计算目标金额的口径一致）。
+    #
+    # 旧口径的问题：空仓时 total_val≈0 → 分母兜底成 1.0 元 → 任何行业都
+    # "看起来占比无限小"；有持仓时又因不含现金而系统性**高估**行业占比。
+    # 两种偏差都会让 max_industry_frac 判错方向。
+    _equity = float(account_capital) if (account_capital and account_capital > 0) \
+        else total_val
+    total_val = _equity or 1.0
     # 新买预估占比（用于同批互查）。
     # 2026-10-26 审计 P1-5 修复：旧实现用 `max_ind/3` 启发式（max_ind=0.25 → 8.3%），
     # 而真实每笔仓位是 position_frac（实测 25%）。于是"同行业两笔各 25%"只被当成

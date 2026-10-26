@@ -109,7 +109,8 @@ class AggregateStage(Stage):
                 _every = int(_sig.get("rebalance_every_days", 0) or 0)
                 if _every <= 0:
                     _every = int(ctx.cfg.get("ml", {}).get("label_h", 1) or 1)
-                if rebalance_due(ctx.store, ctx.now, _every):
+                if rebalance_due(ctx.store, ctx.now, _every,
+                                 profile=getattr(ctx, "profile", None)):
                     recs = holdings_rebalance_sell(
                         recs, ctx.predictions, holdings_set,
                         top_k=int(_sig.get("top_k_recommend", 5)),
@@ -129,7 +130,10 @@ class AggregateStage(Stage):
             except Exception as _e:  # noqa: BLE001
                 logger.warning("读取真实仓位失败（回退启发式）: %s", _e)
             recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg,
-                                          position_frac=_pf_real)
+                                          position_frac=_pf_real,
+                                          account_capital=float(
+                                              (ctx.cfg.get("paper") or {}).get(
+                                                  "initial_capital", 0) or 0))
         # P（2026-08-24 行业分散）：TOP-K 行业硬配额——模型行业编码 17% gain
         # 致 TOP5 全挤同一行业（当日实证通信设备 33/33 全 89%+），组合波动被
         # 单一行业贝塔主导。每行业最多 max_per_industry_topk（默认 2）只。

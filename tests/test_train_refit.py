@@ -202,14 +202,23 @@ def test_quality_gate_min_auc_and_min_best_iteration():
     assert _quality_gate({"auc_fit": 0.55, "best_iteration": 5}, cfg) is None
     low_auc = _quality_gate({"auc_fit": 0.45, "best_iteration": 5}, cfg)
     assert low_auc and "min_auc" in low_auc
-    # 只有 auc_y_buy、没有 auc_fit → **不拦**（不再误用异构指标）
-    assert _quality_gate({"auc_y_buy": 0.45, "best_iteration": 5}, cfg) is None
-    assert _quality_gate({"auc_y_buy": 0.49}, {}) is None
+    # 只有 auc_y_buy、没有 auc_fit → **拒绝上线**（2026-10-26 审计 P1-8 变更）。
+    #
+    # 旧断言是 `is None`（放行），理由"AUC 只看同源 auc_fit，缺失时不用异构指标
+    # 判负"。但审计指出：这等于 fail-open —— 一个**没有任何有效质量指标**的模型
+    # 也能通过门进入生产。`auc_y_buy` 与训练目标不同源，本来就不能当正据；
+    # 既然没有同源指标可判，正确做法是**不部署**，而不是当成通过。
+    # （保留的旧路径：IC 缺失但 auc_fit 存在 → 仍放行，见上一个断言。）
+    _only_hetero = _quality_gate({"auc_y_buy": 0.45, "best_iteration": 5}, cfg)
+    assert _only_hetero and "auc_fit" in _only_hetero
+    # 同上：只有异构指标 auc_y_buy、无任何同源指标 → 拒绝（不再放行）
+    assert _quality_gate({"auc_y_buy": 0.49}, {}) is not None
     # 树数门仍然生效
     low_it = _quality_gate({"auc_fit": 0.55, "best_iteration": 1}, cfg)
     assert low_it and "min_best_iteration" in low_it
-    # 指标不可得 → 不拦
-    assert _quality_gate({"auc_fit": None, "best_iteration": 5}, cfg) is None
+    # 指标全部不可得（含 auc_fit=None）→ 拒绝（审计 P1-8 fail-closed）。
+    # 旧语义"指标不可得不拦"正是被审计点名的"空指标放行"。
+    assert _quality_gate({"auc_fit": None, "best_iteration": 5}, cfg) is not None
     assert _quality_gate({"auc_fit": 0.55}, cfg) is None
     # cfg 未配置时取 schema 默认：min_auc=0.50
     assert _quality_gate({"auc_fit": 0.49}, {}) is not None

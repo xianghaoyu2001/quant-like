@@ -250,10 +250,38 @@ class FeatureStage(Stage):
         # wall-clock `ctx.now`，而特征行是数据末日（_asof，盘中=上一交易日 15:00），
         # 两者差一天 → f_mkt_breadth / f_mkt_dispersion 在盘中周期恒 NaN
         # （两列都在在模 107 列里、训练覆盖率 1.0 → 推理被钉成训练均值）。
-        from aiq.features.pipeline import build_market_state
+        from aiq.features.pipeline import (build_market_state,
+                                           build_market_state_from_db)
+        _asof_iso = pd.Timestamp(_asof).date().isoformat()
+        # 2026-10-26 复核闭环（P0-2）：宽度/离散度改由 **daily_bar 窄窗口**直算。
+        # 旧调用传 snapshot 但内存帧**没有 ts 列**、且不传 bars_by_symbol →
+        # 两条分支都不跑 → 两列在生产恒 NaN（训练覆盖率 1.0，推理被钉成
+        # 训练均值 = 因子实盘失效）。
+        # 也不用 snapshot 的数值：快照是"今天盘中"状态，而本行特征属于上一交易日
+        # （_asof），把今天写进昨日会造成日期错配；训练口径本来就是"该行日期的
+        # 已实现状态"，所以这里用该日及之前的历史直算。
         market_state = build_market_state(
             view.market_index("000300"), sentiment_by_date=sentiment,
-            snapshot=ctx.snapshot, asof_date=pd.Timestamp(_asof).date().isoformat())
+            snapshot=None, asof_date=None)
+        try:
+            from aiq import registry as _reg
+            _dv_now = _reg.current_data_version()
+        except Exception:  # noqa: BLE001
+            _dv_now = "v1"
+        _hist_bd = build_market_state_from_db(
+            ctx.store, _dv_now, _asof_iso, lookback_days=45)
+        for _d, _rec in _hist_bd.items():
+            market_state.setdefault(_d, {}).update(_rec)
+        _ms_row = market_state.get(_asof_iso) or {}
+        _bd_v = _ms_row.get("breadth")
+        _dp_v = _ms_row.get("dispersion")
+        if _bd_v is None or _dp_v is None:
+            logger.warning("市场状态接线异常：%s 的 breadth/dispersion 缺失"
+                           "（历史窗口 %d 天）", _asof_iso, len(_hist_bd))
+        else:
+            logger.info("市场状态接线: %s breadth=%.4f dispersion=%.5f"
+                        "（历史窗口 %d 天）", _asof_iso, _bd_v, _dp_v,
+                        len(_hist_bd))
         # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
         # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
         valuation_by_symbol: dict[str, pd.DataFrame] = {}

@@ -155,7 +155,10 @@ class PaperStage(Stage):
                     if pd.notna(_qts):
                         if getattr(_qts, "tzinfo", None) is None:
                             _qts = _qts.tz_localize(ctx.now.tzinfo)
-                        _q_age = (ctx.now - _qts).total_seconds() / 60.0
+                        # 2026-10-26 复核 P1-7：年龄必须用**真实的当前时刻**算。
+                        # ctx.now 是周期开始时间（快照也在那一刻采集），用它
+                        # 在数学上恒等于 0 → 闸门永远不会触发。用 _tz()（真实 now）。
+                        _q_age = (_tz() - _qts).total_seconds() / 60.0
                 except Exception:  # noqa: BLE001
                     _q_age = None
             if _q_age is not None and _q_age > _max_age:

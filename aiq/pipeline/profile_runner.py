@@ -69,6 +69,9 @@ def build_child_context(parent: CycleContext, name: str) -> CycleContext:
         prog=_make_prog(parent.prog, spec.get("label") or name),
         # 前段产物：快照/视图共享（只读）；股票池与特征按轨过滤
         snapshot=parent.snapshot,
+        # 2026-10-26 复核 P1-7：快照采集时刻必须**一并派生给子上下文**，
+        # 否则分轨路径拿到 None → 报价年龄无从计算 → 新鲜度闸门失效。
+        snapshot_ts=parent.snapshot_ts,
         view=parent.view,
         universe=bucket,
         features=_filter_features(parent.features, bucket),

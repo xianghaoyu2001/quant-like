@@ -672,6 +672,52 @@ def _add_valuation(df: pd.DataFrame,
     return out
 
 
+def build_market_state_from_db(store, data_version: str, end_date: str,
+                               lookback_days: int = 45) -> dict[str, dict]:
+    """从 daily_bar 直接算近 N 个交易日**全市场宽度/离散度**（训练同口径）。
+
+    2026-10-26 复核 P0-2 补：实盘 FeatureStage 的现有调用
+      `build_market_state(index_bars, sentiment_by_date=..., snapshot=ctx.snapshot, asof_date=...)`
+    既**没有 bars_by_symbol**（历史分支不跑），`ctx.snapshot` 又**没有 ts 列**
+    （快照分支不跑）→ `f_mkt_breadth` / `f_mkt_dispersion` 在生产恒 NaN
+    （两列训练覆盖率 1.0，推理被钉成训练均值 = 因子实盘失效）。
+
+    这里用窄窗口查询补齐：5500 只 × 45 日 ≈ 25 万行，几十毫秒。
+    口径与训练完全一致：`close.pct_change()` 的**小数**收益，
+    breadth = 上涨占比，dispersion = 截面标准差。
+    """
+    try:
+        dates = [str(r["trade_date"]) for r in store.query(
+            "SELECT DISTINCT trade_date FROM daily_bar "
+            "WHERE data_version=? AND trade_date<=? "
+            "ORDER BY trade_date DESC LIMIT ?",
+            (data_version, end_date, int(lookback_days)))]
+        if len(dates) < 2:
+            return {}
+        lo = min(dates)
+        rows = list(store.query(
+            "SELECT trade_date, symbol, close FROM daily_bar "
+            "WHERE data_version=? AND trade_date>=? AND trade_date<=?",
+            (data_version, lo, end_date)))
+        if not rows:
+            return {}
+        df = pd.DataFrame(rows)
+        df["close"] = pd.to_numeric(df["close"], errors="coerce")
+        df = df[df["close"] > 0]
+        df = df.sort_values(["symbol", "trade_date"])
+        df["ret"] = df.groupby("symbol")["close"].pct_change()
+        g = df.dropna(subset=["ret"]).groupby("trade_date")["ret"]
+        out: dict[str, dict] = {}
+        for d, x in g:
+            if len(x) < 100:
+                continue
+            out[str(d)] = {"breadth": float((x > 0).mean()),
+                           "dispersion": float(x.std())}
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def build_market_state(index_bars: pd.DataFrame | None = None,
                        bars_by_symbol: dict[str, pd.DataFrame] | None = None,
                        sentiment_by_date: dict | None = None,

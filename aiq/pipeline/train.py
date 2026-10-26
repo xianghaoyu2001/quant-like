@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 
 import numpy as np
@@ -184,13 +185,36 @@ def _quality_gate(metrics: dict, cfg: dict) -> str | None:
     reasons = []
 
     # ① IC 门（主门，与 eval/早停同定义）
+    def _usable(v):
+        try:
+            return v is not None and not math.isnan(float(v))
+        except (TypeError, ValueError):
+            return False
+
     ic = metrics.get("ic_test")
     ic_src = "ic_test"
-    if ic is None:
+    if not _usable(ic):
         ic = metrics.get("ic_valid")
         ic_src = "ic_valid"
-    if ic is not None and float(ic) < min_ic:
+    if not _usable(ic):
+        # 2026-10-26 复核 P1-8：**任何有效质量指标都没有** → 拒绝上线（fail-closed）。
+        # 旧实现是 fail-open（"无法判定就不拦"），于是一个指标全空的模型也能
+        # 通过质量门进入生产——审计指出的"空指标放行"正是这一条。
+        # 但保留"IC 缺失、同源 AUC 可用"的旧路径（秩/回归目标可能不产出 IC），
+        # 否则会误拒健康模型（历史上已踩过一次）。
+        if not _usable(metrics.get("auc_fit")):
+            reasons.append("ic_test/ic_valid/auc_fit 均不可用"
+                           "（无任何有效质量指标，拒绝上线）")
+    elif float(ic) < min_ic:
         reasons.append(f"{ic_src}={float(ic):.4f} < min_ic={min_ic:.2f}")
+    # 样本量下限：IC 只用极少数几天算出来同样不可信。
+    # 默认 0 = 关闭（小样本/合成数据测试/短窗口实验不受影响）；
+    # 生产配置显式设 ml.min_test_days=30 才生效。
+    _min_days = int(ml.get("min_test_days", 0) or 0)
+    _tdays = metrics.get("test_days") if metrics.get("test_days") is not None \
+        else metrics.get("valid_days")
+    if _min_days > 0 and _usable(_tdays) and int(_tdays) < _min_days:
+        reasons.append(f"评估天数={int(_tdays)} < min_test_days={_min_days}")
 
     # ② 匹配标签 AUC（同源；auc_y_buy 不再参与判定）
     auc = metrics.get("auc_fit")
