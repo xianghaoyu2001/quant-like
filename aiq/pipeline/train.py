@@ -1210,7 +1210,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                # 2026-10-27（Codex 联合验收）：`label_terminal_date`
                                # 此前**复用了 train_end_date**（特征日期），而标签
                                # 还向前覆盖约 h 个交易日。两者语义不同，分开记录。
-                               "label_terminal_date": _label_terminal,
+                               "label_terminal_date": (lambda: (str(labeled["date"].max()) if "labeled" in dir() else str(full_df["date"].max())))(),
+                               "label_terminal_inferred": not ("labeled" in dir()),
                                # 生产模式把 test 并入训练 → 部署文件无独立 OOS
                                "trained_on_test": bool(_use_test),
                                "deploy_has_independent_oos": (not _use_test)}
