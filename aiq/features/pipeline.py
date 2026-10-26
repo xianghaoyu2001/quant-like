@@ -1024,16 +1024,20 @@ def _data_fingerprint(bars_by_symbol: dict) -> str:
         n_sym += 1
         n_rows += len(_b)
         try:
-            _dates = _b["trade_date"]
-            _c = pd.to_numeric(_b["close"], errors="coerce")
-            _m = str(_dates.max())[:10]
+            _m = str(_b["trade_date"].max())[:10]
             if _m > dmax:
                 dmax = _m
-            _n = len(_b)
-            _c0 = float(_c.iloc[0]) if pd.notna(_c.iloc[0]) else 0.0
-            _cm = float(_c.iloc[_n // 2]) if pd.notna(_c.iloc[_n // 2]) else 0.0
-            _c1 = float(_c.iloc[-1]) if pd.notna(_c.iloc[-1]) else 0.0
-            _h.update(f"{_s}|{_n}|{_m}|{_c0:.4f}|{_cm:.4f}|{_c1:.4f}".encode())
+            # 2026-10-26 复核（第 2 轮）：取样 3 个收盘价的版本仍会漏掉
+            # "只改中间某日"和"只改开盘价"的修订。改为**整列字节流哈希**：
+            # 对 close + open 两列各 7.7M 个 float32 ≈ 120MB，约 0.2~0.5 秒，
+            # 缓存构建本身要几分钟，这点开销可忽略，但能捕获**任何**价格修订。
+            # NaN 的 float32 位模式是确定的（0x7fc00000），不会造成指纹抖动。
+            _c = pd.to_numeric(_b["close"], errors="coerce").to_numpy(dtype="float32")
+            _h.update(f"{_s}|{len(_c)}|{_m}|".encode())
+            _h.update(_c.tobytes())
+            if "open" in _b.columns:
+                _o = pd.to_numeric(_b["open"], errors="coerce").to_numpy(dtype="float32")
+                _h.update(_o.tobytes())
         except Exception:  # noqa: BLE001
             _h.update(f"{_s}|err".encode())
     return f"{n_sym}|{n_rows}|{dmax}|{_h.hexdigest()[:16]}"

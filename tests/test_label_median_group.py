@@ -144,8 +144,11 @@ def test_date_only_grouping_reproduces_size_collapse():
     # 修复后：n>=5 的行业不再继承负的全局阈值
     labels, _t, _m = binary_median_label(df, TARGET)
     new = _rate_by_size(df, labels)
-    assert new[5] == pytest.approx(0.4, abs=0.02), (
-        "n=5 严格 > 组内中位数 → 恰 2/5 正例（整数性，见模块 docstring (c)）")
+    # 2026-10-26 复核变更：旧断言是 == 0.4（严格 > 的整数性上限）。
+    # 审计 P1-3 指出这正是"奇数组成员正例率 < 50%"的基率缺陷；现在对
+    # "恰等于组中位数"的并列样本按 (symbol,date) 确定性哈希均分，n=5 回到 ~50%。
+    assert new[5] == pytest.approx(0.5, abs=0.05), (
+        "n=5 并列均分后正例率应回到 ~50%，不再钉在 40%")
     assert 0.45 <= new[50] <= 0.55, f"n=50 正例率应回到中位数附近，实际 {new[50]:.3f}"
     # n=1 组回退当日全市场中位数 = 与旧口径相同的比较（处方本身如此）：残留偏高，
     # 但只占 ~0.1% 样本，且不再是"随 n 单调"的规模斜坡。
@@ -161,7 +164,9 @@ def test_positive_rate_no_size_collapse_symmetric():
     # 端点规模（1 vs 50）：差 < 5pt —— 验收要求的核心事实
     assert abs(rates[1] - rates[50]) < 0.05, f"n=1 vs n=50 正例率差应 <5pt: {rates}"
     # n=5：严格 > 中位数的整数性上限就是 2/5=40%（不可能到 50%）
-    assert rates[5] == pytest.approx(0.4, abs=0.02)
+    # 2026-10-26 复核变更：并列均分后 n=5 的期望正例率 ~50%
+    assert rates[5] == pytest.approx(0.5, abs=0.05), (
+        f"n=5 并列均分后应回到 ~50%，实际 {rates[5]:.3f}")
     # 三桶最大跨度 <= 10pt（旧口径实测跨度 49.6pt：97.6% vs 48.0%）
     assert max(rates.values()) - min(rates.values()) <= 0.10, f"仍有规模崩塌: {rates}"
 

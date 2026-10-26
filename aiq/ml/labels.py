@@ -9,8 +9,12 @@ ret_fwd = close_{t+1+h} / open_{t+1} - 1 - cost_rate
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
@@ -143,7 +147,29 @@ def binary_median_label(
     fallback = thresh.isna()
     thresh = thresh.fillna(market_med)
 
+    # 2026-10-26 复核（第 2 轮，审计 P1-3 行业组基率）：
+    #   严格 `>` 让"**恰好等于组内中位数**"的样本恒为负例。奇数组（如 n=5）里
+    #   中位数就是某只真实个股 → 组内正例率 40% 而非 50%；n=1/同值/小组回退
+    #   又会引入各自的基率偏差。行业中性标签的本意是"比同行业中位数好"，
+    #   并列的样本本身是模糊的，不该被系统性判负。
+    # 修法：对"恰等于中位数"的并列样本按 (symbol, date) **确定性哈希均分**
+    #   （一半判 1），使各组的期望正例率回到 ~50%，且完全可复现
+    #   （不用 random，避免重训不可复现）。
     labels = (tgt > thresh).to_numpy(dtype=np.int8)
+    try:
+        import zlib as _zlib
+        _tie = (tgt == thresh).to_numpy()
+        if _tie.any() and "symbol" in df.columns:
+            _keys = (df["symbol"].astype(str) + "|"
+                     + df["date"].astype(str)).to_numpy()
+            _hv = np.fromiter((_zlib.crc32(str(k).encode()) for k in _keys),
+                              dtype=np.int64, count=len(_keys))
+            _pick = _tie & ((_hv & 1) == 0)
+            labels[_pick] = 1
+            logger.info("中位数并列均分：%d 个并列样本中 %d 个判正（确定性哈希）",
+                        int(_tie.sum()), int(_pick.sum()))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("并列均分失败（保留严格 > 口径）: %s", _e)
     meta = {
         "keys": keys,
         "min_group_size": int(min_group_size),
