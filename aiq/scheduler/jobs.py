@@ -265,16 +265,23 @@ def retrain_check() -> None:
         from aiq.scheduler.simple import _spawn_cli_subprocess
 
         _names = profile_names(cfg)
+        # 2026-10-26 复核（第一性原理评估第 5 条）：**训练入口必须一致**。
+        # 旧实现用 profiles.<track>.boards（= **交易池**）当训练范围，而实验入口
+        # （server_grid.py）已按 ml.train_boards 解耦：非空按它训练、为空则全 A 股。
+        # 用户把交易池收窄到纯主板后，自动重训会被静默收窄成"主板-only"——
+        # 同一个 model_version 前面可能因启动方式不同而训练总体不同。
+        # 现统一：训练板块只看 ml.train_boards；为空 = 全 A 股（不传 --boards）。
+        _train_boards = [str(b) for b in
+                         ((cfg.get("ml") or {}).get("train_boards") or [])]
         for _pf in _names:
-            _boards = [str(b) for b in (profile_spec(cfg, _pf).get("boards") or [])]
             _argv = ["train", "--profile", _pf]
-            if _boards:
-                _argv += ["--boards", ",".join(_boards)]
+            if _train_boards:
+                _argv += ["--boards", ",".join(_train_boards)]
             try:
                 _spawn_cli_subprocess(*_argv)
-                logger.info("自训练已提交子进程（轨 %s，boards=%s）——"
+                logger.info("自训练已提交子进程（轨 %s，训练板块=%s）——"
                             "内存与调度器隔离，进度见 train_progress.json",
-                            _pf, ",".join(_boards) or "全部")
+                            _pf, ",".join(_train_boards) or "全 A 股")
             except Exception as _e:  # noqa: BLE001
                 logger.exception("自训练子进程启动失败（轨 %s）: %s", _pf, _e)
     except Exception as e:  # noqa: BLE001

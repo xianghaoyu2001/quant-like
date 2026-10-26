@@ -1000,27 +1000,43 @@ _FEATURE_SRC_FILES = ("pipeline.py", "technical.py", "fundamental.py", "incremen
 
 
 def _data_fingerprint(bars_by_symbol: dict) -> str:
-    """输入数据的轻量指纹：标的数 | 总行数 | 最大交易日。
+    """输入数据的指纹：标的数 | 总行数 | 最大交易日 | **内容取样哈希**。
 
-    P0-2 补充（2026-10-25 实测教训）：缓存键原先只有 `data_version | 特征源码 mtime`，
-    **不含数据内容**。于是补齐数据后缓存不会失效——当天把指数 000300 复制进 v2
-    （使 f_rel_ret_5/20/60 得以生成）后，训练仍复用旧缓存，三个特征永远不出现，
-    直到手工删缓存才恢复。这个指纹让"数据变了"自动使缓存失效。
+    P0-2（2026-10-25）：缓存键原先只有 `data_version | 特征源码 mtime`，**不含
+    数据内容**。补齐数据后缓存不会失效——把指数 000300 复制进 v2 后训练仍复用
+    旧缓存，三个特征永远不出现，直到手工删缓存。
+
+    2026-10-26 复核（第一性原理评估第 4 条）：上一版指纹是
+    `标的数|总行数|最大交易日`——**价格修订而数量/日期不变时不会失效**。
+    隔离复现中修订价格后缓存没更新，重算却得到不同收益特征。
+    现在对每只股票再取样 **首/中/尾三个收盘价** 一起哈希：
+      - 复权重算会改写历史价格 → 首/中取样点必然变化 → 捕获；
+      - 仍只遍历股票数（几千次），不遍历千万行，构建缓存时开销可忽略。
     """
+    import hashlib as _hl
+
     n_sym = n_rows = 0
     dmax = ""
-    for _s, _b in (bars_by_symbol or {}).items():
+    _h = _hl.md5()
+    for _s, _b in sorted((bars_by_symbol or {}).items()):
         if _b is None or len(_b) == 0:
             continue
         n_sym += 1
         n_rows += len(_b)
         try:
-            _m = str(_b["trade_date"].max())[:10]
+            _dates = _b["trade_date"]
+            _c = pd.to_numeric(_b["close"], errors="coerce")
+            _m = str(_dates.max())[:10]
             if _m > dmax:
                 dmax = _m
+            _n = len(_b)
+            _c0 = float(_c.iloc[0]) if pd.notna(_c.iloc[0]) else 0.0
+            _cm = float(_c.iloc[_n // 2]) if pd.notna(_c.iloc[_n // 2]) else 0.0
+            _c1 = float(_c.iloc[-1]) if pd.notna(_c.iloc[-1]) else 0.0
+            _h.update(f"{_s}|{_n}|{_m}|{_c0:.4f}|{_cm:.4f}|{_c1:.4f}".encode())
         except Exception:  # noqa: BLE001
-            pass
-    return f"{n_sym}|{n_rows}|{dmax}"
+            _h.update(f"{_s}|err".encode())
+    return f"{n_sym}|{n_rows}|{dmax}|{_h.hexdigest()[:16]}"
 
 
 def _fp_sidecar(cache_path) -> "Path":

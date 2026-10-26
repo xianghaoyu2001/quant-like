@@ -129,11 +129,36 @@ class AggregateStage(Stage):
                 _pf_real = float(_es(ctx.cfg, ctx.regime, _br0)["position_frac"])
             except Exception as _e:  # noqa: BLE001
                 logger.warning("读取真实仓位失败（回退启发式）: %s", _e)
+            # 2026-10-26 复核（第一性原理评估第 7 条）：分母必须是**真实 NAV**
+            # （现金 + 持仓市值），不是初始资金。账户亏损后，同样的名义买入金额
+            # 占当前净值的比例更高；用初始资金当分母会**低估**行业集中度。
+            # 取不到账户状态时回退初始资金（旧行为），不阻断决策。
+            _nav = None
+            try:
+                _acc = ctx.store.query_one(
+                    "SELECT cash FROM paper_account WHERE profile=?",
+                    (getattr(ctx, "profile", "legacy"),))
+                _cash = float((_acc or {}).get("cash") or 0.0)
+                _mv = 0.0
+                for _p in ctx.store.query(
+                        "SELECT qty, last_price, avg_cost FROM paper_position "
+                        "WHERE profile=? AND qty>0",
+                        (getattr(ctx, "profile", "legacy"),)):
+                    _q = float(_p["qty"] or 0)
+                    _px = float(_p["last_price"] or _p["avg_cost"] or 0)
+                    _mv += _q * _px
+                if _cash + _mv > 0:
+                    _nav = _cash + _mv
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("读取真实 NAV 失败（回退初始资金）: %s", _e)
+            if _nav is None:
+                _nav = float((ctx.cfg.get("paper") or {}).get(
+                    "initial_capital", 0) or 0)
             recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg,
                                           position_frac=_pf_real,
-                                          account_capital=float(
-                                              (ctx.cfg.get("paper") or {}).get(
-                                                  "initial_capital", 0) or 0))
+                                          account_capital=_nav)
+            logger.info("组合约束分母：NAV=%.0f（%s）",
+                        _nav, "真实账户" if _nav else "缺省")
         # P（2026-08-24 行业分散）：TOP-K 行业硬配额——模型行业编码 17% gain
         # 致 TOP5 全挤同一行业（当日实证通信设备 33/33 全 89%+），组合波动被
         # 单一行业贝塔主导。每行业最多 max_per_industry_topk（默认 2）只。

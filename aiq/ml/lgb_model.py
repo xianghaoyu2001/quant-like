@@ -343,6 +343,27 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     if test_df is not None:
         test_x = test_df.reindex(columns=cols).astype("float32")
 
+    # 2026-10-26 复核（第一性原理评估第 3 条）：**事件列的缺失填充必须在缩放之前**。
+    #
+    # 旧顺序：先 StandardScaler（均值/方差只来自**有事件**的样本）→ 再把 NaN 填 0
+    # （缩放空间）。缩放空间的 0 等于"有事件样本的均值"，于是"完全没有龙虎榜记录"
+    # 的股票被赋成"平均有事件股"的取值 —— 缺失语义被反转成"平均事件"。
+    # 现役模型含 f_lhb_net / f_lhb_buy 两列，正是这条路径。
+    #
+    # 正确语义：无事件 = **原始空间**的 0（净买入 0 元）。缩放前填 0 后，缩放完成时
+    # 它自然落到 (0-mean)/std，与"均值"区分开。
+    _event_cols = [c for c in (c for c in cols if c != "f_industry_code")
+                   if is_event_col(c)]
+    if _event_cols:
+        _n_ev = 0
+        for _df in (train_x, valid_x, test_x):
+            if _df is None:
+                continue
+            _n_ev += int(_df[_event_cols].isna().sum().sum())
+            _df[_event_cols] = _df[_event_cols].fillna(0.0)
+        if _n_ev:
+            logger.info("事件列缩放前填 0（无事件语义）：%d 列 / %d 个缺失单元：%s",
+                        len(_event_cols), _n_ev, ",".join(_event_cols[:6]))
     # 缩放器只在训练集 fit（防泄漏）
     # P（2026-08-04 三路审计 H3）：类别列 f_industry_code 不进 scaler——中心化
     # 产生负值，LGB categorical 收到负值转 NaN（训练日志反复出现
