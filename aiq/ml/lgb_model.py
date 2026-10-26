@@ -112,6 +112,32 @@ class ModelArtifact:
     metrics: dict | None = None
 
 
+def _sanitize_scaler(scaler, cols: list[str]) -> list[str]:
+    """把缩放器里**无效**（非有限或零方差）的列置为 identity。
+
+    2026-10-26（Codex 特征审计：稀疏列 partial_fit 失效）：
+    sklearn 的 StandardScaler 对全 NaN 列会产出 mean_=nan、var_=nan；对零方差列
+    则 scale_=0。之后 transform 恒 NaN（或除零），事件列填 0 后变成常数，
+    树分裂 gain 恒 0 —— 在役 artifact 实测 f_lhb_net / f_lhb_buy 两列
+    mean=nan、var=nan、gain=0，等于从未参与模型。
+
+    返回被修正的列名列表（空表示全都有效）。
+    """
+    import numpy as _np
+    _m = _np.asarray(scaler.mean_, dtype="float64").copy()
+    _v = _np.asarray(scaler.var_, dtype="float64").copy()
+    _bad = (~_np.isfinite(_m)) | (~_np.isfinite(_v)) | (_v <= 0)
+    if not _bad.any():
+        return []
+    _names = [cols[i] for i in _np.flatnonzero(_bad) if i < len(cols)]
+    _m[_bad] = 0.0
+    _v[_bad] = 1.0
+    scaler.mean_ = _m
+    scaler.var_ = _v
+    scaler.scale_ = _np.sqrt(_v)
+    return _names
+
+
 def _time_decay_weights(df: pd.DataFrame, halflife_days: int) -> np.ndarray | None:
     """样本时间衰减权重：越近的样本权重越高（半衰期 halflife_days）。"""
     if halflife_days <= 0 or "date" not in df.columns:
@@ -378,6 +404,19 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     _sc = train_x[scaler_cols]
     for _i in range(0, len(_sc), _CHUNK):
         scaler.partial_fit(_sc.iloc[_i:_i + _CHUNK])
+    # 2026-10-26 修复（Codex 特征审计：稀疏列 partial_fit 失效）：
+    # sklearn 的 StandardScaler 对**全 NaN 列**会产出 mean_=nan、var_=nan
+    # （对零方差列则 scale_=0）。之后 transform 恒 NaN → 事件列填 0 后变常数
+    # → 树分裂 gain 恒 0。在役 artifact 实测 f_lhb_net / f_lhb_buy 两列
+    # mean=nan、var=nan、gain=0 —— 等于该特征从未参与模型。
+    # 修法：把无效列（非有限或零方差）置为 identity（mean=0, scale=1），
+    # 使"原始空间填 0"的事件列变成有意义的常数基准，而不是 NaN 传染源。
+    _bad_names = _sanitize_scaler(scaler, scaler_cols)
+    if _bad_names:
+        logger.warning("缩放器 %d/%d 列无效（全 NaN 或零方差），已置 identity：%s",
+                       len(_bad_names), len(scaler_cols),
+                       ",".join(_bad_names[:8])
+                       + ("..." if len(_bad_names) > 8 else ""))
     train_x[scaler_cols] = scaler.transform(_sc)
     valid_x[scaler_cols] = scaler.transform(valid_x[scaler_cols])
     if test_x is not None:
