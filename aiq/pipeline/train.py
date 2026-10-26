@@ -805,9 +805,17 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # 子样本（800 只大票）valid IC +0.056——训练-实盘 universe 分布匹配。
     try:
         _min_rows = int(cfg.get("ml", {}).get("train_min_bars", 1500))
+        # 2026-10-26 审计 P1-1 修复：旧查询有三处缺陷
+        #   ① 缺 data_version 过滤 —— v1/v2 同一份行情被**重复计数**。
+        #      实证：001222 的 v1/v2 各 1011 行，合计 2022 通过 1500 门槛，
+        #      而任何单一版本都不足；复制一份数据成第二版本就能改变训练股票池。
+        #   ② 缺截至日过滤 —— 用"今天累计历史"决定"过去是否入样"，
+        #      产生回溯资格（未来数据参与历史入样筛选）。
+        #   ③ 显式绑定当前 data_version，与训练实际读取的版本一致。
         _long = {str(r["symbol"]) for r in store.query(
-            "SELECT symbol FROM daily_bar GROUP BY symbol "
-            f"HAVING COUNT(*) >= {_min_rows}")}
+            "SELECT symbol FROM daily_bar "
+            "WHERE data_version=? AND trade_date<=? GROUP BY symbol "
+            f"HAVING COUNT(*) >= {_min_rows}", (dv, end))}
         if _long:
             _before = len(labeled)
             labeled = labeled[labeled["symbol"].astype(str).isin(_long)]\
@@ -1120,6 +1128,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                       **_fit_kw)
                 # 指标沿用选择模型的指标口径：ic_test/icir_test 是 held-out test
                 # 上的一次性诚实样本外；train_end 为回灌全窗口末日
+                # 2026-10-26 审计 P0-3 修复：旧实现 `{**art_sel.metrics, ...}` 把**选择模型**
+                # 的 ic_test/icir_test 原样继承给回灌模型 —— 但回灌用的是另一份数据
+                # （train+valid）和另一个树数，预测函数已经变了。实证：最新主板登记
+                # best_iteration=36 而文件实际 165 棵。继承的指标只代表选择模型。
+                # 现：①显式标注来源；②对回灌文件在 test 上**真实预测一次**得 ic_test_refit。
                 art.metrics = {**art_sel.metrics,
                                "refit": True,
                                "refit_n_estimators": best_it,
@@ -1127,7 +1140,33 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "cv_best_iteration": cv_it or None,
                                "refit_tree_count_source": tree_count_source,
                                "refit_excludes_test": True,
-                               "train_end_date": str(full_df["date"].max())}
+                               "train_end_date": str(full_df["date"].max()),
+                               # ---- P0-3 口径标注 ----
+                               "metrics_provenance": "inherited_from_selection_model",
+                               "ic_test_is_for_deployed_file": False,
+                               "selection_ic_test": art_sel.metrics.get("ic_test"),
+                               "selection_icir_test": art_sel.metrics.get("icir_test"),
+                               "selection_n_estimators": terminal_it,
+                               "deployed_n_estimators": best_it}
+                # 回灌文件在 held-out test 上的真实表现（一次性，不参与任何选择）
+                if tst is not None and not tst.empty:
+                    try:
+                        _rc = _target_col if _target_col in tst.columns else None
+                        if _rc:
+                            _ti, _tir, _td = _cross_label_ic(art, tst, _rc)
+                            if _ti is not None:
+                                art.metrics["ic_test_refit"] = float(_ti)
+                                art.metrics["icir_test_refit"] = (float(_tir) if _tir is not None else None)
+                                art.metrics["ic_test_refit_days"] = int(_td or 0)
+                                art.metrics["ic_test_is_for_deployed_file"] = True
+                                logger.info(
+                                    "模型 %s 回灌文件在 test 真实预测: IC=%.4f "
+                                    "（选择模型 IC=%.4f，树数 %d vs 选择 %d）",
+                                    version, _ti,
+                                    art_sel.metrics.get("ic_test") or float("nan"),
+                                    best_it, terminal_it)
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("回灌文件 test 真实评分失败（指标仍标注为继承）: %s", _e)
                 logger.info("模型 %s 回灌树数=%d（来源=%s，终端选择树数=%s）",
                             version, best_it, tree_count_source,
                             terminal_it or "NA")

@@ -18,6 +18,9 @@ universe:
   top_n_candidates: 20              # ML 初筛候选池大小（进入 LLM 深度分析）
 
 ml:
+  # 2026-10-26 用户决策：全 A 股训练、主板交易（训练池与交易池解耦）。
+  # 空 = 全 A 股训练；profiles.<track>.boards 只管交易池。
+  train_boards: []
   label_h: 20                          # 主周期（多周期集成的"主 h"，也是风控 time_stop 的对齐依据）
   # P（2026-10-23 多周期标签集成）：每个 h 训一个模型，推理取各模型分数的横截面
   # rank 平均（复用 lgb_model.predict_ensemble）。长度=1 即回到单周期。

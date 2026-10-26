@@ -133,6 +133,40 @@ class PaperStage(Stage):
                         open=price, suspended=suspended,
                         limit_up=round(prev * (1 + ratio), 2) if prev and not suspended else None,
                         limit_down=round(prev * (1 - ratio), 2) if prev and not suspended else None)
+            # 2026-10-26 审计 P1-7：**报价新鲜度闸门**。
+            # 标签口径是 T+1 开盘入场，而生产用周期前段的快照撮合——实测周期耗时
+            # 656~692 秒，模型推理在 09:46 左右，成交价却来自 09:35 的快照（约 11 分钟前）。
+            # 旧实现无任何年龄检查，模拟盘等于"用过期报价成交"。
+            # 这里：快照年龄超过 paper.max_quote_age_minutes（默认 20 分钟）→
+            # **跳过新买入**（卖出与持仓风控照常执行，不阻断止损），并在信号里写明原因。
+            _max_age = float((ctx.cfg.get("paper") or {}).get("max_quote_age_minutes", 20) or 20)
+            _q_age: float | None = None
+            if snap is not None and "ts" in snap.columns:
+                try:
+                    _qts = pd.to_datetime(snap["ts"].iloc[0])
+                    if pd.notna(_qts):
+                        if getattr(_qts, "tzinfo", None) is None:
+                            _qts = _qts.tz_localize(ctx.now.tzinfo)
+                        _q_age = (ctx.now - _qts).total_seconds() / 60.0
+                except Exception:  # noqa: BLE001
+                    _q_age = None
+            if _q_age is not None and _q_age > _max_age:
+                _n_buy = sum(1 for r in ctx.active_recs if r.get("action") == "buy")
+                logger.warning("模拟盘报价陈旧 %.1f 分钟 > %.1f 分钟：本周期跳过 %d 笔新买入"
+                               "（卖出/风控不受影响）", _q_age, _max_age, _n_buy)
+                _kept, _degraded = [], []
+                for r in ctx.active_recs:
+                    if r.get("action") != "buy":
+                        _kept.append(r)
+                        continue
+                    r2 = dict(r)
+                    r2["action"] = "hold"
+                    r2["reasons"] = list(r.get("reasons") or []) + [
+                        "报价陈旧 %.0f 分钟（>%.0f）→ 跳过买入" % (_q_age, _max_age)]
+                    _degraded.append(r2)
+                ctx.active_recs = _kept + _degraded
+            elif _q_age is not None:
+                logger.info("模拟盘报价年龄 %.1f 分钟（阈值 %.0f）→ 允许成交", _q_age, _max_age)
             executed = execute_recommendations(paper, ctx.active_recs, snap, ctx.cycle_id,
                                                bar_info=bar_info)
             px = {}

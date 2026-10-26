@@ -53,6 +53,8 @@ N_BINS_DEFAULT = 10
 CORR_EQUIVALENT = 0.95      # 预测相关性高于此 → A/B 无意义
 T_CLEAR = 2.0               # 配对 t 绝对值 ≥ 此 → 明确胜出
 T_WEAK = 1.0                # 1.0 ≤ |t| < 2.0 → 弱倾向
+# 2026-10-26 审计 P0-4：HAC(Bartlett) 滞后阶数，取标签周期（20 日）
+HAC_LAG = 20
 EPS_STD = 1e-12
 
 
@@ -82,6 +84,28 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float | None:
     if ra.std(ddof=0) < EPS_STD or rb.std(ddof=0) < EPS_STD:
         return None
     return float(np.corrcoef(ra.to_numpy(), rb.to_numpy())[0, 1])
+
+
+def _hac_se(x: Sequence[float], lag: int = HAC_LAG) -> float | None:
+    """Newey-West (HAC, Bartlett 核) 标准误——修正**重叠持有期**的自相关。
+
+    2026-10-26 审计 P0-4：20 日标签的相邻决策日窗口高度重叠、Top-K 名单也常重复，
+    日度 alpha 序列一阶自相关实测约 0.95。旧实现 `std/sqrt(n)`（独立样本假设）
+    把 t 值放大约 1.8~3.8 倍（实证：配对 t=3.040 → HAC 1.648；IC t=9.754 → 2.537）。
+    按 Bartlett 权重估计长期方差，返回 sqrt(long_run_var/n)；样本<3 或方差非正→None。
+    """
+    arr = np.asarray([v for v in x if v is not None and np.isfinite(v)], dtype=float)
+    n = len(arr)
+    if n < 3:
+        return None
+    xc = arr - arr.mean()
+    var = float(np.dot(xc, xc) / n)
+    L = int(min(max(1, lag), n - 1))
+    for h in range(1, L + 1):
+        w = 1.0 - h / (L + 1)              # Bartlett 权
+        var += 2.0 * w * float(np.dot(xc[h:], xc[:-h]) / n)
+    var = max(var, 0.0)
+    return float(math.sqrt(var / n))
 
 
 def _mean_std(x: Sequence[float]) -> tuple[float | None, float | None]:
@@ -218,11 +242,16 @@ def topk_alpha(pred: Sequence[float], target: Sequence[float], dates: Sequence,
     t_mean, _ = _mean_std(tops)
     m_mean, _ = _mean_std(meds)
     se = (a_std / math.sqrt(len(alphas))) if (a_std and len(alphas) > 1) else None
+    _a_se_hac = _hac_se(alphas, lag=HAC_LAG)
     return {"k": k, "n_days": used,
             "topk_mean_ret": t_mean, "median_ret_mean": m_mean,
             "alpha_mean": a_mean, "alpha_std": a_std,
             "alpha_se": se,
             "alpha_t": (a_mean / se) if (a_mean is not None and se and se > 0)
+            else None,
+            "alpha_se_hac": _a_se_hac,
+            "alpha_t_hac": (a_mean / _a_se_hac)
+                           if (a_mean is not None and _a_se_hac and _a_se_hac > 0)
             else None,
             "alpha_hit_rate": (float(np.mean([a > 0 for a in alphas]))
                                if alphas else None),
@@ -393,8 +422,11 @@ def _paired(a: Sequence[Sequence], b: Sequence[Sequence]) -> dict:
         t = 0.0 if abs(mean or 0.0) < 1e-15 else math.copysign(math.inf, mean)
         return {"n": n, "diff_mean": mean, "se": 0.0, "t": t}
     se = std / math.sqrt(n)
+    _se_hac = _hac_se(diffs, lag=HAC_LAG)
     return {"n": n, "diff_mean": mean, "se": se,
-            "t": (mean / se) if se > 0 else None}
+            "t": (mean / se) if se > 0 else None,
+            "se_hac": _se_hac,
+            "t_hac": (mean / _se_hac) if (_se_hac and _se_hac > 0) else None}
 
 
 def compare_reports(rep_a: dict, rep_b: dict, *,
@@ -437,7 +469,10 @@ def compare_reports(rep_a: dict, rep_b: dict, *,
     if oos is not None:
         in_sample = not oos.get("oos_ok", False)
 
-    t = pa.get("t")
+    # 2026-10-26 审计 P0-4：判定改用 **HAC 修正后**的 t（重叠持有期下朴素 t 会
+    # 放大约 1.8~3.8 倍）。朴素 t 保留在输出里供对比，但不再驱动 verdict。
+    _t_naive = pa.get("t")
+    t = pa.get("t_hac") if pa.get("t_hac") is not None else _t_naive
     if corr is not None and corr.get("equivalent"):
         reasons.append("预测逐日相关 %.3f > %.2f → 两模型几乎等价，A/B 无意义"
                        % (corr.get("daily_spearman_mean") or float("nan"),
@@ -474,6 +509,7 @@ def compare_reports(rep_a: dict, rep_b: dict, *,
         reasons.append("⚠ 样本内（train_end ≥ 评估窗口起点）→ 结论仅供相对参考")
     return {"verdict": verdict, "winner": winner, "reasons": reasons, "gate": gate,
             "paired": pa, "in_sample": in_sample,
+            "t_naive": _t_naive, "t_used": t, "t_is_hac": pa.get("t_hac") is not None,
             "primary": {"a": na, "b": nb},
             "secondary": {"icir_a": icir_a, "icir_b": icir_b}}
 

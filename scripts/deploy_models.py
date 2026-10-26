@@ -85,6 +85,27 @@ def main(argv: list[str]) -> int:
             run([SCP, "-q", f"{a.from_host}:{remote}", str(local)])
             print(f"  工件已下载: {fname}")
         r["path"] = f"models/{fname}"
+        # 2026-10-26 审计 P0-1 修复：旧实现只拷主文件，**从不拷 _seed1/_seed2**，
+        # 于是生产端 `n_seeds=3` 的模型运行时只加载 1 个种子
+        # （aiq/ml/lgb_model.py 遇缺失文件直接 continue，静默降级）。
+        # 实测：3 个集成成员设计 9 个种子、实际只加载 5 个（保留 56%），
+        # 按矩阵实测"单 seed 差 17% IC"推算 ≈ 损失 8% 的 IC。
+        # （已在 2026-10-26 手工补齐 4 个文件，保留率恢复到 100%；此处防复发。）
+        _seed_n = 0
+        for _k in (1, 2):
+            _seed_name = str(fname).replace(".joblib", f"_seed{_k}.joblib")
+            if _seed_name == fname:
+                continue
+            _seed_local = models_dir / _seed_name
+            if _seed_local.exists():
+                continue
+            run([SCP, "-q", f"{a.from_host}:{a.remote_root}/models/{_seed_name}",
+                 str(_seed_local)])
+            if _seed_local.exists():      # scp 失败不会抛（run 用 check=False）
+                _seed_n += 1
+                print(f"  种子文件已下载: {_seed_name}")
+        if _seed_n:
+            print(f"  （{fname} 补齐 {_seed_n} 个种子文件）")
 
     # 3) 写注册表（INSERT OR REPLACE；列缺失的旧库自动降级）
     cols = [c["name"] for c in store.query("PRAGMA table_info(model_registry)")]

@@ -330,7 +330,8 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
 
 def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
                            industry_map: dict[str, str] | None,
-                           cfg_rules: dict) -> list[dict]:
+                           cfg_rules: dict,
+                           position_frac: float | None = None) -> list[dict]:
     """组合层约束：单行业持仓上限（按市值占比）、持仓数上限（超出则抑制新买入）。
 
     P：max_industry_frac 原实现为"行业已有持仓即禁买"的二值判断，配置的占比
@@ -356,8 +357,15 @@ def enforce_portfolio_caps(recs: list[dict], holdings_meta: dict[str, dict],
         if industry_map:
             ind_val[industry_map.get(sym, "未知")] = ind_val.get(industry_map.get(sym, "未知"), 0.0) + v
     total_val = total_val or 1.0
-    # 新买预估名义占比（与 signals.position_frac 同量级，用于同批互查）
-    nominal = min(max(0.05, max_ind / 3 if max_ind > 0 else 0.05), 0.2)
+    # 新买预估占比（用于同批互查）。
+    # 2026-10-26 审计 P1-5 修复：旧实现用 `max_ind/3` 启发式（max_ind=0.25 → 8.3%），
+    # 而真实每笔仓位是 position_frac（实测 25%）。于是"同行业两笔各 25%"只被当成
+    # 8.3%+8.3%=16.6% < 25% → **两笔同时放行**，实际暴露 50%，行业上限形同虚设。
+    # 现优先用调用方传入的真实 position_frac；未传时回退旧启发式（回放等旧路径）。
+    if position_frac is not None and position_frac > 0:
+        nominal = float(position_frac)
+    else:
+        nominal = min(max(0.05, max_ind / 3 if max_ind > 0 else 0.05), 0.2)
 
     # P（2026-08-11 持仓替换）：本批卖出（风控/替换）释放的名额可被新买占用——
     # 原实现满仓即拒（实盘锁死 0 换手）。

@@ -40,11 +40,23 @@ def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
                 gap = entry / prev - 1.0
                 r = exit_ / entry - 1.0 - cost_rate
             ok = (entry != 0) & (np.abs(gap) <= 0.21)
+            # 2026-10-26 审计 P1-2：入场日可交易性——旧实现不检查 suspend/volume，
+            # 合成入场日停牌、volume=0 时仍会得到有效 0 收益标签（把不可买样本当正常样本学）。
+            if 'volume' in bb.columns:
+                _vols = pd.to_numeric(bb['volume'], errors='coerce').to_numpy(dtype=float)
+                ok = ok & (_vols[1: n - h] > 0)
             # P（2026-08-09 标签防护）：|前向收益|>100% 置 NaN——污染行
             # （指数覆盖/错误价格，|ret|>21% 的清洗漏网）会产生 ±30000% 假
             # 标签，LambdaRank 组内排名被极端值扭曲（训练退化）。清洗层 + 此处
             # 双保险：20cm 板 5 日最大真实收益 ~±85%（(1.2)^5-1），100% 安全。
-            ok = ok & (np.abs(r) <= 1.0)
+            # 2026-10-26 审计 P1-2 修复：旧实现 |r| <= 1.0 按未来收益硬删样本，
+            # 会删掉真实大涨（如每天平滑 +4%、20 日合计 +127.88% 的合法序列）。
+            # 原注释称 20cm 板 5 日最大 +-85% 故 100% 安全，但配置是 h=20
+            # （1.1^20-1=572%、1.2^20-1=3738%），该阈值前提不成立。
+            # 现：gap/hold_jump 两道过滤已按路径覆盖除权与污染；这里的绝对护栏
+            # 只用于拦截数据损坏造成的不可能数值（如 +-30000%），并按 h 放大。
+            _max_ret = float((1.25 ** max(1, int(h))) - 1.0) * 2.0
+            ok = ok & (np.abs(r) <= _max_ret)
             # P（2026-08-09 持有期除权防护）：持有窗口 (p+1, p+1+h] 内存在
             # |单日收益|>21% 跳变（高送转除权/污染）→ 标签 NaN——gap 过滤只护
             # 入场日；label_h=20 时 ~5-8% 标签跨除权（假跌 -50%，LambdaRank

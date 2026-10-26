@@ -114,7 +114,22 @@ class AggregateStage(Stage):
                         recs, ctx.predictions, holdings_set,
                         top_k=int(_sig.get("top_k_recommend", 5)),
                         max_drop=int(_sig.get("max_drop", 0) or 0))
-            recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg)
+            # 2026-10-26 审计 P1-5：把**真实每笔仓位**（effective_sizing 的
+            # position_frac）传给组合约束，替代旧的 max_ind/3 启发式。
+            _pf_real = None
+            try:
+                from aiq.signals.sizing import effective_sizing as _es
+                _br0 = None
+                if ctx.snapshot is not None and not ctx.snapshot.empty:
+                    _c0 = pd.to_numeric(ctx.snapshot.get("change_pct"),
+                                        errors="coerce").dropna()
+                    if len(_c0) > 10:
+                        _br0 = float((_c0 > 0).mean())
+                _pf_real = float(_es(ctx.cfg, ctx.regime, _br0)["position_frac"])
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("读取真实仓位失败（回退启发式）: %s", _e)
+            recs = enforce_portfolio_caps(recs, meta, ind_map, rules_cfg,
+                                          position_frac=_pf_real)
         # P（2026-08-24 行业分散）：TOP-K 行业硬配额——模型行业编码 17% gain
         # 致 TOP5 全挤同一行业（当日实证通信设备 33/33 全 89%+），组合波动被
         # 单一行业贝塔主导。每行业最多 max_per_industry_topk（默认 2）只。
