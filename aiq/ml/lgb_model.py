@@ -1142,7 +1142,20 @@ def _weighted_rank_avg(score_list: list, weights: list[float] | None = None) -> 
     from scipy.stats import rankdata as _rd
     if not score_list:
         return np.array([])
-    ranks = [_rd(np.asarray(s, dtype=float)) / max(len(s), 1) for s in score_list]
+    # 2026-10-26 修复（Codex 选股模型专项复核 P0-3，**一个 NaN 污染整个集成**）：
+    # 旧实现对含 NaN 的数组直接 rankdata —— 一个 NaN 会让该成员的**整列秩**
+    # 变成 NaN（审计：两成员四只股票，其中一个成员只有一个 NaN，秩平均输出
+    # 四个 NaN → 单点异常扩大成全池失效，再接到 P0-2 的顺序选股路径）。
+    # 修法：每个成员先在**有限值内部**定秩，NaN 保持 NaN；加权平均时用
+    # nansum/有效权重，全部无效才返回 NaN。
+    ranks = []
+    for _s in score_list:
+        _a = np.asarray(_s, dtype=float)
+        _r = np.full(len(_a), np.nan, dtype=float)
+        _fin = np.isfinite(_a)
+        if _fin.any():
+            _r[_fin] = _rd(_a[_fin]) / max(int(_fin.sum()), 1)
+        ranks.append(_r)
     w = None
     if weights is not None and len(weights) == len(ranks):
         _w = np.asarray(weights, dtype=float)
@@ -1151,14 +1164,27 @@ def _weighted_rank_avg(score_list: list, weights: list[float] | None = None) -> 
             if _w.sum() > 0:
                 w = _w
     if w is None:
-        total = ranks[0].copy()
-        for _r in ranks[1:]:
-            total = total + _r
-        return total / len(ranks)
-    out = np.zeros(len(ranks[0]), dtype=float)
-    for _r, _wi in zip(ranks, w):
-        out += _r * _wi
-    return out / w.sum()
+        # 2026-10-26（P0-3 后半）：等权聚合必须**忽略无效成员**，否则一个
+        # 成员的 NaN 会把该股票的组合分也变 NaN（单点污染全池）。
+        _R = np.vstack(ranks)
+        _v = np.isfinite(_R)
+        _num = np.where(_v, _R, 0.0).sum(axis=0)
+        _den = _v.sum(axis=0)
+        out = np.full(_R.shape[1], np.nan, dtype=float)
+        _ok = _den > 0
+        out[_ok] = _num[_ok] / _den[_ok]
+        return out
+    # 加权：分子分母都只用有限成员
+    _R = np.vstack(ranks)
+    _W = np.broadcast_to(np.asarray(w, dtype=float)[:, None], _R.shape)
+    _v = np.isfinite(_R)
+    _num = (np.where(_v, _R, 0.0) * _W).sum(axis=0)
+    _den = np.where(_v, _W, 0.0).sum(axis=0)
+    out = np.full(_R.shape[1], np.nan, dtype=float)
+    _ok = _den > 0
+    out[_ok] = _num[_ok] / _den[_ok]
+    return out
+
 
 
 def predict_ensemble(model_paths: list[str], features: pd.DataFrame,

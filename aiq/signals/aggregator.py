@@ -58,10 +58,18 @@ def _normalize_pool(scores: dict[str, float],
     # 选股（旧退化模型在回测中每天"任意买入"无告警）
     _clean = {s2: float(v2) for s2, v2 in scores.items()
               if v2 is not None and v2 == v2}
+    # 2026-10-26 修复（Codex 选股模型专项复核 P0-2，**无信号仍选股**）：
+    # 旧实现对"有效分数 <2"或"全部同分"返回全 0.5，combine 仍按 final_score
+    # 降序取前 K → 股票代码/输入顺序决定入选。审计复现：四只股票全 0.5，
+    # 倒转输入顺序后 Top-2 从 600001/600002 变成 600004/600003；全 NaN 同样。
+    # 修法：无区分能力时返回**空池**（combine 迭代空池 → 不产出候选）并给原因。
     if len(_clean) < 2:
-        return {s2: 0.5 for s2 in scores}
+        logger.warning("ML 池有效分数仅 %d 个（输入 %d），无区分能力 → 不产出候选",
+                       len(_clean), len(scores))
+        return {}
     if np.std(list(_clean.values())) < 1e-12:
-        return {s2: 0.5 for s2 in scores}
+        logger.warning("ML 池全部分数相同（std<1e-12），无区分能力 → 不产出候选")
+        return {}
     scores = _clean
     if board_map:
         out: dict[str, float] = {}
@@ -73,7 +81,9 @@ def _normalize_pool(scores: dict[str, float],
     pool = set(ranked[:top_k]) | (holdings or set()) | (pool_extra or set())
     vals = np.array([scores[s] for s in ranked if s in pool], dtype=float)
     if len(vals) == 0:
-        return {s: 0.5 for s in scores}
+        # 2026-10-26（P0-2）：空池不产出候选，而不是给全 0.5 让下游选股
+        logger.warning("ML 池为空（ranked=%d），不产出候选", len(ranked))
+        return {}
     out = {}
     # P（2026-10-22 P2-7 池外倒挂修复）：池内用平均秩 1..N 归一到 (0,1]，
     # 池外原先一律给中性 0.5 —— 但池内末位只有 0.5/N，小于 0.5，

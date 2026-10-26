@@ -489,14 +489,17 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
         # 由股价倒数加权的伪强度）。
         # 修法：行业**有效成分净流量之和 ÷ 成交额之和**（都是金额，无量纲）。
         net_sum = _ind_sum(net)
-        if amt is not None:
-            amt_sum = _ind_sum(amt)
+        # 2026-10-26（Codex 选股模型专项复核 P0-1 后半）：**无成交额时不换分母**。
+        # 审计明确："无成交额时明确标记该特征不可用，不能在同名列中更换分母"。
+        # 旧兜底用收盘价和代替成交额和，会让同一列在训练（有 amount）与实盘
+        # （无 amount）里代表不同量。现在缺 amount 直接**不产出**该特征。
+        if amt is None:
+            logger.warning("行业资金流强度：bars 缺 amount 列 → 该特征本次不可用"
+                           "（不产出，避免同名不同量）")
+            amt_sum = None
         else:
-            # 兜底：无成交额列时退化为旧口径，但显式告警（不再静默）。
-            logger.warning("行业资金流强度：bars 缺 amount 列，回退收盘价和口径"
-                           "（结果与注释不符，仅应急）")
-            amt_sum = _ind_sum(close)
-        for k in (5, 20):
+            amt_sum = _ind_sum(amt)
+        for k in ((5, 20) if amt_sum is not None else ()):
             flow_sum = net_sum.rolling(k, min_periods=max(2, k // 2)).sum()
             amt_win = amt_sum.reindex(flow_sum.index).rolling(
                 k, min_periods=max(2, k // 2)).sum()

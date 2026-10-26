@@ -155,15 +155,22 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
         # build_industry_state 的 pivot 抛错 → f_ind_* 全 NaN（静默降级）。
         _dv = registry.current_data_version()
         _rows = ctx.store.query(
-            "SELECT symbol, trade_date, close FROM daily_bar "
+        # 2026-10-26 修复（Codex 选股模型专项复核 P0-1，**训练/实盘不一致**）：
+        # 行业资金流强度改为"净流量和/成交额和"后，实盘查询仍只取 close
+        # → build_industry_state 拿不到 amount，必然走"用收盘价作分母"的
+        # 应急回退；训练侧传完整日线走新公式。同一列在训练与推理中代表
+        # 不同量（审计隔离样例：训练 0.01、实盘 8.386，且差值随股价变化）。
+            "SELECT symbol, trade_date, close, amount FROM daily_bar "
             "WHERE trade_date >= ? AND trade_date <= ? AND symbol != '000300' "
             "AND data_version = ?",
             (_lo, _hi, _dv))
         if not _rows:
             return None
         _bdf = pd.DataFrame(_rows)
-        _bars = {s: g[["trade_date", "close"]]
-                 for s, g in _bdf.groupby("symbol")}
+        _cols_bar = ["trade_date", "close"]
+        if "amount" in _bdf.columns:
+            _cols_bar.append("amount")
+        _bars = {s: g[_cols_bar] for s, g in _bdf.groupby("symbol")}
         _ff = pd.DataFrame(ctx.store.query(
             "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily "
             "WHERE trade_date >= ? AND trade_date <= ?", (_lo, _hi)))
@@ -263,9 +270,11 @@ class FeatureStage(Stage):
         market_state = build_market_state(
             view.market_index("000300"), sentiment_by_date=sentiment,
             snapshot=None, asof_date=None)
+        # 2026-10-26 修复（Codex P1-2）：原先写 `from aiq import registry`，
+        # 项目实际模块是 aiq.ml.registry → ImportError 被吞、版本固定回退 v1；
+        # 切到 v2 后市场宽度/离散度仍从 v1 构造（跨版本混用）。
         try:
-            from aiq import registry as _reg
-            _dv_now = _reg.current_data_version()
+            _dv_now = registry.current_data_version()
         except Exception:  # noqa: BLE001
             _dv_now = "v1"
         _hist_bd = build_market_state_from_db(
