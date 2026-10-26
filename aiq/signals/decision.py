@@ -157,7 +157,8 @@ def _adaptive_trend_filter(recs: list[dict],
                            regime: str | None = None,
                            breadth: float | None = None,
                            breadth_threshold: float = 0.15,
-                           trend_loose: bool = False) -> list[dict]:
+                           trend_loose: bool = False,
+                           mode: str | None = None) -> list[dict]:
     """买入趋势过滤：strict=close>MA20 且 MA20>MA60；loose=仅 close>MA20。
 
     "极端行情跳过"判据 = **市场宽度**（`breadth`，当日上涨家数占比，由
@@ -178,6 +179,19 @@ def _adaptive_trend_filter(recs: list[dict],
     冲突导致系统性空仓（093522 实证 TOP5 全拦）。loose 只保留"不接深度下跌"
     底线（close>MA20），放开 MA20>MA60 强制。
     """
+    # 2026-10-26 实证（scripts/trend_filter_ab.py + trend_filter_robust.py）：
+    # 同一模型/同一面板/同一成本，只改过滤规则，Top-K 净 alpha（K=5，扣成本）：
+    #   base(不过滤) +1.21% | loose -1.19% | strict -1.62% | cliff +1.74%
+    # loose vs base 逐日配对 Δ=-2.40%/期、t_HAC=-4.22；且跨 K(3/5/10)、
+    # 跨前后半段、跨牛/中性/熊 **全部一致更差**，69% 的交易日跑输。
+    # 结论：loose（要求 close>MA20）把模型高分股（反转信号=超跌）系统性拦掉，
+    # 与训练目标方向冲突。cliff（只挡跌破 MA250×75% 的腰斩股）在所有分段
+    # 都不差于 base（熊市 +2.51% vs base +1.49%）。
+    _mode = str(mode or ("loose" if trend_loose else "strict")).lower()
+    if _mode in ("off", "none", "false"):
+        return recs
+    if _mode not in ("strict", "loose", "cliff"):
+        _mode = "strict"
     buys = [r for r in recs if r["action"] == "buy"]
     if not buys:
         return recs
@@ -192,17 +206,31 @@ def _adaptive_trend_filter(recs: list[dict],
         if b is None or len(b) < 61:
             continue
         c = b["close"].astype(float)
-        ma20 = c.rolling(20).mean().iloc[-1]
-        ma60 = c.rolling(60).mean().iloc[-1]
-        passed = (c.iloc[-1] > ma20 and ma20 > ma60) if not trend_loose \
-            else (c.iloc[-1] > ma20)
+        last = float(c.iloc[-1])
+        ma20 = float(c.rolling(20).mean().iloc[-1])
+        ma60 = float(c.rolling(60).mean().iloc[-1])
+        if _mode == "cliff":
+            # 只挡腰斩股：跌破 250 日均线的 75%。不足 250 根 → 数据不足按"不拦"
+            ma250 = (float(c.rolling(250).mean().iloc[-1])
+                     if len(c) >= 250 else None)
+            passed = (ma250 is None) or (last > ma250 * 0.75)
+        elif _mode == "loose":
+            passed = last > ma20
+        else:  # strict
+            passed = last > ma20 and ma20 > ma60
         if passed:
             continue
         r["action"] = "hold"
         r["is_candidate"] = False
-        cond = f"{c.iloc[-1]:.2f} vs {ma20:.2f}/{ma60:.2f}" if not trend_loose \
-            else f"{c.iloc[-1]:.2f} vs MA20 {ma20:.2f}"
-        r["reasons"].append(f"趋势过滤：未站上 MA20{'/MA60' if not trend_loose else ''}（{cond}）")
+        if _mode == "cliff":
+            _ma250 = (float(c.rolling(250).mean().iloc[-1])
+                      if len(c) >= 250 else float("nan"))
+            cond = f"{last:.2f} vs MA250*0.75 {_ma250 * 0.75:.2f}"
+        elif _mode == "loose":
+            cond = f"{last:.2f} vs MA20 {ma20:.2f}"
+        else:
+            cond = f"{last:.2f} vs {ma20:.2f}/{ma60:.2f}"
+        r["reasons"].append(f"趋势过滤(mode={_mode})：未通过（{cond}）")
     _kept = sum(1 for r in buys if r["action"] == "buy")
     # P（2026-08-26 可观测性）：盘中 recs=0 时无法区分"没候选"和"被谁拦"——
     # 漏斗打点让每轮决策透明化（signal 表只有 reasons 文本，无汇总视角）。
@@ -420,10 +448,12 @@ def build_decision_chain(cfg: dict,
             _buys = [r for r in recs if r["action"] == "buy"]
             if _buys:
                 _bars = bars_provider(sorted({r["symbol"] for r in _buys}))
-                _trend_loose = bool(cfg.get("risk_rules", {})
-                                    .get("trend_filter_loose", False))
+                _rr = cfg.get("risk_rules", {}) or {}
+                _trend_loose = bool(_rr.get("trend_filter_loose", False))
+                _trend_mode = _rr.get("trend_mode")     # 2026-10-26 新增，优先于旧布尔
                 _adaptive_trend_filter(recs, _bars, regime, breadth=breadth,
-                                       trend_loose=_trend_loose)
+                                       trend_loose=_trend_loose,
+                                       mode=_trend_mode)
         except Exception as e:  # noqa: BLE001
             logger.warning("趋势过滤失败: %s", e)
 

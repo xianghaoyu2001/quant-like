@@ -214,6 +214,12 @@ schedule:
 
 risk_rules:
   trend_filter_loose: true           # B 方案（2026-08-26 用户拍板）：买入趋势过滤仅要求 close>MA20，
+  # 2026-10-26 实证变更：loose -> cliff。同一模型/面板/成本下 Top-K 净 alpha
+  # （K=5 扣成本）：不过滤 +1.21% / loose -1.19% / strict -1.62% / cliff +1.74%。
+  # loose 与 base 逐日配对 Δ=-2.40%、t_HAC=-4.22，且跨 K(3/5/10)、跨前后半段、
+  # 跨牛/中性/熊全部一致更差（69% 交易日跑输）——它把模型高分股（反转=超跌）
+  # 系统性拦掉。cliff 只挡跌破 MA250x75% 的腰斩股，在所有分段都不差于 base。
+  trend_mode: cliff
                                      # 放开 MA20>MA60 多头排列强制——行业中性模型高分股富含超跌行业内龙头
   enabled: true
   time_stop_days: 20                # M7 对齐：与 label_h=20 匹配的持有期风控   # P1-2：对齐 label_h=20

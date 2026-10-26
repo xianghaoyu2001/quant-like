@@ -655,53 +655,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             cfg.get("ml", {}).get("residual_neutral_size", False)):
         logger.warning("label_mode=%s：residual_neutral_size 是前向标签的伴随实验，"
                        "本模式跳过（避免两个变量叠加）", _label_mode)
-    # 2026-10-26 扩展：`ml.residual_neutral_cols` —— 对**任意特征列**做逐日截面
-    # 残差化（泛化自原 residual_neutral_size 的"只对市值"）。
-    # 动机（当日重大发现）：模型与近 60 日涨跌相关 −0.434（学反转），而 2026-08
-    # 之后市场切换到强势股抱团 → 模型系统性做空动量（34 日统计：涨停股的模型分位
-    # 中位仅 29.7%，38.4% 落在最低 20% 档，p=0.0000）。把动量成分从标签里剥离，
-    # 才能知道模型的"纯 alpha"还剩多少、以及风格切换时会不会反向亏损。
-    # 兼容：未配置时（空列表）行为与旧实现完全一致。
+    # 2026-10-26：`_neutral_cols` 需在旧 residual_neutral_size 块之前定义
+    # （旧块的守卫引用了它；此前移动代码块导致 UnboundLocalError）。
     _neutral_cols = [str(c) for c in (cfg.get("ml", {}).get("residual_neutral_cols") or [])]
     _neutral_cols = [c for c in _neutral_cols if c in labeled.columns]
-    if _label_mode == "forward" and _neutral_cols:
-        try:
-            labeled["ret_fwd_neutral"] = np.nan
-            _resid_ok = 0
-            for _dt, _g in labeled.groupby("date"):
-                _sub = {"y": pd.to_numeric(_g["ret_fwd_excess"], errors="coerce")}
-                _bad = False
-                for _nc in _neutral_cols:
-                    _v = pd.to_numeric(_g[_nc], errors="coerce")
-                    if _nc.startswith("f_market_cap"):
-                        _v = np.log1p(_v)
-                    _sub[_nc] = _v
-                    if _v.notna().sum() < 30:
-                        _bad = True
-                if _bad:
-                    continue
-                _df = pd.DataFrame(_sub).dropna()
-                if len(_df) < 30:
-                    continue
-                _X = np.column_stack([np.ones(len(_df))] +
-                                     [_df[c].to_numpy() for c in _neutral_cols])
-                _y = _df["y"].to_numpy()
-                _beta, *_ = np.linalg.lstsq(_X, _y, rcond=None)
-                labeled.loc[_df.index, "ret_fwd_neutral"] = _y - _X @ _beta
-                _resid_ok += 1
-            _n = int(labeled["ret_fwd_neutral"].notna().sum())
-            logger.info("中性化标签生成（中性列=%s）: %d 行（%.1f%%），覆盖 %d 天",
-                        _neutral_cols, _n, _n / len(labeled) * 100, _resid_ok)
-            if _n > len(labeled) * 0.5:
-                _target_col = "ret_fwd_neutral"
-                # 删掉被中性化的特征列（与残差标签双保险，防模型再学回去）
-                _drop_nc = [c for c in labeled.columns
-                            if c in _neutral_cols and c not in ("f_market_cap",)]
-                if _drop_nc:
-                    labeled = labeled.drop(columns=_drop_nc)
-                    logger.info("中性化后删除特征列: %s", _drop_nc)
-        except Exception as _e:  # noqa: BLE001
-            logger.warning("中性化标签失败（回退 ret_fwd_excess）: %s", _e)
 
     # 2026-10-26 BUG 修复：旧检查 `"f_market_cap" in labeled.columns` **永远为 False**
     # —— features/pipeline.py:643 只生成 `f_market_cap_log`，全仓库不存在名为
@@ -759,6 +716,57 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         logger.info("行业中性标签生成: %d 行（占比 %.1f%%，目标列 ret_fwd_ind_neutral）",
                     _n_valid, _n_valid / max(len(labeled), 1) * 100)
         _target_col = "ret_fwd_ind_neutral"
+    # ⚠️ 本块**必须在行业中性之后**执行。
+    # 2026-10-26 复核发现的真实 bug：初版放在行业中性块之前，
+    # 而生产 label_industry_neutral=True 使 L761 无条件把 _target_col 覆盖成
+    # ret_fwd_ind_neutral —— 中性化目标被丢弃，但特征删除保留下来。
+    # 于是 mom_neutral/sz_mom_neutral 实验实际只测了"删特征"，
+    # 结论（动量中性化更差）**无效**。现在改为在行业中性目标上再残差化。
+    # 2026-10-26 扩展：`ml.residual_neutral_cols` —— 对**任意特征列**做逐日截面
+    # 残差化（泛化自原 residual_neutral_size 的"只对市值"）。
+    # 动机（当日重大发现）：模型与近 60 日涨跌相关 −0.434（学反转），而 2026-08
+    # 之后市场切换到强势股抱团 → 模型系统性做空动量（34 日统计：涨停股的模型分位
+    # 中位仅 29.7%，38.4% 落在最低 20% 档，p=0.0000）。把动量成分从标签里剥离，
+    # 才能知道模型的"纯 alpha"还剩多少、以及风格切换时会不会反向亏损。
+    # 兼容：未配置时（空列表）行为与旧实现完全一致。
+    if _label_mode == "forward" and _neutral_cols:
+        try:
+            labeled["ret_fwd_neutral"] = np.nan
+            _resid_ok = 0
+            for _dt, _g in labeled.groupby("date"):
+                _sub = {"y": pd.to_numeric(_g[_target_col], errors="coerce")}
+                _bad = False
+                for _nc in _neutral_cols:
+                    _v = pd.to_numeric(_g[_nc], errors="coerce")
+                    if _nc.startswith("f_market_cap"):
+                        _v = np.log1p(_v)
+                    _sub[_nc] = _v
+                    if _v.notna().sum() < 30:
+                        _bad = True
+                if _bad:
+                    continue
+                _df = pd.DataFrame(_sub).dropna()
+                if len(_df) < 30:
+                    continue
+                _X = np.column_stack([np.ones(len(_df))] +
+                                     [_df[c].to_numpy() for c in _neutral_cols])
+                _y = _df["y"].to_numpy()
+                _beta, *_ = np.linalg.lstsq(_X, _y, rcond=None)
+                labeled.loc[_df.index, "ret_fwd_neutral"] = _y - _X @ _beta
+                _resid_ok += 1
+            _n = int(labeled["ret_fwd_neutral"].notna().sum())
+            logger.info("中性化标签生成（中性列=%s）: %d 行（%.1f%%），覆盖 %d 天",
+                        _neutral_cols, _n, _n / len(labeled) * 100, _resid_ok)
+            if _n > len(labeled) * 0.5:
+                _target_col = "ret_fwd_neutral"
+                # 删掉被中性化的特征列（与残差标签双保险，防模型再学回去）
+                _drop_nc = [c for c in labeled.columns
+                            if c in _neutral_cols and c not in ("f_market_cap",)]
+                if _drop_nc:
+                    labeled = labeled.drop(columns=_drop_nc)
+                    logger.info("中性化后删除特征列: %s", _drop_nc)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("中性化标签失败（回退 ret_fwd_excess）: %s", _e)
     if _label_mode == "triple_barrier":
         assert _target_col in labeled.columns, (
             f"TB 目标列 {_target_col} 不在样本表中（labels.triple_barrier_target 未生效）")

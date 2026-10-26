@@ -364,6 +364,9 @@ class RiskRulesConfig(BaseModel):
     ma_stop_period: int = 20        # 收盘跌破 MA20 → 卖出建议
     event_sell_threshold: float = -0.4  # 新闻情绪 ≤ -0.4 → 立即卖出
     trend_filter_loose: bool = False    # 买入趋势过滤放宽（2026-08-26 用户拍板）：
+    # 2026-10-26 新增：趋势过滤模式 strict/loose/cliff/off（优先于 trend_filter_loose）。
+    # 实证：loose 把 Top-K 净 alpha 从 +1.21% 拉到 -1.19%（t_HAC=-4.22）；cliff +1.74%。
+    trend_mode: str | None = None
                                         # true=仅 close>MA20（不要求 MA20>MA60 多头排列）。
                                         # 行业中性模型高分股富含超跌行业内龙头，双条件
                                         # 与其结构性冲突致系统性空仓（093522 TOP5 全拦实证）。
