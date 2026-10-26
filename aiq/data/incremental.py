@@ -156,16 +156,35 @@ def check_valuation_freshness(store: SqliteStore, data_version: str,
     if stale_days > max_stale_days:
         return False, msg + f"，超过 {max_stale_days} 天——请运行 scripts/fetch_valuation.py 回补"
     # 换手率/市值族（每日快照路径）单独判定：与 pe 同一天就该有值
+    # 换手率/市值族（每日快照路径）单独判定：与 pe 同一天就该有值
+    #
+    # 2026-10-27 修复（Codex 联合验收 P1-1，**0/0 被判正常**）：
+    # 旧实现 `if tot and n < tot * 0.5` —— 当该交易日**一行都没有**（tot=0）
+    # 时条件短路为 False → 直接 return True。实测 today=2026-10-27 返回 true，
+    # 而 2026-10-26 换手/市值是 0/0 行。**日期新不等于全市场覆盖新。**
+    # 另外旧实现只统计 turnover_rate，不能证明 market_cap 健康 —— 现分字段校验。
     if last_td:
-        tr = store.query_one(
-            "SELECT SUM(turnover_rate IS NOT NULL) AS n, COUNT(*) AS tot "
-            "FROM daily_valuation WHERE data_version=? AND trade_date=?",
-            (data_version, last_td))
-        n, tot = int((tr or {}).get("n") or 0), int((tr or {}).get("tot") or 0)
-        if tot and n < tot * 0.5:
-            return False, (msg + f"；但最近交易日 {last_td} 的换手率/市值仅 {n}/{tot} 行"
-                           f"（每日快照路径断供，f_turnover/f_market_cap_log 将 NaN）")
-        msg += f"；{last_td} 换手/市值 {n}/{tot} 行"
+        _checks = []
+        for _col, _label in (("turnover_rate", "换手率"),
+                             ("market_cap", "市值")):
+            _r = store.query_one(
+                f"SELECT COUNT({_col}) AS n, COUNT(*) AS tot "
+                "FROM daily_valuation WHERE data_version=? AND trade_date=?",
+                (data_version, last_td))
+            _checks.append((_label, int((_r or {}).get("n") or 0),
+                            int((_r or {}).get("tot") or 0)))
+        for _label, _n, _tot in _checks:
+            if _tot == 0:
+                return False, (
+                    msg + f"；**最近交易日 {last_td} 的 daily_valuation 整日 0 行**"
+                    f"（{_label} 全缺，f_turnover/f_market_cap_log 将全 NaN —— "
+                    f"日期新不等于覆盖新）")
+            if _n < _tot * 0.5:
+                return False, (
+                    msg + f"；最近交易日 {last_td} 的{_label}仅 {_n}/{_tot} 行"
+                    f"（每日快照路径断供，f_turnover/f_market_cap_log 将 NaN）")
+        msg += ("；" + "、".join(f"{lb} {n}/{tt}" for lb, n, tt in _checks)
+                + f" 行（{last_td}）")
     return True, msg
 
 
