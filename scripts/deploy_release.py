@@ -55,6 +55,10 @@ def main() -> int:
     ap.add_argument("--profile", default="main")
     ap.add_argument("--host", default="fox-c03")
     ap.add_argument("--dry-run", action="store_true")
+    # 2026-10-27（Codex 验收 §二.2）：契约版本必须从训练记录确认，
+    # 传入特征契约生效时间；训练早于它的模型会被拒绝打戳。
+    ap.add_argument("--contract-since", default="2026-10-26T22:10:00",
+                    help="特征契约生效时间（ISO）。训练早于此的模型拒绝打戳")
     a = ap.parse_args()
 
     vers = [x.strip() for x in a.versions.split(",") if x.strip()]
@@ -70,8 +74,9 @@ def main() -> int:
     steps: list[tuple[list[str], str]] = [
         ([PY, "scripts/deploy_models.py", "--from-host", a.host,
           "--only", only], "① 拉取工件（含种子）并写注册表"),
-        ([PY, "scripts/stamp_contract_version.py", "--models", only],
-         "② 补写 feature_contract_version"),
+        ([PY, "scripts/stamp_contract_version.py", "--models", only,
+          "--since", a.contract_since],
+         "② 补写 feature_contract_version（从训练记录确认）"),
         ([PY, "scripts/verify_deployment.py", "--expect", str(len(vers))],
          "③ 部署验证（数量/种子/契约/集成成员）"),
     ]

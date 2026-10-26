@@ -52,6 +52,14 @@ def main() -> int:
     ap.add_argument("--auto", action="store_true", help="自动取该轨全部 active 模型")
     ap.add_argument("--profile", default="main")
     ap.add_argument("--dry-run", action="store_true")
+    # 2026-10-27（Codex 验收 §二.2）：版本戳**不能证明**模型确实用该版本特征
+    # 训练过。必须从训练记录确认：要求 trained_at >= 契约生效时间（--since），
+    # 并把判断依据写进 artifact，而不是无脑打戳。
+    ap.add_argument("--since", default="",
+                    help="契约生效时间（ISO，如 2026-10-26T22:10:00）；"
+                         "训练早于此时间的模型拒绝打戳")
+    ap.add_argument("--allow-before", action="store_true",
+                    help="显式允许打戳早于 --since 的模型（需人工确认）")
     a = ap.parse_args()
 
     import joblib
@@ -83,7 +91,8 @@ def main() -> int:
     n_ok = n_skip = n_fail = 0
     for ver in vers:
         row = store.query_one(
-            "SELECT path FROM model_registry WHERE model_version=?", (ver,))
+            "SELECT path, trained_at FROM model_registry WHERE model_version=?",
+            (ver,))
         if not row:
             print(f"  {ver}: 不在注册表"); n_fail += 1; continue
         p = Path(str(resolve_model_path(row["path"], data_dir)))
@@ -94,6 +103,24 @@ def main() -> int:
             else:
                 print(f"  {ver}: 文件缺失"); n_fail += 1; continue
 
+        # 2026-10-27（Codex 验收 §二.2）：从**训练记录**确认，而不是无脑打戳。
+        _trained = str(row.get("trained_at") or "")[:19]
+        if a.since and not a.allow_before:
+            if not _trained or _trained < a.since:
+                print(f"  {ver}: 训练于 {_trained}，早于契约生效时间 "
+                      f"{a.since} → **拒绝打戳**（该模型可能用旧特征训练）。"
+                      f"确需打戳请加 --allow-before")
+                n_fail += 1
+                continue
+        _evidence = {
+            "stamped_at": __import__("datetime").datetime.now().isoformat(
+                timespec="seconds"),
+            "trained_at": _trained,
+            "contract_since": a.since or "",
+            "basis": ("trained_at >= contract_since" if a.since
+                      else ("manual --allow-before" if a.allow_before
+                            else "no --since given (UNVERIFIED)")),
+        }
         # 主文件 + seed 文件一起打戳（同一模型的不同种子必须版本一致）
         targets = [p] + [p.with_name(p.stem + f"_seed{k}" + p.suffix)
                          for k in (1, 2)]
@@ -117,6 +144,7 @@ def main() -> int:
             if not bak.exists():
                 shutil.copy2(t, bak)
             st["feature_contract_version"] = _cv
+            st["feature_contract_evidence"] = _evidence
             joblib.dump(st, t)
             print(f"  ✓ {t.name}: {old!r} → {_cv!r}  sha={_sha(t)}")
             n_ok += 1
