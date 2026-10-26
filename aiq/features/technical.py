@@ -82,7 +82,15 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     # P（2026-08-10 因子挖掘——基于衰减分析知识设计变体，非抄公开因子）：
     # ①量比长窗口（volume_ratio_5 稳定有效 0.063——变体 10/20）
     vol = pd.to_numeric(df.get("volume"), errors="coerce")
-    if vol is not None and vol.notna().mean() > 0.5:
+    # 2026-10-27（Codex 联合验收 P1-2）：归一为 Series —— 缺源时全 NaN，
+    # 让下面的块**无条件执行**（固定列契约），而不是整块不生成列。
+    if vol is None:
+        vol = pd.Series(np.nan, index=df.index, dtype="float64")
+    # 2026-10-27（Codex P1-2）：**固定列契约** —— 原先用**整段**覆盖率
+    # 决定列是否存在，违反"未来数据不能改变历史特征"（审计实测：历史前缀
+    # 只有 40% 覆盖时 8 列不生成；追加未来数据后同一历史日突然出现）。
+    # 现在列始终生成，缺源时值为 NaN，由逐行滚动窗口与下游覆盖率门槛裁决。
+    if True:
         _v5 = vol.rolling(5, min_periods=3).mean()
         _v10 = vol.rolling(10, min_periods=5).mean()
         _v20 = vol.rolling(20, min_periods=10).mean()
@@ -134,7 +142,11 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
 
     # P（2026-08-10 因子挖掘第二批——量价/波动形态/位置/事件，学习变体）
     # 量价族
-    if vol is not None and vol.notna().mean() > 0.5:
+    # 2026-10-27（Codex P1-2）：**固定列契约** —— 原先用**整段**覆盖率
+    # 决定列是否存在，违反"未来数据不能改变历史特征"（审计实测：历史前缀
+    # 只有 40% 覆盖时 8 列不生成；追加未来数据后同一历史日突然出现）。
+    # 现在列始终生成，缺源时值为 NaN，由逐行滚动窗口与下游覆盖率门槛裁决。
+    if True:
         out["f_vol_roc_5"] = vol.pct_change(5)                    # 量能 5 日动量
         _obv = (np.sign(out["f_ret_1"]) * vol).cumsum()
         out["f_obv_slope"] = _obv.diff(5) / vol.replace(0, np.nan)  # OBV 斜率（量价累计）
@@ -201,7 +213,11 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
                      (l - close.shift()).abs()], axis=1).max(axis=1)
     out["f_atr_slope"] = (_tr.rolling(14).mean() / close).diff(5)  # ATR 变化
     # 事件族
-    if _amt is not None and _amt.notna().mean() > 0.5:
+    # 2026-10-27（Codex P1-2）：**固定列契约** —— 原先用**整段**覆盖率
+    # 决定列是否存在，违反"未来数据不能改变历史特征"（审计实测：历史前缀
+    # 只有 40% 覆盖时 8 列不生成；追加未来数据后同一历史日突然出现）。
+    # 现在列始终生成，缺源时值为 NaN，由逐行滚动窗口与下游覆盖率门槛裁决。
+    if True:
         _a20 = _amt.rolling(20, min_periods=10).mean()
         out["f_amt_z20"] = (_amt - _a20) / _amt.rolling(20, min_periods=10) \
             .std().replace(0, np.nan)
