@@ -182,19 +182,62 @@ class MlStage(Stage):
                    else None)
             # 板块双轨：时序集成只能在同一轨内做（跨轨模型分数语义不同）
             _pf_col = has_column(ctx.store, "model_registry")
+            # 2026-10-26 修复（Codex 选股模型专项复核 P1-1，**集成成员缺少约束**）：
+            # 旧查询只按 kind/regime/profile/退役/训练时间取"最近 N 个"，不核验
+            # 数据版本、标签周期、标签模式与用途 → 审计在内存注册表实测把
+            # 「v1/20日部署 + v2/5日三屏障评估 + v2/20日部署」一起选进集成。
+            # 修法：多取候选（LIMIT k*4），再按 metrics_json 逐条核验：
+            #   - 排除 `_eval` 评估产物（不得混进部署集成）
+            #   - data_version / label_h / label_mode 必须与当前配置一致
+            # 字段缺失的旧模型（None）仍放行（向后兼容）。
+            import json as _json
+            _lim = max(int(_k_auto) * 4, 8)
             if _pf_col and ctx_profile(ctx) != LEGACY:
                 _rows = ctx.store.query(
-                    "SELECT model_version FROM model_registry "
+                    "SELECT model_version, metrics_json FROM model_registry "
                     "WHERE kind='lgb' AND regime IS ? AND profile IS ? "
                     "AND (status IS NULL OR status!='retired') "
-                    "ORDER BY trained_at DESC LIMIT ?", (_rg, ctx_profile(ctx), _k_auto))
+                    "ORDER BY trained_at DESC LIMIT ?",
+                    (_rg, ctx_profile(ctx), _lim))
             else:
                 _rows = ctx.store.query(
-                    "SELECT model_version FROM model_registry "
+                    "SELECT model_version, metrics_json FROM model_registry "
                     "WHERE kind='lgb' AND regime IS ? "
                     "AND (status IS NULL OR status!='retired') "
-                    "ORDER BY trained_at DESC LIMIT ?", (_rg, _k_auto))
-            _auto = [r["model_version"] for r in _rows]
+                    "ORDER BY trained_at DESC LIMIT ?", (_rg, _lim))
+            _ml_cfg = (ctx.cfg.get("ml") or {})
+            _cur_dv = registry.current_data_version()
+            _want_h = int(_ml_cfg.get("label_h", 20) or 20)
+            _want_lm = str(_ml_cfg.get("label_mode", "forward") or "forward")
+            _auto: list[str] = []
+            _rejected: list[str] = []
+            for _r in _rows:
+                _v = str(_r["model_version"])
+                if _v.endswith("_eval"):
+                    _rejected.append(f"{_v}(评估产物)")
+                    continue
+                try:
+                    _m = _json.loads(_r["metrics_json"] or "{}")
+                except Exception:  # noqa: BLE001
+                    _m = {}
+                _mv_dv = _m.get("data_version")
+                if _mv_dv and str(_mv_dv) != str(_cur_dv):
+                    _rejected.append(f"{_v}(dv={_mv_dv})")
+                    continue
+                _mv_h = _m.get("label_h")
+                if _mv_h is not None and int(_mv_h) != _want_h:
+                    _rejected.append(f"{_v}(h={_mv_h})")
+                    continue
+                _mv_lm = _m.get("label_mode")
+                if _mv_lm and str(_mv_lm) != _want_lm:
+                    _rejected.append(f"{_v}(lm={_mv_lm})")
+                    continue
+                _auto.append(_v)
+                if len(_auto) >= int(_k_auto):
+                    break
+            if _rejected:
+                logger.info("自动集成已排除 %d 个口径不兼容成员: %s",
+                            len(_rejected), ",".join(_rejected[:6]))
             if len(_auto) >= 2:
                 ens = _auto
                 logger.info("自动时序集成: regime=%s 取最近 %d 个模型 %s",
