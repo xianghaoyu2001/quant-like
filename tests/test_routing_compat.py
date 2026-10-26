@@ -62,13 +62,13 @@ def _mini_model(tmp_path, seed: int):
 
 
 def _register(store, version, path, trained_at, metrics_json,
-              regime=None, status=None):
+              regime=None, status=None, profile="legacy"):
     store.execute(
         "INSERT INTO model_registry(model_version, kind, path, trained_at, "
-        "params_json, metrics_json, train_end_date, regime, status) "
-        "VALUES(?,?,?,?,?,?,?,?,?)",
+        "params_json, metrics_json, train_end_date, regime, status, profile) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
         (version, "lgb", path, trained_at, "{}", metrics_json,
-         "2026-08-01", regime, status))
+         "2026-08-01", regime, status, profile))
 
 
 def _ctx(store, tmp_path, features, *, k: int = 1, ensemble=None,
@@ -192,3 +192,92 @@ def test_auto_ensemble_insufficient_rejects_incompatible(store, tmp_path,
     used, err = _run(store, tmp_path, monkeypatch, k=3, strict=True)
     assert not any(u == str(bad.path) for u in used), (
         f"集成不足回退时用了 v2：{used}；异常={err}")
+
+
+# =====================================================================
+# 2026-10-27 04:00 复查（Codex 指令 A）：跨轨 / 用途 / 多周期
+# =====================================================================
+
+def test_A1_no_cross_profile_fallback(store, tmp_path, monkeypatch):
+    """A1：main 合格 → star 合格 → main 最新 v2 错误，**不得回退到 star**。
+
+    Codex 复现：真实 MlStage 最终使用了 `star_good`。
+    """
+    ok_main = _mini_model(tmp_path, 11)
+    ok_star = _mini_model(tmp_path, 12)
+    bad_main = _mini_model(tmp_path, 13)
+    _register(store, "main_good_old", ok_main.path, "2026-08-01T00:00:00",
+              _metrics("v1"), profile="legacy")
+    _register(store, "star_good", ok_star.path, "2026-08-05T00:00:00",
+              _metrics("v1"), profile="star")
+    _register(store, "main_bad_new", bad_main.path, "2026-08-10T00:00:00",
+              _metrics("v2"), profile="legacy")
+    used, err = _run(store, tmp_path, monkeypatch, k=1, strict=True)
+    assert not any(u == str(ok_star.path) for u in used), (
+        f"跨轨回退了 star 模型：{used}")
+    assert not any(u == str(bad_main.path) for u in used), (
+        f"用了不兼容的 main v2：{used}")
+    assert any(u == str(ok_main.path) for u in used), (
+        f"应回退到本轨较旧合格 main：{used}；异常={err}")
+
+
+def test_A2_eval_purpose_excluded(store, tmp_path, monkeypatch):
+    """A2：最新 `research_eval` 是评估产物，**不得**进入实盘预测。"""
+    ok = _mini_model(tmp_path, 21)
+    ev = _mini_model(tmp_path, 22)
+    _register(store, "main_good", ok.path, "2026-08-01T00:00:00", _metrics("v1"))
+    _register(store, "main_research_eval", ev.path, "2026-08-10T00:00:00",
+              _metrics("v1"))
+    used, err = _run(store, tmp_path, monkeypatch, k=1, strict=True)
+    assert not any(u == str(ev.path) for u in used), (
+        f"评估产物被用于实盘预测：{used}")
+    assert any(u == str(ok.path) for u in used), (
+        f"应使用正式产物：{used}；异常={err}")
+
+
+def test_A2_explicit_ensemble_cross_profile_rejected(store, tmp_path,
+                                                     monkeypatch):
+    """A2：显式 main 列表里指定 star 模型 → 必须被拒绝。"""
+    ok = _mini_model(tmp_path, 31)
+    star = _mini_model(tmp_path, 32)
+    _register(store, "main_ok", ok.path, "2026-08-01T00:00:00", _metrics("v1"))
+    _register(store, "star_x", star.path, "2026-08-05T00:00:00", _metrics("v1"),
+              profile="star")
+    used, err = _run(store, tmp_path, monkeypatch, k=1, strict=True,
+                     ensemble=["main_ok", "star_x"])
+    assert not any(u == str(star.path) for u in used), (
+        f"显式列表把 star 送进预测：{used}")
+
+
+def test_A3_multi_horizon_rejects_wrong_h(store, tmp_path, monkeypatch):
+    """A3：多周期 [5,20] 里混入 v2/h5 → 必须被排除（不能机械改成 h20）。"""
+    import json as _j
+    m5_good = _mini_model(tmp_path, 41)
+    m20_good = _mini_model(tmp_path, 42)
+    m5_bad = _mini_model(tmp_path, 43)
+    # h5 合格成员
+    _register(store, "h5_v1", m5_good.path, "2026-08-01T00:00:00",
+              _j.dumps({**_j.loads(_metrics("v1")), "label_h": 5}))
+    # h5 的**不兼容**成员（dv=v2），且更新
+    _register(store, "h5_v2", m5_bad.path, "2026-08-09T00:00:00",
+              _j.dumps({**_j.loads(_metrics("v2")), "label_h": 5}))
+    # h20 合格成员
+    _register(store, "h20_v1", m20_good.path, "2026-08-02T00:00:00",
+              _j.dumps({**_j.loads(_metrics("v1")), "label_h": 20}))
+    used, err = _run_multi_horizon(store, tmp_path, monkeypatch)
+    assert not any(u == str(m5_bad.path) for u in used), (
+        f"多周期把 v2/h5 送进预测：{used}")
+
+
+def _run_multi_horizon(store, tmp_path, monkeypatch):
+    used = _patch_predict(monkeypatch)
+    from aiq.pipeline.stages.ml import MlStage
+    feats = _features()
+    ctx = _ctx(store, tmp_path, feats, k=1, strict=True)
+    ctx.cfg["ml"]["horizons"] = [5, 20]
+    try:
+        MlStage().run(ctx)
+        err = None
+    except Exception as e:  # noqa: BLE001
+        err = e
+    return used, err

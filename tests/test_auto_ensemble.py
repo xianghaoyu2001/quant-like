@@ -64,11 +64,11 @@ def _ctx(store, tmp_path, k: int, features):
 def _register(store, version, path, trained_at, regime=None, status=None):
     store.execute(
         "INSERT INTO model_registry(model_version, kind, path, trained_at, "
-        "params_json, metrics_json, train_end_date, regime, status) "
-        "VALUES(?,?,?,?,?,?,?,?,?)",
+        "params_json, metrics_json, train_end_date, regime, status, profile) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
         (version, "lgb", path, trained_at, "{}",
          _compat_metrics_json(), "2026-08-01",
-         regime, status))
+         regime, status, "legacy"))
 
 
 def test_auto_ensemble_uses_latest_k_models(store, tmp_path):

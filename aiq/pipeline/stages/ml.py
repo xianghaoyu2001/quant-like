@@ -204,46 +204,79 @@ class MlStage(Stage):
             return model_compat(_m0, ctx.cfg, _cur_dv0,
                                 allow_legacy={_v0} if _v0 in _legacy else set())
 
-        def _screen_latest(_row, _where: str, _regime_key=None):
-            """兼容才返回；不兼容则**回退到较旧的合格模型**，全部不兼容则拒绝。
+        # ===================================================================
+        # 2026-10-27 04:00 复查（Codex 指令 A）：**补齐 profile / 用途限制**
+        # 上一版 `_screen_latest` 的回退扫描只约束 regime、**没有 profile**：
+        # 真实样例 main 合格 → star 合格 → main 最新 v2 错误，最终选了 **star**。
+        # 且 `model_compat` 只看 metrics，无法验证用途：
+        # 最新 `research_eval` 会被使用；显式 main 列表指定 star 也会被使用。
+        # 现在：**所有入口统一走 `_row_ok`**（profile + regime + 用途 + 口径），
+        # 用途在正式 purpose 字段就绪前用 `_eval` 后缀约定（Codex 已约定）。
+        # 历史 profile=NULL 的行**不会**被自动当成当前轨（不自动跨轨迁移）。
+        _WANT_PROFILE = ctx_profile(ctx)
+        import json as _json2
 
-            2026-10-27（Codex 联合验收 P0-1 的验收要求）：
-            "验证'最新不合格但存在较旧合格模型'能**选择合格模型**或明确拒绝"。
-            这里实现为**优先选合格模型**：最新的不合格 → 继续向后扫描。
-            """
+        def _is_eval_purpose(_v: str) -> bool:
+            """评估专用产物：`*_eval` / `*_eval_*` 后缀（用途协议未就绪前的等价检查）。"""
+            _s = str(_v)
+            return _s.endswith("_eval") or "_eval_" in _s
+
+        def _row_ok(_row, _want_profile, _want_regime) -> tuple[bool, list[str]]:
+            """完整注册记录检查：用途 → profile → regime → 口径。"""
+            _bad: list[str] = []
+            _ver = str(_row.get("model_version") or "")
+            _p = _row.get("profile")
+            _r = _row.get("regime")
+            if _is_eval_purpose(_ver):
+                _bad.append("用途=eval（评估产物不得进入实盘预测）")
+            if _p != _want_profile:
+                _bad.append(f"profile={_p}≠{_want_profile}")
+            if (_r if _r is not None else None) != (_want_regime if _want_regime else None):
+                _bad.append(f"regime={_r}≠{_want_regime}")
+            _ok, _why = _compat_row(_row)
+            if not _ok:
+                _bad.extend(_why)
+            return (not _bad), _bad
+
+        def _screen_latest(_row, _where: str, _regime_key=None,
+                           _want_profile=None):
+            """完整记录检查通过才返回；否则**回退到较旧的合格模型**，全不合格则拒绝。"""
+            _wp = _WANT_PROFILE if _want_profile is None else _want_profile
             if _row is not None:
-                _ok, _why = _compat_row(_row)
+                _ok, _why = _row_ok(_row, _wp, _regime_key)
                 if _ok:
                     return _row
-                logger.error("%s：模型 %s 口径不兼容（%s）→ 继续查找较旧合格模型",
+                logger.error("%s：模型 %s 不满足入参约束（%s）→ 继续查找较旧合格模型",
                              _where, _row.get("model_version"), ",".join(_why))
-            # 回退扫描：同 regime 的 active 模型按训练时间倒序，取第一个兼容的
+            # 回退扫描：**同一 profile** + 同 regime + active，按训练时间倒序
             try:
                 _cands = ctx.store.query(
                     "SELECT model_version, path, trained_at, train_end_date, "
                     "metrics_json, profile, regime FROM model_registry "
                     "WHERE kind='lgb' AND (status IS NULL OR status!='retired') "
-                    "AND regime IS ? ORDER BY trained_at DESC LIMIT 12",
-                    (_regime_key,))
+                    "AND profile = ? AND regime IS ? "
+                    "ORDER BY trained_at DESC LIMIT 12",
+                    (_wp, _regime_key))
             except Exception as _e3:  # noqa: BLE001
                 logger.warning("%s：回退扫描失败 %s", _where, _e3)
                 return None
             for _c in _cands:
-                _ok2, _why2 = _compat_row(_c)
+                _ok2, _why2 = _row_ok(_c, _wp, _regime_key)
                 if _ok2:
                     logger.warning(
-                        "%s：最新模型不合格，**回退到较旧的合格模型 %s**",
-                        _where, _c.get("model_version"))
+                        "%s：最新模型不合格，**回退到较旧的合格模型 %s**"
+                        "（profile=%s regime=%s）",
+                        _where, _c.get("model_version"), _wp, _regime_key)
                     return dict(_c)
-                logger.error("  候选 %s 也不兼容（%s）",
+                logger.error("  候选 %s 也不满足（%s）",
                              _c.get("model_version"), ",".join(_why2))
-            logger.error("%s：**无任何口径兼容的模型** → 拒绝预测", _where)
+            logger.error("%s：**无任何满足约束的模型** → 拒绝预测", _where)
             return None
 
         _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
         if (not _use_regime_models) or _regime == "neutral":
             latest = latest_model_for(ctx.store, None, ctx_profile(ctx))
-            latest = _screen_latest(latest, "全量单模型", None)
+            latest = _screen_latest(latest, "全量单模型", None, _WANT_PROFILE)
         else:
             latest = latest_model_for(ctx.store, _regime, ctx_profile(ctx))
             if latest is None or latest.get("profile") != ctx_profile(ctx):
@@ -251,7 +284,8 @@ class MlStage(Stage):
                 # （绝不允许静默拿起并集模型：profile 不匹配即视为没找到）
                 latest = latest_model_for(ctx.store, None, ctx_profile(ctx))
             # 2026-10-27（P0-1 ②）：bull/bear 子模型及其回退**同样**必须过检查
-            latest = _screen_latest(latest, "regime 子模型/回退", _regime)
+            latest = _screen_latest(latest, "regime 子模型/回退", _regime,
+                                 _WANT_PROFILE)
         model_path = None
         if latest:
             model_path = registry.resolve_model_path(latest["path"],
@@ -277,12 +311,15 @@ class MlStage(Stage):
             _rej_ens: list[str] = []
             for _v in ens:
                 _row_e = ctx.store.query_one(
-                    "SELECT model_version, metrics_json FROM model_registry "
-                    "WHERE model_version=? AND kind='lgb'", (_v,))
+                    "SELECT model_version, metrics_json, profile, regime "
+                    "FROM model_registry WHERE model_version=? AND kind='lgb'",
+                    (_v,))
                 if _row_e is None:
                     _rej_ens.append(f"{_v}(不在注册表)")
                     continue
-                _ok_e, _why_e = _compat_row(_row_e)
+                # 2026-10-27 04:00（Codex A2）：显式列表**也**要过完整记录检查
+                # —— 审计复现"显式 main 列表指定 star 模型也会被使用"。
+                _ok_e, _why_e = _row_ok(_row_e, _WANT_PROFILE, None)
                 if not _ok_e:
                     _rej_ens.append(f"{_v}({','.join(_why_e)})")
                     continue
@@ -304,8 +341,37 @@ class MlStage(Stage):
         if not ens:
             try:
                 from aiq.ml.multi_horizon import horizon_model_paths
+
+                def _mh_compat(_row, _h):
+                    """多周期成员检查（2026-10-27 04:00，Codex 指令 A3）。
+
+                    **每个周期用自己的期望 h**，不能把 h5 机械改成 h20 来过检查。
+                    profile / regime / 用途 / dv / 契约 / 目标语义全部共用同一检查。
+                    """
+                    import copy as _cp
+                    _c2 = _cp.deepcopy(ctx.cfg)
+                    _c2["ml"] = dict(_c2.get("ml") or {})
+                    _c2["ml"]["label_h"] = int(_h)
+                    _v = str(_row.get("model_version") or "")
+                    try:
+                        _m = _json2.loads(_row.get("metrics_json") or "{}")
+                    except Exception:  # noqa: BLE001
+                        _m = {}
+                    _ok, _why = model_compat(
+                        _m, _c2, _cur_dv0,
+                        allow_legacy={_v} if _v in _legacy else set())
+                    _bad = list(_why)
+                    if _is_eval_purpose(_v):
+                        _bad.append("用途=eval")
+                    if _row.get("profile") != _WANT_PROFILE:
+                        _bad.append(f"profile={_row.get('profile')}≠{_WANT_PROFILE}")
+                    if _row.get("regime") is not None:
+                        _bad.append(f"regime={_row.get('regime')}≠None")
+                    return (not _bad), _bad
+
                 _hpaths = horizon_model_paths(
-                    ctx.store, ctx.cfg, profile=ctx_profile(ctx), regime=None)
+                    ctx.store, ctx.cfg, profile=ctx_profile(ctx), regime=None,
+                    compat=_mh_compat)
             except Exception as _e:  # noqa: BLE001
                 logger.warning("多周期模型解析失败（回退单模型）: %s", _e)
                 _hpaths = []

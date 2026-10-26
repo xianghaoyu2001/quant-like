@@ -142,10 +142,10 @@ def _mini_model(tmp_path, seed: int):
 def _register(store, version, path, trained_at):
     store.execute(
         "INSERT INTO model_registry(model_version, kind, path, trained_at, "
-        "params_json, metrics_json, train_end_date, regime, status) "
-        "VALUES(?,?,?,?,?,?,?,?,?)",
+        "params_json, metrics_json, train_end_date, regime, status, profile) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
         (version, "lgb", path, trained_at, "{}",
-         _compat_metrics_json(), "2026-08-01", None, None))
+         _compat_metrics_json(), "2026-08-01", None, None, "legacy"))
 
 
 def _run_ml_stage(store, tmp_path, weighting):

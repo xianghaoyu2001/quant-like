@@ -404,7 +404,8 @@ def horizon_of_model(row, cfg: dict | None = None) -> int | None:
 
 def latest_horizon_models(store, cfg: dict | None = None,
                           profile: str | None = None,
-                          regime: str | None = None) -> dict[int, dict]:
+                            regime: str | None = None,
+                            compat=None) -> dict[int, dict]:
     """该轨（+regime）每个周期的**最新可用**模型：`{h: model_registry 行}`。
 
     只返回 `cfg["ml"]["horizons"]` 里配置的周期，且默认过滤 retired（退役 = 被
@@ -424,12 +425,34 @@ def latest_horizon_models(store, cfg: dict | None = None,
             continue
         newest[h] = r
     wanted = horizons_from_config(cfg)
-    return {h: newest[h] for h in wanted if h in newest}
+    out: dict[int, dict] = {}
+    for h in wanted:
+        if h not in newest:
+            continue
+        r = newest[h]
+        # 2026-10-27 04:00（Codex 指令 A3）：**每个周期用自己的期望 h** 做检查。
+        # 审计复现：配置 [5,20] 时真实解析器把 v2/h5 与 v1/h20 一起送进预测
+        # （即便 strict=true）—— 因为这里**从来没有做任何口径检查**。
+        # 不能把 h5 机械改成 h20 来过检查；期望值就是该周期自己的 h。
+        if compat is not None:
+            try:
+                ok, why = compat(r, h)
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("多周期成员 %s 检查异常: %s",
+                               r.get("model_version"), _e)
+                ok, why = False, ["检查异常"]
+            if not ok:
+                logger.error("多周期入口排除成员 h=%d %s（%s）",
+                             h, r.get("model_version"), ",".join(why))
+                continue
+        out[h] = r
+    return out
 
 
 def horizon_model_paths(store, cfg: dict | None = None,
                         profile: str | None = None,
-                        regime: str | None = None) -> list[str]:
+                          regime: str | None = None,
+                          compat=None) -> list[str]:
     """多周期集成用的模型文件路径（按周期升序）；不具备条件时返回 `[]`。
 
     返回 `[]` 的三种情形，语义都是"调用方走原来的单模型逻辑"：
@@ -443,7 +466,7 @@ def horizon_model_paths(store, cfg: dict | None = None,
     hs = horizons_from_config(cfg)
     if len(hs) < MIN_HORIZONS_FOR_ENSEMBLE:
         return []
-    rows = latest_horizon_models(store, cfg, profile=profile, regime=regime)
+    rows = latest_horizon_models(store, cfg, profile=profile, regime=regime, compat=compat)
     data_dir = ((cfg or {}).get("paths") or {}).get("data_dir")
     out: list[str] = []
     for h in hs:
