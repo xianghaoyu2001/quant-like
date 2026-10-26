@@ -105,6 +105,37 @@ class MlStage(Stage):
         _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
         if (not _use_regime_models) or _regime == "neutral":
             latest = latest_model_for(ctx.store, None, ctx_profile(ctx))   # 全量单模型（regime IS NULL）
+            # 2026-10-27 修复（Codex 验收：**成员不足后的单模型回退可绕过检查**）：
+            # 上面的集成过滤会排除口径不兼容成员，但成员不足 2 个时这里直接
+            # 退回 `latest_model_for` —— 它**不做任何契约/dv/标签周期核验**，
+            # 于是"过滤掉不兼容成员 → 退回单模型"可以绕过整道检查。
+            # 现在对回退到的单模型也做一次显式核验。
+            if latest is not None:
+                try:
+                    import json as _json2
+                    _lm_m = _json2.loads(latest.get("metrics_json") or "{}")
+                    _lm_cv = _lm_m.get("feature_contract_version")
+                    _lm_dv = _lm_m.get("data_version")
+                    _cur_cv2 = ""
+                    try:
+                        from aiq.features.pipeline import (
+                            FEATURE_CONTRACT_VERSION as _FCV2)
+                        _cur_cv2 = str(_FCV2)
+                    except Exception:  # noqa: BLE001
+                        _cur_cv2 = ""
+                    _bad = []
+                    if _lm_cv and _cur_cv2 and str(_lm_cv) != _cur_cv2:
+                        _bad.append(f"契约 {_lm_cv}≠{_cur_cv2}")
+                    if _lm_dv and str(_lm_dv) != str(
+                            registry.current_data_version()):
+                        _bad.append(f"dv {_lm_dv}")
+                    if _bad:
+                        logger.error(
+                            "单模型回退的成员口径不兼容（%s）：%s —— "
+                            "集成过滤已排除它却被回退路径重新选中",
+                            ",".join(_bad), latest.get("model_version"))
+                except Exception as _e2:  # noqa: BLE001
+                    logger.warning("单模型回退口径核验失败: %s", _e2)
         else:
             latest = latest_model_for(ctx.store, _regime, ctx_profile(ctx))
             if latest is None or latest.get("profile") != ctx_profile(ctx):

@@ -112,6 +112,27 @@ class ModelArtifact:
     metrics: dict | None = None
 
 
+def check_contract(art_cv, cur_cv: str, strict: bool = False) -> str:
+    """特征契约版本检查（可单测，2026-10-27）。
+
+    返回 "ok" / "missing" / "mismatch"。mismatch 且 strict=True 时抛异常。
+
+    为什么单独抽出来：审计验收指出"即使发现不一致，也只记日志、继续预测"，
+    而日志没有牙齿。抽出后既能被 predict 调用，也能被验收脚本/CI 直接断言。
+    """
+    if art_cv is None:
+        return "missing"
+    if not cur_cv:
+        return "ok"
+    if str(art_cv) != str(cur_cv):
+        _msg = (f"特征契约版本不一致：模型={art_cv} 当前={cur_cv} —— "
+                f"该模型用旧特征定义训练，新公式改变了输入语义")
+        if strict:
+            raise RuntimeError(_msg)
+        return "mismatch"
+    return "ok"
+
+
 def _contract_ver() -> str:
     """当前特征契约版本（延迟导入，避免环依赖）。"""
     try:
@@ -982,6 +1003,11 @@ def _load_runtime(model_path: str) -> dict:
         # P（2026-08-07）：类别列元数据（旧 artifact 无 → 空，保持数值行为兼容）
         "cat_cols": list(art.get("cat_cols") or []),
         "cat_categories": art.get("cat_categories") or {},
+        # 2026-10-27 修复（Codex 验收：**版本字段加载时丢失**）：
+        # _load_runtime 用显式键列表构建 rt，feature_contract_version 此前
+        # **没有透传** → predict 里 rt.get() 恒 None → 版本门变空操作
+        # （永远走"旧 artifact"警告，真正的 mismatch 分支永不触发）。
+        "feature_contract_version": art.get("feature_contract_version"),
     }
     base = Path(model_path)
     for si in range(1, rt["n_seeds"]):
@@ -1044,13 +1070,21 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     # 语义，且这种偏移不会报错。这里显式比对 artifact 里持久化的契约版本。
     _art_cv = rt.get("feature_contract_version")
     _cur_cv = _contract_ver()
-    if _art_cv is None:
+    _strict = False
+    try:
+        from aiq.config import load_config as _lc
+        _strict = bool(((_lc().get("ml") or {})
+                        ).get("strict_feature_contract", False))
+    except Exception:  # noqa: BLE001
+        _strict = False
+    _cv_status = check_contract(_art_cv, _cur_cv, strict=_strict)
+    if _cv_status == "missing":
         logger.warning("模型 %s 未记录特征契约版本（旧 artifact）——"
                        "若近期改过特征公式/填充顺序，其输入语义已不可确认；"
                        "当前契约=%s", Path(model_path).name, _cur_cv)
-    elif _cur_cv and str(_art_cv) != str(_cur_cv):
+    elif _cv_status == "mismatch":
         logger.error("特征契约版本不一致：模型=%s 当前=%s —— 该模型用旧特征"
-                     "定义训练，新公式改变了输入语义；应重训或回退旧契约",
+                     "定义训练；设 ml.strict_feature_contract=true 可让其硬失败",
                      _art_cv, _cur_cv)
     # P（2026-08-13 架构重写修复 P0）：predict 曾直接引用 cols/scaler/fillers/model
     # 四个名字，但从未定义（它们只在 _load_runtime 返回的 rt 字典里）——每次推理

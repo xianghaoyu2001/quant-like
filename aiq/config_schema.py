@@ -178,6 +178,11 @@ class MlConfig(BaseModel):
     # 公式（h=20 时约 171，只拦数据损坏）。显式给 1.0 等价于旧的"删掉 20 日翻倍
     # 以上样本"口径，用于 A/B 验证极端样本对 rank IC 的影响。
     label_max_abs_ret: float = 0.0
+
+    # 2026-10-27：特征契约版本不一致时是否硬失败。
+    # False（默认）= ERROR 日志继续预测（不中断交易）；
+    # True = 抛异常（CI / 上线前校验用）。
+    strict_feature_contract: bool = False
     residual_neutral_cols: list[str] = Field(default_factory=list)
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，
