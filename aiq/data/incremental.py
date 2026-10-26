@@ -89,9 +89,32 @@ def update_valuation_snapshot(store: SqliteStore, data_version: str,
         try:
             snapshot = EmQuoteProvider().spot_snapshot()
         except Exception as e:  # noqa: BLE001
-            logger.warning("估值快照抓取失败（跳过当日估值增量）: %s", e)
+            logger.error("估值快照抓取失败（当日 daily_valuation 不会写入）: %s —— f_turnover/f_market_cap_log 将整列 NaN", e)
+            # 2026-10-27 04:00（Codex B）：**采集失败必须可见**
+            # 旧实现 warning 后 return 0 → 调度器认为本步完成 → daily_valuation
+            # 自 10-23 起静默断供、10-26 整日 0 行，f_turnover/f_market_cap_log
+            # （主 seed gain 21.83%）全 NaN 多日无人发现。
+            try:
+                store.execute("CREATE TABLE IF NOT EXISTS meta("
+                         "key TEXT PRIMARY KEY, value TEXT)")
+                store.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                    (f"valuation_snapshot_fail:{today}",
+                     f"{tz_now().isoformat()}|{type(e).__name__}:{str(e)[:180]}"))
+            except Exception:  # noqa: BLE001
+                pass
             return 0
     if snapshot is None or snapshot.empty:
+        logger.error("估值快照为空（当日 daily_valuation 不会写入）")
+        try:
+            store.execute("CREATE TABLE IF NOT EXISTS meta("
+                     "key TEXT PRIMARY KEY, value TEXT)")
+            store.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (f"valuation_snapshot_fail:{today}",
+                 f"{tz_now().isoformat()}|empty_snapshot"))
+        except Exception:  # noqa: BLE001
+            pass
         return 0
     rows = []
     for _, r in snapshot.iterrows():

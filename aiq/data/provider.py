@@ -64,6 +64,40 @@ def _with_market(symbol: str) -> str:
     return "sh" + symbol
 
 
+
+# ---------------------------------------------------------------------------
+# 2026-10-27 04:00（Codex 指令 B）：**数据源能力契约**
+#
+# 降级源不是等价替代，它缺字段。之前缺字段被静默写成 None，下游无法区分
+# "源没有该字段"与"该行缺失"，导致依赖成交额的特征整段失效而无人知晓。
+# ---------------------------------------------------------------------------
+SOURCE_CAPABILITIES: dict[str, set[str]] = {
+    "baostock_qfq": {"open", "high", "low", "close", "volume", "amount"},
+    "sina_raw": {"open", "high", "low", "close", "volume"},   # **无 amount**
+    "sina": {"open", "high", "low", "close", "volume", "amount"},
+    "em": {"open", "high", "low", "close", "volume", "amount"},
+}
+_CAP_GAP_LOGGED: set[tuple[str, str]] = set()
+
+
+def _note_capability_gap(source: str, field: str) -> None:
+    """降级源缺字段：首次可见告警，之后静默（避免逐行刷日志）。"""
+    key = (str(source), str(field))
+    if key in _CAP_GAP_LOGGED:
+        return
+    _CAP_GAP_LOGGED.add(key)
+    logger.error(
+        "数据源 %s **不提供 %s 字段**（能力契约: %s）—— 依赖该字段的特征本次"
+        "不可用；不要用 close×volume 冒充真实成交额。",
+        source, field, sorted(SOURCE_CAPABILITIES.get(source, set())))
+
+
+def source_has_field(source: str, field: str) -> bool:
+    """该源是否声明提供该字段（未声明的源按"未知=不保证"处理）。"""
+    caps = SOURCE_CAPABILITIES.get(str(source))
+    return bool(caps) and str(field) in caps
+
+
 class TencentProvider:
     """腾讯行情（qt.gtimg.cn）实时 + K线（ifzq.gtimg.cn）。"""
 
@@ -92,6 +126,10 @@ class TencentProvider:
                     return float(parts[i])
                 except (ValueError, IndexError):
                     return None
+            # 2026-10-27 04:00（Codex B）：**降级源可用字段是数据契约**。
+            # sina_raw 不提供成交额；旧实现直接写 amount=None，下游无法区分
+            # "源没有该字段" 与 "该行缺失" → 依赖成交额的特征整段静默失效。
+            # 显式声明缺口并一次性 ERROR；值仍为 None（不用 close×volume 冒充）。
             rows.append({
                 "symbol": _normalize_symbol(parts[2]),
                 "name": parts[1],
@@ -195,6 +233,8 @@ class SinaProvider:
         if not data:
             return pd.DataFrame()
         rows = []
+        # 2026-10-27 04:00（Codex B）：降级源缺字段必须可见（一次），值仍为 None 不用 close×volume 冒充
+        _note_capability_gap("sina_raw", "amount")
         for d in data:
             day = str(d.get("day", ""))[:10]
             if day < start or day > end:
