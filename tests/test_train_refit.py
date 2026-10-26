@@ -502,8 +502,8 @@ def test_deploy_refit_all_produces_two_artifacts(train_store, tmp_path):
     assert ver
 
     rows = train_store.query(
-        "SELECT model_version, train_end_date, metrics_json FROM model_registry "
-        "WHERE profile IS NULL")
+        "SELECT model_version, train_end_date, metrics_json, path "
+        "FROM model_registry WHERE profile IS NULL")
     vers = {r["model_version"] for r in rows}
     assert ver in vers, f"部署产物缺失: {vers}"
     assert f"{ver}_eval" in vers, f"评估产物缺失: {vers}"
@@ -520,6 +520,21 @@ def test_deploy_refit_all_produces_two_artifacts(train_store, tmp_path):
         f"{ev['train_end_date']}")
     assert md.get("metrics_source") == "selection_model_terminal_holdout"
     assert md.get("eval_model_version") == f"{ver}_eval"
+
+    # 2026-10-26 加强（Codex 模型评估 P0-4）：**两个产物必须是独立文件**。
+    # 旧实现两个产物共用 lgb_{version}.joblib，部署重训会覆盖评估文件，
+    # 两条注册记录 path 完全相同（审计在测试库直接观测到 train_end 不同但
+    # path 相同）。只检查元数据的测试发现不了这个缺陷。
+    import hashlib
+    from pathlib import Path as _P
+
+    _dp = str(dep["path"])
+    _ep = str(ev["path"])
+    assert _dp != _ep, f"评估/部署产物路径相同（会互相覆盖）: {_dp}"
+    assert _P(_ep).exists(), f"评估产物文件不存在: {_ep}"
+    assert _P(_dp).exists(), f"部署产物文件不存在: {_dp}"
+    _h = lambda _p: hashlib.sha256(_P(_p).read_bytes()).hexdigest()  # noqa: E731
+    assert _h(_ep) != _h(_dp), "评估与部署产物文件内容相同（未真正分离）"
     # 部署产物的诚实指标必须与评估产物一致（是从它继承的，不是自己算的）
     assert md.get("ic_test") == me.get("ic_test")
 

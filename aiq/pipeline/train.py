@@ -1247,6 +1247,35 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         # 默认关闭（_deploy_all=False）时行为与改造前**逐字节一致**。
         if _deploy_all and refit_full and _best_it >= 1 \
                 and tst is not None and not tst.empty:
+            # 2026-10-26 修复（Codex 模型评估 P0-4，**文件覆盖缺陷**）：
+            # 评估产物与部署产物的文件名都来自 `version`
+            # （lgb_model.train 内部 path=model_dir/lgb_{model_version}.joblib），
+            # 于是下面的部署重训会**覆盖**评估文件，两条注册记录指向同一路径
+            # （审计在测试库直接观察到：..._eval 的 train_end=2025-11-04、
+            # 部署 train_end=2025-12-23，但 path 完全相同）。
+            # 修法：注册评估产物后立刻把它（含 seed 文件）复制到 `_eval` 专属
+            # 文件名，记录改成指向新路径。
+            try:
+                import shutil as _sh
+                from pathlib import Path as _Pth
+                _src = _Pth(str(art.path))
+                if _src.exists():
+                    _stub = f"lgb_{version}_eval"
+                    _dst = _src.with_name(_stub + _src.suffix)
+                    _sh.copy2(_src, _dst)
+                    art.path = str(_dst)
+                    for _sd in sorted(_src.parent.glob(f"lgb_{version}_seed*.joblib")):
+                        _sd2 = _sd.with_name(
+                            _sd.name.replace(f"lgb_{version}_seed", f"{_stub}_seed"))
+                        try:
+                            _sh.copy2(_sd, _sd2)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    logger.info("评估产物已另存为 %s（防被部署产物覆盖）", _dst.name)
+                else:
+                    logger.warning("评估产物文件不存在，无法另存: %s", _src)
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("评估产物另存失败（存在被覆盖风险）: %s", _e)
             _ok_eval = _register(f"{version}_eval", art, regime)
             try:
                 _all_df = (pd.concat([tr, va, tst], ignore_index=True)
