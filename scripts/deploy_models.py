@@ -42,6 +42,15 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--from-host", default="fox-c03")
     ap.add_argument("--remote-root", default="/home/xianghaoyu/aiq-data")
     ap.add_argument("--dry-run", action="store_true")
+    # 2026-10-26（Codex P1-1 后续）：**受控部署**。
+    # 旧实现拉远端 registry 里**所有** active 模型 —— 训练机上跑过的每个实验
+    # （base_bin / prod_all / fixed_base / mom_neutral…）都会被带进生产，
+    # 而时序集成取"最近 3 个"，可能直接混入实验配置产物。
+    # 现在必须显式指定要部署的 model_version（--only），并可一次性退役其余模型。
+    ap.add_argument("--only", default="",
+                    help="只部署这些 model_version（逗号分隔；空=全部，危险）")
+    ap.add_argument("--retire-others", action="store_true",
+                    help="部署后把该轨其余模型标记为 retired（干净切换）")
     a = ap.parse_args(argv[1:])
 
     from aiq.config import load_config
@@ -66,6 +75,17 @@ def main(argv: list[str]) -> int:
                f"print(json.dumps(rows,ensure_ascii=True))\""
                ])
     rows = json.loads(out)
+    _only = [x.strip() for x in str(a.only or "").split(",") if x.strip()]
+    if _only:
+        _before = len(rows)
+        rows = [r for r in rows if r["model_version"] in set(_only)]
+        print(f"--only 指定 {len(_only)} 个，匹配到 {len(rows)}/{_before} 个")
+        _missing = set(_only) - {r["model_version"] for r in rows}
+        if _missing:
+            print(f"⚠ 未在远端 active 清单里找到: {sorted(_missing)}")
+    elif not a.dry_run:
+        print("⚠ 未指定 --only：将部署远端**全部** active 模型（含实验产物）。"
+              "生产升级请务必用 --only + --retire-others。")
     print(f"远端 active 模型 {len(rows)} 个：")
     for r in rows:
         print(f"  {r['profile']:5s} {r['model_version']:34s} {r['trained_at'][:19]}")
@@ -117,7 +137,21 @@ def main(argv: list[str]) -> int:
             f"INSERT OR REPLACE INTO model_registry ({','.join(use)}) VALUES ({ph})",
             tuple(use.values()))
         n += 1
-    print(f"\n注册表写入 {n} 行。下一步：确认 paths.data_version 与训练一致后重启调度器。")
+    print(f"\n注册表写入 {n} 行。")
+    # 2026-10-26：干净切换——把该轨其余 active 模型退役，否则时序集成仍会把
+    # 旧契约的模型选进去（新旧特征定义不同，混用等于给旧模型喂新输入）。
+    if a.retire_others and _only and "status" in cols:
+        _keep = set(_only)
+        _old = [r["model_version"] for r in store.query(
+            "SELECT model_version FROM model_registry WHERE kind='lgb' "
+            "AND profile IS NOT NULL AND regime IS NULL "
+            "AND (status IS NULL OR status!='retired')")]
+        _ret = [v for v in _old if v not in _keep]
+        for _v in _ret:
+            store.execute("UPDATE model_registry SET status='retired' "
+                          "WHERE model_version=?", (_v,))
+        print(f"已退役其余 {len(_ret)} 个模型: {','.join(_ret[:10])}")
+    print("下一步：确认 paths.data_version 与训练一致后重启调度器。")
     return 0
 
 
