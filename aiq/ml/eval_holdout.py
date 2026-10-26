@@ -63,8 +63,12 @@ EPS_STD = 1e-12
 # ---------------------------------------------------------------------------
 
 def _frame(pred: Sequence[float], target: Sequence[float],
-           dates: Sequence) -> pd.DataFrame:
-    """对齐成 (p, y, d) 三列，去 NaN/inf，日期规范化为 YYYY-MM-DD 字符串。"""
+           dates: Sequence, keep_na_target: bool = False) -> pd.DataFrame:
+    """对齐成 (p, y, d) 三列，去 NaN/inf，日期规范化为 YYYY-MM-DD 字符串。
+
+    keep_na_target=True：**保留目标为 NaN 的行**（只丢弃预测/日期缺失）。
+    topk_alpha 必须用这个口径 —— 见其 docstring 的评估前视说明。
+    """
     p = pd.Series(np.asarray(pred, dtype="float64"))
     y = pd.Series(np.asarray(target, dtype="float64"))
     d = pd.Series([str(x)[:10] for x in dates])
@@ -72,7 +76,10 @@ def _frame(pred: Sequence[float], target: Sequence[float],
         raise ValueError("pred/target/dates 长度不一致: %d/%d/%d"
                          % (len(p), len(y), len(d)))
     df = pd.DataFrame({"p": p, "y": y, "d": d})
-    return df.replace([np.inf, -np.inf], np.nan).dropna()
+    df = df.replace([np.inf, -np.inf], np.nan)
+    if keep_na_target:
+        return df.dropna(subset=["p", "d"])
+    return df.dropna()
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float | None:
@@ -222,17 +229,36 @@ def topk_alpha(pred: Sequence[float], target: Sequence[float], dates: Sequence,
 
     返回 summary + `alpha_series`（逐日，供配对显著性检验）。k<=0 时用全部。
     """
-    df = _frame(pred, target, dates)
+    # 2026-10-26 修复（Codex 模型评估 P0-5，**评估前视**）：旧实现先用
+    # `_frame(...).dropna()` 丢掉目标缺失的股票，**再**排序取 Top-K。
+    # 目标缺失既可能因为评估尾部未成熟，也可能因为该股未来停牌/数据缺失——
+    # 后者是"用未来结果事后把当时排第一的股票剔出候选池"，第 2 名因此获得
+    # 当时不存在的补位机会（审计隔离复现：pred [.9,.8,.7]、target [NaN,10%,0%]、
+    # k=1 → 返回 10%）。
+    # 修法：**先按预测排序**（只用当时可见信息），再对入选股票查收益；
+    # 收益未知的记入 n_unresolved，从均值中排除但**不让位**。
+    df = _frame(pred, target, dates, keep_na_target=True)
     rows: list[tuple[str, float, float]] = []   # (date, topk_mean, alpha)
     used = 0
+    n_unresolved = 0
+    n_all_unknown = 0
     for d, g in df.groupby("d", sort=True):
         if len(g) < max(min_n, k if k > 0 else 1):
             continue
         kk = len(g) if k <= 0 else min(k, len(g))
         y = g["y"].to_numpy()
-        order = np.argsort(-g["p"].to_numpy(), kind="stable")
-        top = float(np.mean(y[order[:kk]]))
-        med = float(np.median(y))
+        order = np.argsort(-g["p"].to_numpy(), kind="stable")[:kk]
+        y_sel = y[order]
+        known = ~np.isnan(y_sel)
+        n_unresolved += int((~known).sum())
+        if int(known.sum()) == 0:
+            n_all_unknown += 1
+            continue
+        top = float(y_sel[known].mean())
+        y_all = y[~np.isnan(y)]
+        if len(y_all) == 0:
+            continue
+        med = float(np.median(y_all))
         rows.append((str(d), top, top - med))
         used += 1
     tops = [r[1] for r in rows]
@@ -244,6 +270,9 @@ def topk_alpha(pred: Sequence[float], target: Sequence[float], dates: Sequence,
     se = (a_std / math.sqrt(len(alphas))) if (a_std and len(alphas) > 1) else None
     _a_se_hac = _hac_se(alphas, lag=HAC_LAG)
     return {"k": k, "n_days": used,
+            # 2026-10-26（Codex P0-5）：入选但收益未知的样本数（不让位）
+            "n_unresolved": n_unresolved,
+            "n_days_all_unknown": n_all_unknown,
             "topk_mean_ret": t_mean, "median_ret_mean": m_mean,
             "alpha_mean": a_mean, "alpha_std": a_std,
             "alpha_se": se,
