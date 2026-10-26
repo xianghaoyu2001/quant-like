@@ -525,17 +525,31 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
         # 应为 0.01。这是"量纲算错但仍能训练"的典型（模型只是学了一个
         # 由股价倒数加权的伪强度）。
         # 修法：行业**有效成分净流量之和 ÷ 成交额之和**（都是金额，无量纲）。
-        net_sum = _ind_sum(net)
-        # 2026-10-26（Codex 选股模型专项复核 P0-1 后半）：**无成交额时不换分母**。
-        # 审计明确："无成交额时明确标记该特征不可用，不能在同名列中更换分母"。
-        # 旧兜底用收盘价和代替成交额和，会让同一列在训练（有 amount）与实盘
-        # （无 amount）里代表不同量。现在缺 amount 直接**不产出**该特征。
+        # 2026-10-27 修复（Codex 联合验收 P1-5，**分子分母人口不配对**）：
+        # 旧实现 net 与 amount **各自独立**按行业求和 —— 若某股票只有资金流
+        # 或只有成交额，分子分母的覆盖人口不同。审计隔离样例：行业一只
+        # flow=100/amount=10000 → 0.01；加入第二只 amount=10000 但 flow 缺失的
+        # 同业后变成 0.005（被稀释）。未知资金流**不能当零**；反过来若流量全、
+        # 成交额缺，强度会被放大。当前生产正存在这种覆盖不对称（sina_raw 无 amount）。
+        # 修法：先对**同股票、同日期**做 common-valid mask，再同窗求和，并输出覆盖率。
         if amt is None:
             logger.warning("行业资金流强度：bars 缺 amount 列 → 该特征本次不可用"
                            "（不产出，避免同名不同量）")
+            net_sum = None
             amt_sum = None
         else:
-            amt_sum = _ind_sum(amt)
+            _idx = net.index.union(amt.index)
+            _cols = net.columns.union(amt.columns)
+            _net_a = net.reindex(index=_idx, columns=_cols)
+            _amt_a = amt.reindex(index=_idx, columns=_cols)
+            _common = _net_a.notna() & _amt_a.notna()
+            net_sum = _ind_sum(_net_a.where(_common))
+            amt_sum = _ind_sum(_amt_a.where(_common))
+            _n_c = int(_common.to_numpy().sum())
+            _n_all = int(((_net_a.notna()) | (_amt_a.notna())).to_numpy().sum())
+            logger.info("行业资金流强度：共同有效人口 %d/%d（%.1f%%）——"
+                        "分子分母已用同一批成分", _n_c, _n_all,
+                        100.0 * _n_c / max(_n_all, 1))
         for k in ((5, 20) if amt_sum is not None else ()):
             flow_sum = net_sum.rolling(k, min_periods=max(2, k // 2)).sum()
             amt_win = amt_sum.reindex(flow_sum.index).rolling(
