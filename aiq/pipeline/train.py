@@ -1192,6 +1192,22 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 # （train+valid）和另一个树数，预测函数已经变了。实证：最新主板登记
                 # best_iteration=36 而文件实际 165 棵。继承的指标只代表选择模型。
                 # 现：①显式标注来源；②对回灌文件在 test 上**真实预测一次**得 ic_test_refit。
+                # 2026-10-27 04:00（Codex D2）：标签真实终点 = **实际训练样本**的 max(exit_date)。
+                # 旧实现取 labeled['date'].max()（特征日，且可能含测试段）—— 不是训练标签终点。
+                # 不可得时写 unknown，**不伪造日期**。
+                try:
+                    from aiq.ml.labels import label_exit_dates as _led
+                    _ed = _led(bars_by_symbol, int(h))
+                    _tr_days = set(str(x)[:10] for x in tr['date'].unique())
+                    _mx = None
+                    for _s, _ser in _ed.items():
+                        _hit = _ser.index[_ser.index.isin(pd.to_datetime(sorted(_tr_days)))]
+                        if len(_hit):
+                            _v = str(_ser.loc[_hit].max())
+                            _mx = _v if _mx is None else max(_mx, _v)
+                    _label_terminal = _mx or 'unknown'
+                except Exception:  # noqa: BLE001
+                    _label_terminal = 'unknown'
                 art.metrics = {**art_sel.metrics,
                                "refit": True,
                                "refit_n_estimators": best_it,
@@ -1207,11 +1223,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "selection_icir_test": art_sel.metrics.get("icir_test"),
                                "selection_n_estimators": terminal_it,
                                "deployed_n_estimators": best_it,
+                               "label_terminal_date": _label_terminal,
+                               "label_terminal_source": "max(exit_date) over training samples",
                                # 2026-10-27（Codex 联合验收）：`label_terminal_date`
                                # 此前**复用了 train_end_date**（特征日期），而标签
                                # 还向前覆盖约 h 个交易日。两者语义不同，分开记录。
-                               "label_terminal_date": (lambda: (str(labeled["date"].max()) if "labeled" in dir() else str(full_df["date"].max())))(),
-                               "label_terminal_inferred": not ("labeled" in dir()),
                                # 生产模式把 test 并入训练 → 部署文件无独立 OOS
                                "trained_on_test": bool(_use_test),
                                "deploy_has_independent_oos": (not _use_test)}

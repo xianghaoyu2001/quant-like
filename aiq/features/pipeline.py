@@ -784,15 +784,43 @@ def _add_valuation(df: pd.DataFrame,
         if _suff in out.columns:
             out[_c] = out[_suff]
             out = out.drop(columns=[_suff])
-    # P（2026-08-13 ffill 修复）：akshare 百度接口的 pe/pb 是半月频（15 天间隔），
-    # 直接 merge 到日频特征表覆盖率仅 ~10%，会被 dropna_cols 的 50% 阈值剔除。
-    # 估值在下一次更新前保持有效——按 symbol 分组、日期排序后前向填充（ffill），
-    # as-of 安全（只用 <= 当日已公布的估值），覆盖率提升到接近日频。
-    # market_cap/turnover 本身是日频（新浪接口），无需 ffill。
-    out = out.sort_values(["symbol", "date"])
-    for _c in _VALUATION_FFILL_COLS:
-        if _c in out.columns:
-            out[_c] = out.groupby("symbol")[_c].ffill()
+    # 2026-10-27 04:00 修复（Codex 指令 C1：**估值 as-of 种子丢失**）：
+    # 旧实现是 exact merge（on date）后 `groupby("symbol").ffill()` ——
+    # 若估值在特征窗口**之前**有值（例如 10-10 PE=12/PB=1.2），而特征帧只留
+    # 10-20 / 10-26，merge 当天全 NaN，ffill 在窗口内**找不到种子** → 丢失。
+    # 现在改为 **backward as-of 对齐**（pd.merge_asof direction="backward"）：
+    #   * 自然带入窗口前最近一条估值（种子）
+    #   * 只用 <= 当日的记录 → **未来值不可见**（无前视）
+    #   * 每个字段各自 as-of（pe 与 pb 的缺失互不牵连）
+    # market_cap/turnover 是日频，仍走 exact merge（不做 as-of 携带）。
+    out = out.sort_values(["symbol", "date"], kind="mergesort")
+    _ff = [c for c in _VALUATION_FFILL_COLS if c in out.columns
+           and c in val.columns]
+    if _ff:
+        _r = val[["symbol", "date"] + _ff].copy().dropna(subset=_ff, how="all")
+        if not _r.empty:
+            _r["date"] = pd.to_datetime(_r["date"])
+            _l = out[["symbol", "date"]].copy()
+            _l["date"] = pd.to_datetime(_l["date"])
+            _l["_ord"] = np.arange(len(_l))
+            _l = _l.sort_values(["date", "symbol"], kind="mergesort")
+            _r = _r.sort_values(["date", "symbol"], kind="mergesort")
+            try:
+                _m = pd.merge_asof(_l, _r, on="date", by="symbol",
+                                   direction="backward")
+                _m = _m.sort_values("_ord")
+                for _c in _ff:
+                    if _c not in _m.columns:
+                        continue
+                    _asof = pd.to_numeric(_m[_c], errors="coerce") \
+                        .to_numpy(dtype="float64")
+                    _cur = pd.to_numeric(out[_c], errors="coerce") \
+                        .to_numpy(dtype="float64")
+                    out[_c] = np.where(np.isnan(_cur), _asof, _cur)
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("估值 as-of 对齐失败（退回逐 symbol ffill）: %s", _e)
+                for _c in _ff:
+                    out[_c] = out.groupby("symbol")[_c].ffill()
     return out
 
 

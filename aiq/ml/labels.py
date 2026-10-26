@@ -189,6 +189,35 @@ def binary_median_label(
     return labels, thresh, meta
 
 
+def label_exit_dates(bars_by_symbol: dict[str, pd.DataFrame], h: int
+                     ) -> dict[str, pd.Series]:
+    """每个 symbol：决策日 → **真实出场日**（T+1+h 的交易日收盘）。
+
+    2026-10-27 04:00（Codex 指令 D2）：`label_terminal_date` 之前取
+    `labeled["date"].max()`，那还是**特征日**（甚至包含测试段）。标签是前向
+    h 日收益，其真实终点是**每样本的 exit_date**；metadata 必须按
+    **实际训练样本**的 max(exit_date) 计算。
+
+    口径与 `forward_returns` 完全一致：决策日 p → T+1 开盘入场 → T+1+h 收盘出场。
+    返回 {symbol: Series(index=决策日, values=出场日)}。
+    """
+    out: dict[str, pd.Series] = {}
+    for sym, b in bars_by_symbol.items():
+        if b is None or b.empty:
+            continue
+        bb = b.sort_values("trade_date")
+        dates = pd.to_datetime(bb["trade_date"]).values
+        n = len(dates)
+        if n <= h + 1:
+            continue
+        # 决策日 0..n-h-2 的出场日 = dates[p+1+h]
+        dec_idx = dates[: n - h - 1]
+        exit_idx = dates[1 + h:]
+        out[str(sym)] = pd.Series(
+            pd.to_datetime(exit_idx).strftime("%Y-%m-%d"), index=dec_idx)
+    return out
+
+
 def make_labels(features: pd.DataFrame, bars_by_symbol: dict[str, pd.DataFrame],
                 h: int, threshold: float, cost_rate: float = 0.0,
                 max_abs_ret: float | None = None) -> pd.DataFrame:
