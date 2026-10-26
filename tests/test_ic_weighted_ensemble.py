@@ -28,6 +28,10 @@ def _compat_metrics_json() -> str:
     return _j.dumps({"ic_valid": 0.05, "degenerate": False,
                      "data_version": "v1", "label_h": 20,
                      "label_mode": "forward",
+                     # 2026-10-27（Codex P1-6）：目标语义已入兼容检查，
+                     # fixture 必须与 ctx.cfg 的默认一致
+                     "fit_labels": "continuous",
+                     "label_industry_neutral": False,
                      "feature_contract_version": _cv})
 
 

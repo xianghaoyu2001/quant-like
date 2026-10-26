@@ -1207,6 +1207,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "selection_icir_test": art_sel.metrics.get("icir_test"),
                                "selection_n_estimators": terminal_it,
                                "deployed_n_estimators": best_it,
+                               # 2026-10-27（Codex 联合验收）：`label_terminal_date`
+                               # 此前**复用了 train_end_date**（特征日期），而标签
+                               # 还向前覆盖约 h 个交易日。两者语义不同，分开记录。
+                               "label_terminal_date": _label_terminal,
                                # 生产模式把 test 并入训练 → 部署文件无独立 OOS
                                "trained_on_test": bool(_use_test),
                                "deploy_has_independent_oos": (not _use_test)}

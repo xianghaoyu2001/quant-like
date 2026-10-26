@@ -68,6 +68,27 @@ def model_compat(metrics: dict, cfg: dict, cur_dv: str,
             bad.append("缺 label_mode")
     elif str(lm) != want_lm:
         bad.append(f"lm={lm}≠{want_lm}")
+    # 2026-10-27（Codex 联合验收 P1-6，**目标语义未入兼容检查**）：
+    # 旧检查只看 data_version / label_h / label_mode / 契约版本。
+    # 但 `fit_labels`（binary_median vs continuous）与 `label_industry_neutral`
+    # 决定**模型在拟合什么**——把连续回归模型接进二值选股链，或把行业中性
+    # 标签订的模型混进未中性实验，都会让分数含义与阈值失真。
+    _fit_lab = metrics.get("fit_labels")
+    _want_fit = str(ml_cfg.get("fit_labels", "continuous") or "continuous")
+    if _fit_lab is None:
+        if not legacy:
+            bad.append("缺 fit_labels")
+    elif str(_fit_lab) != _want_fit:
+        bad.append(f"fit={_fit_lab}≠{_want_fit}")
+    _ind_n = metrics.get("label_industry_neutral")
+    if _ind_n is None:
+        if not legacy:
+            bad.append("缺 label_industry_neutral")
+    else:
+        _want_ind = bool(ml_cfg.get("label_industry_neutral", False))
+        if bool(_ind_n) != _want_ind:
+            bad.append(f"ind_neutral={_ind_n}≠{_want_ind}")
+
     cv = metrics.get("feature_contract_version")
     if want_cv:
         if cv is None:

@@ -41,6 +41,8 @@ def _cv() -> str:
 def _metrics(dv: str = "v1", **over) -> str:
     m = {"ic_valid": 0.05, "degenerate": False,
          "data_version": dv, "label_h": 20, "label_mode": "forward",
+         # 2026-10-27（Codex P1-6）：目标语义已入兼容检查
+         "fit_labels": "continuous", "label_industry_neutral": False,
          "feature_contract_version": _cv()}
     m.update(over)
     return json.dumps(m)
