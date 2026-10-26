@@ -28,6 +28,19 @@ _INDUSTRY_NEUTRAL_COLS = ["f_pe", "f_pb", "f_roe", "f_net_profit_yoy",
                           "f_ret_20", "f_ret_60"]
 
 
+# 特征契约版本（2026-10-26，Codex 选股专项复核 P1-3）。
+#
+# 任何**改变同一列含义**的改动（公式、缺失语义、填充/缩放顺序、单位）都必须
+# 提升这个版本号。模型 artifact 会持久化训练时的版本；推理时比对：
+#   - 不一致 → 该模型不应在新契约下使用（旧模型吃旧语义）
+#
+# 为什么需要：2026-10-26 修复了 7 个公式 + 事件填充顺序 + 稀疏列缩放器，
+# 而在役主板模型是用**旧定义**训练的。实测这些列占其总 gain 5.86%
+# （f_volprice_corr_10 1.69%、f_ind_rsi14 1.67%、f_ind_flow_20 1.21%、
+# f_downside_vol 0.97%…）—— 直接用新特征喂旧模型会改变分裂条件语义。
+FEATURE_CONTRACT_VERSION = "2026-10-26"
+
+
 def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 

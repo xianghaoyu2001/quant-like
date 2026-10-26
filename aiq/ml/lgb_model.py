@@ -112,6 +112,15 @@ class ModelArtifact:
     metrics: dict | None = None
 
 
+def _contract_ver() -> str:
+    """当前特征契约版本（延迟导入，避免环依赖）。"""
+    try:
+        from aiq.features.pipeline import FEATURE_CONTRACT_VERSION
+        return str(FEATURE_CONTRACT_VERSION)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _sanitize_scaler(scaler, cols: list[str]) -> list[str]:
     """把缩放器里**无效**（非有限或零方差）的列置为 identity。
 
@@ -900,6 +909,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             joblib.dump({"model": model, "cols": cols, "scaler": scaler,
                          "scaler_cols": scaler_cols,
                          "fillers": fillers,
+    # 2026-10-26（Codex P1-3）：持久化训练时的特征契约版本。推理侧比对，
+    # 不一致的旧模型不应在新公式下使用（会改变树分裂条件的语义）。
+    "feature_contract_version": _contract_ver(),
                          "feature_version": train_df.attrs.get("feature_version", ""),
                          "seed": si, "calibrator": calibrator if si == 0 else None,
                          "n_seeds": n_seeds,
@@ -1026,6 +1038,20 @@ def predict(model_path: str | Path, features: pd.DataFrame) -> pd.Series:
     """
     model_path = str(model_path)
     rt = _load_runtime(model_path)
+    # 2026-10-26 修复（Codex 选股专项复核 P1-3，**新预处理缺版本判断**）：
+    # 事件填充顺序、多个公式都在 2026-10-26 改过，而在役模型是用旧定义训练的
+    # （实测这些列占其总 gain 5.86%）。直接把新特征喂旧模型会改变树分裂条件的
+    # 语义，且这种偏移不会报错。这里显式比对 artifact 里持久化的契约版本。
+    _art_cv = rt.get("feature_contract_version")
+    _cur_cv = _contract_ver()
+    if _art_cv is None:
+        logger.warning("模型 %s 未记录特征契约版本（旧 artifact）——"
+                       "若近期改过特征公式/填充顺序，其输入语义已不可确认；"
+                       "当前契约=%s", Path(model_path).name, _cur_cv)
+    elif _cur_cv and str(_art_cv) != str(_cur_cv):
+        logger.error("特征契约版本不一致：模型=%s 当前=%s —— 该模型用旧特征"
+                     "定义训练，新公式改变了输入语义；应重训或回退旧契约",
+                     _art_cv, _cur_cv)
     # P（2026-08-13 架构重写修复 P0）：predict 曾直接引用 cols/scaler/fillers/model
     # 四个名字，但从未定义（它们只在 _load_runtime 返回的 rt 字典里）——每次推理
     # 都抛 NameError，ML 全链路在服务端即死（训练可跑、周期/回测/回放/评估全挂）。
