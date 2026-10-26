@@ -897,7 +897,16 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     #   用 `--set ml.seed=43` 重训的 fixed_s43 也完全一致）。
     # 这使得"多次重跑凑三版本集成"无效 —— 三个成员是同一个模型。
     # 修法：把 `ml.seed` 注入 lgb_params（已显式给出 seed 时以 lgb_params 为准）。
-    params.setdefault("seed", int((cfg.get("ml") or {}).get("seed", 42)))
+    # 2026-10-27 修复（Codex 联合验收 P1-4）：上一版用 `setdefault`，但生产
+    # 配置里 `ml.lgb_params.seed=42` **已存在** → 顶层 `ml.seed` 永远不生效
+    # （`--set ml.seed=43` 实测最终仍是 42，训练空跑）。
+    # 新语义：**显式设置的顶层 ml.seed 覆盖 lgb_params.seed**；未设置则用
+    # lgb_params.seed（再退 42）。这样"换 seed 产生新成员"的意图才成立。
+    _top_seed = (cfg.get("ml") or {}).get("seed")
+    if _top_seed is not None:
+        params["seed"] = int(_top_seed)
+    else:
+        params.setdefault("seed", 42)
     # P1 Optuna 调参（可选，ml.tune.enabled=true 时训练前搜索最优参数）
     tune_cfg = cfg["ml"].get("tune", {}) or {}
     if tune_cfg.get("enabled", False):

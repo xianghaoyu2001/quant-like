@@ -158,44 +158,79 @@ class MlStage(Stage):
         # 去要子模型，会一路回退到 `profile IS NULL` 的**旧并集** bull/bear 模型
         # ——在 bull/bear 日（合计约 19%）双轨拆分被静默架空。
         # 因此开关关闭时必须直接取全量模型，不再走 regime 查找。
+        # =====================================================================
+        # 2026-10-27 修复（Codex 联合验收 P0-1：**模型入口检查有三个绕过路径**）
+        # 审计实测真实 MlStage 路由：
+        #   ① `_legacy` 在第 177 行使用、第 298 行才赋值 → UnboundLocalError 被
+        #      `except` 吞成 warning → 回退检查实际未执行 → 仍预测最新 v2；
+        #   ② bull/bear 子模型分支**完全跳过**兼容检查；
+        #   ③ 显式 `ml.ensemble` 列表只查 path，不调 model_compat。
+        # 现在：**共享状态与检查器前置到所有分支之前**，全部入口先解析成候选
+        # 记录再过滤。异常不再保留不合格模型（fail-closed）。
+        _ml_cfg0 = (ctx.cfg.get("ml") or {})
+        _cur_dv0 = registry.current_data_version()
+        _legacy = set(_ml_cfg0.get("legacy_compat_models") or [])
+        _strict0 = bool(_ml_cfg0.get("strict_feature_contract", False))
+
+        def _compat_row(_row) -> tuple[bool, list[str]]:
+            """对一条注册表记录做口径检查（唯一入口，供所有分支复用）。"""
+            import json as _jj
+            try:
+                _m0 = _jj.loads(_row.get("metrics_json") or "{}")
+            except Exception:  # noqa: BLE001
+                _m0 = {}
+            _v0 = str(_row.get("model_version") or "")
+            return model_compat(_m0, ctx.cfg, _cur_dv0,
+                                allow_legacy={_v0} if _v0 in _legacy else set())
+
+        def _screen_latest(_row, _where: str, _regime_key=None):
+            """兼容才返回；不兼容则**回退到较旧的合格模型**，全部不兼容则拒绝。
+
+            2026-10-27（Codex 联合验收 P0-1 的验收要求）：
+            "验证'最新不合格但存在较旧合格模型'能**选择合格模型**或明确拒绝"。
+            这里实现为**优先选合格模型**：最新的不合格 → 继续向后扫描。
+            """
+            if _row is not None:
+                _ok, _why = _compat_row(_row)
+                if _ok:
+                    return _row
+                logger.error("%s：模型 %s 口径不兼容（%s）→ 继续查找较旧合格模型",
+                             _where, _row.get("model_version"), ",".join(_why))
+            # 回退扫描：同 regime 的 active 模型按训练时间倒序，取第一个兼容的
+            try:
+                _cands = ctx.store.query(
+                    "SELECT model_version, path, trained_at, train_end_date, "
+                    "metrics_json, profile, regime FROM model_registry "
+                    "WHERE kind='lgb' AND (status IS NULL OR status!='retired') "
+                    "AND regime IS ? ORDER BY trained_at DESC LIMIT 12",
+                    (_regime_key,))
+            except Exception as _e3:  # noqa: BLE001
+                logger.warning("%s：回退扫描失败 %s", _where, _e3)
+                return None
+            for _c in _cands:
+                _ok2, _why2 = _compat_row(_c)
+                if _ok2:
+                    logger.warning(
+                        "%s：最新模型不合格，**回退到较旧的合格模型 %s**",
+                        _where, _c.get("model_version"))
+                    return dict(_c)
+                logger.error("  候选 %s 也不兼容（%s）",
+                             _c.get("model_version"), ",".join(_why2))
+            logger.error("%s：**无任何口径兼容的模型** → 拒绝预测", _where)
+            return None
+
         _use_regime_models = bool(ctx.cfg.get("ml", {}).get("regime_models", False))
         if (not _use_regime_models) or _regime == "neutral":
-            latest = latest_model_for(ctx.store, None, ctx_profile(ctx))   # 全量单模型（regime IS NULL）
-            # 2026-10-27 修复（Codex 验收 §二.1 的**第二处**：成员不足后的
-            # 单模型回退可绕过检查）。审计隔离复现：v1 环境下过滤只留下一个 v1
-            # 成员，数量不足 2 个后回退到"最新模型"，最终用了 v2。
-            # 现在：回退**也只能选通过共用检查的模型**；不兼容时——
-            #   ml.strict_feature_contract=true → 拒绝该模型（无预测→无候选）
-            #   否则 → ERROR 日志后继续（迁移期，不中断交易）
-            if latest is not None:
-                try:
-                    import json as _json2
-                    _lm_m = _json2.loads(latest.get("metrics_json") or "{}")
-                    _lm_ver = str(latest.get("model_version") or "")
-                    _lm_ok, _lm_why = model_compat(
-                        _lm_m, ctx.cfg, registry.current_data_version(),
-                        allow_legacy={_lm_ver} if _lm_ver in _legacy else set())
-                    if not _lm_ok:
-                        _strict2 = bool((ctx.cfg.get("ml") or {}).get(
-                            "strict_feature_contract", False))
-                        if _strict2:
-                            logger.error(
-                                "单模型回退的成员口径不兼容（%s），strict 模式"
-                                "下拒绝使用：%s", ",".join(_lm_why), _lm_ver)
-                            latest = None
-                        else:
-                            logger.error(
-                                "单模型回退的成员口径不兼容（%s）：%s —— "
-                                "迁移期继续使用，但该模型输入语义未验证",
-                                ",".join(_lm_why), _lm_ver)
-                except Exception as _e2:  # noqa: BLE001
-                    logger.warning("单模型回退口径核验失败: %s", _e2)
+            latest = latest_model_for(ctx.store, None, ctx_profile(ctx))
+            latest = _screen_latest(latest, "全量单模型", None)
         else:
             latest = latest_model_for(ctx.store, _regime, ctx_profile(ctx))
             if latest is None or latest.get("profile") != ctx_profile(ctx):
                 # 回退：无该轨该 regime 的子模型 → 取本轨全量模型
                 # （绝不允许静默拿起并集模型：profile 不匹配即视为没找到）
                 latest = latest_model_for(ctx.store, None, ctx_profile(ctx))
+            # 2026-10-27（P0-1 ②）：bull/bear 子模型及其回退**同样**必须过检查
+            latest = _screen_latest(latest, "regime 子模型/回退", _regime)
         model_path = None
         if latest:
             model_path = registry.resolve_model_path(latest["path"],
@@ -214,6 +249,31 @@ class MlStage(Stage):
         # 也可列出）。回放/walk-forward 保持单模型演进语义，仅实盘周期用。
         from pathlib import Path as _Path
         ens = [str(v) for v in (ctx.cfg.get("ml", {}).get("ensemble") or []) if v]
+        # 2026-10-27（P0-1 ③）：显式 ensemble 此前**只查 path**，不调 model_compat
+        # —— 审计实测可以把指定的 v2 不合格模型直接送进 predict_ensemble。
+        if ens:
+            _kept_ens: list[str] = []
+            _rej_ens: list[str] = []
+            for _v in ens:
+                _row_e = ctx.store.query_one(
+                    "SELECT model_version, metrics_json FROM model_registry "
+                    "WHERE model_version=? AND kind='lgb'", (_v,))
+                if _row_e is None:
+                    _rej_ens.append(f"{_v}(不在注册表)")
+                    continue
+                _ok_e, _why_e = _compat_row(_row_e)
+                if not _ok_e:
+                    _rej_ens.append(f"{_v}({','.join(_why_e)})")
+                    continue
+                _kept_ens.append(_v)
+            if _rej_ens:
+                logger.error("显式 ensemble 排除不兼容成员: %s",
+                             ",".join(_rej_ens))
+                if _strict0:
+                    raise CycleFatal(
+                        f"显式 ensemble 含不兼容成员（strict 模式拒绝预测）："
+                        f"{_rej_ens}")
+            ens = _kept_ens
         # P（2026-10-23 多周期标签集成）：`ml.horizons` 长度 >1 时，把该轨该组
         # 各周期的模型分数做横截面 rank 平均（复用 predict_ensemble，与 A/B 评估
         # 同一套核）。成员不齐/文件缺失 → `horizon_model_paths` 返回 [] →
@@ -295,7 +355,9 @@ class MlStage(Stage):
             # 2026-10-27（Codex 验收 §二.1）：所有入口共用同一套检查，
             # 且**缺字段不再自动放行**；旧模型需在 ml.legacy_compat_models
             # 迁移清单里显式授权。
-            _legacy = set(_ml_cfg.get("legacy_compat_models") or [])
+            # 2026-10-27：`_legacy` 已在函数开头统一解析（P0-1 ①：
+            # 原先在此处赋值，而上面的分支先使用它 → UnboundLocalError → 检查失效）
+            _legacy = _legacy
             _auto: list[str] = []
             _rejected: list[str] = []
             for _r in _rows:
