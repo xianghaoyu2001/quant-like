@@ -1,7 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import copy_metadata
+
+# 2026-10-26 实测 BUG：面板报 `No module named
+# 'streamlit.runtime.scriptrunner.magic_funcs'`。
+# 原因：streamlit 在**运行时动态导入** magic_funcs（以及其它 scriptrunner 子模块），
+# PyInstaller 的静态分析看不见 → 打包漏掉 → app.py 一执行就 ImportError。
+# 修法：用 collect_submodules('streamlit') 把所有子模块收进来（体积略增，可靠性优先）。
+_streamlit_submodules = collect_submodules('streamlit')
 
 # P1-1：lightgbm 的 lib_lightgbm.dll 不会因 hiddenimports 自动收进来，
 # 必须显式 collect_dynamic_libs，否则面板里任何模型推理都 ImportError。
@@ -19,7 +27,16 @@ a = Analysis(
     pathex=[],
     binaries=_binaries,
     datas=datas,
-    hiddenimports=['pymysql', 'pyarrow', 'requests', 'yaml', 'psutil', 'lightgbm'],
+    # 2026-10-26 实测 BUG：面板运行时报 `No module named 'pydantic'`（"schema 默认
+    # 定义失败，回退 yaml 校验"）。根因：spec 里 `aiq` 是作为 **数据目录** 打包的
+    # （datas=[('.../aiq','aiq')]），PyInstaller **从不分析 aiq/*.py 的 import**，
+    # 因此 aiq 的第三方依赖全都没被收集。
+    # 用 AST 扫描 dashboard/app.py 的依赖树（21 个 aiq 模块）得到的真实需求：
+    #   pydantic(配置校验) / akshare, baostock(数据抓取) / qrcode(微信登录)
+    # 不涉及 RL 重依赖（torch/ray/optuna/xgboost/stable_baselines3/gymnasium 均未触及）。
+    hiddenimports=(['pymysql', 'pyarrow', 'requests', 'yaml', 'psutil', 'lightgbm',
+                    'pydantic', 'pydantic_core', 'akshare', 'baostock', 'qrcode']
+                   + _streamlit_submodules),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
