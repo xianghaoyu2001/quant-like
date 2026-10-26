@@ -63,11 +63,25 @@ def main(argv: list[str]) -> int:
     store = SqliteStore(data / cfg["paths"]["db_file"])
 
     # 1) 取远端注册表里两轨最新的 active 模型
-    sql = ("SELECT model_version, kind, path, trained_at, params_json, metrics_json, "
-           "train_end_date, regime, profile, status FROM model_registry "
-           "WHERE kind='lgb' AND profile IS NOT NULL AND regime IS NULL "
-           "AND (status IS NULL OR status!='retired') "
-           "ORDER BY trained_at DESC")
+    # 2026-10-27 修复（**部署事故根因**）：原先只查 active 模型。而 train.py 在
+    # 注册新模型时会**自动退役更早的模型** —— 按 version 指定要部署的
+    # `fixed_base` 时它已被后续训练退役 → 查询匹配 0 个，而 --retire-others
+    # 仍执行，把本地生产注册表**全部模型**标记成 retired（无可用模型）。
+    # 现在：指定 --only 时**按版本精确查**（不限 status）—— 部署本身就是重新激活。
+    _only_pre = [x.strip() for x in str(a.only or "").split(",") if x.strip()]
+    if _only_pre:
+        _in = ",".join("'" + v.replace("'", "") + "'" for v in _only_pre)
+        sql = ("SELECT model_version, kind, path, trained_at, params_json, metrics_json, "
+               "train_end_date, regime, profile, status FROM model_registry "
+               "WHERE kind='lgb' AND profile IS NOT NULL AND regime IS NULL "
+               f"AND model_version IN ({_in}) "
+               "ORDER BY trained_at DESC")
+    else:
+        sql = ("SELECT model_version, kind, path, trained_at, params_json, metrics_json, "
+               "train_end_date, regime, profile, status FROM model_registry "
+               "WHERE kind='lgb' AND profile IS NOT NULL AND regime IS NULL "
+               "AND (status IS NULL OR status!='retired') "
+               "ORDER BY trained_at DESC")
     out = run([SSH, "-o", "BatchMode=yes", a.from_host,
                f"python3 -c \"import sqlite3,json;c=sqlite3.connect('{a.remote_root}/aiq.db');"
                f"c.row_factory=sqlite3.Row;"
@@ -132,6 +146,11 @@ def main(argv: list[str]) -> int:
     n = 0
     for r in rows:
         use = {k: v for k, v in r.items() if k in cols}
+        # 2026-10-27 修复（**部署事故之二**）：--only 现在按版本查（不限 status），
+        # 会把远端的 status='retired' 一起复制过来 → 部署后仍退役 → 生产无可用
+        # 模型。部署动作本身就是"重新激活"。
+        if _only_pre and "status" in use:
+            use["status"] = "active"
         ph = ",".join("?" * len(use))
         store.execute(
             f"INSERT OR REPLACE INTO model_registry ({','.join(use)}) VALUES ({ph})",
@@ -140,6 +159,13 @@ def main(argv: list[str]) -> int:
     print(f"\n注册表写入 {n} 行。")
     # 2026-10-26：干净切换——把该轨其余 active 模型退役，否则时序集成仍会把
     # 旧契约的模型选进去（新旧特征定义不同，混用等于给旧模型喂新输入）。
+    # 2026-10-27 修复（**生产事故**）：原实现在 rows 为空时仍执行退役，
+    # 把本地生产注册表的**全部模型**标记成 retired → 无可用模型 → 系统无法选股。
+    # fail-closed：没有成功部署任何模型 → 拒绝退役。
+    if a.retire_others and n == 0:
+        print("✗ 没有成功部署任何模型 → **拒绝执行 --retire-others**"
+              "（否则会让生产失去全部模型）")
+        return 2
     if a.retire_others and _only and "status" in cols:
         _keep = set(_only)
         _old = [r["model_version"] for r in store.query(

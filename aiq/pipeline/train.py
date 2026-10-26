@@ -889,6 +889,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
 
     import json as _json
     params = dict(cfg["ml"]["lgb_params"])
+    # 2026-10-27 修复（**第 5 个 no-op**）：`cfg["ml"]["seed"]` 此前**从未被使用**
+    # —— lgb_model.train 里 `base_seed = params.pop("seed", 42)`，而 params 只来自
+    # `lgb_params`，于是所有训练固定 seed=42。
+    # 后果：同一份数据 + 同一份配置的多次训练**完全确定性**
+    # （实测 fixed_base/fixed_b/fixed_c 的 ic/icir/auc/best_iter 全等，
+    #   用 `--set ml.seed=43` 重训的 fixed_s43 也完全一致）。
+    # 这使得"多次重跑凑三版本集成"无效 —— 三个成员是同一个模型。
+    # 修法：把 `ml.seed` 注入 lgb_params（已显式给出 seed 时以 lgb_params 为准）。
+    params.setdefault("seed", int((cfg.get("ml") or {}).get("seed", 42)))
     # P1 Optuna 调参（可选，ml.tune.enabled=true 时训练前搜索最优参数）
     tune_cfg = cfg["ml"].get("tune", {}) or {}
     if tune_cfg.get("enabled", False):

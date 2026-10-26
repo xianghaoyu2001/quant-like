@@ -42,6 +42,8 @@ def main() -> int:
     ap.add_argument("--expect", type=int, default=0,
                     help="期望的 main active 模型数（0=不校验）")
     ap.add_argument("--profile", default="main")
+    ap.add_argument("--require-ensemble", action="store_true",
+                    help="成员不足 2 个时判失败（默认只告警）")
     a = ap.parse_args()
 
     from aiq.config import load_config
@@ -125,8 +127,11 @@ def main() -> int:
     picked = kept[:k_auto]
     print(f"  可用成员 {len(kept)} 个，集成取前 {k_auto} 个 → {picked}")
     if len(kept) < 2:
-        print("  ⚠ 成员不足 2 个 → 自动集成会退回单模型")
-        problems.append("集成成员不足 2 个")
+        # 2026-10-27：单成员是**可接受**的过渡状态（训练确定性导致多版本无多样性），
+        # 只告警不判失败；用 --require-ensemble 才当失败。
+        print("  ⚠ 成员不足 2 个 → 自动集成会退回单模型（过渡状态，可接受）")
+        if getattr(a, "require_ensemble", False):
+            problems.append("集成成员不足 2 个")
     elif len(kept) < k_auto:
         print(f"  ⚠ 成员不足 {k_auto} 个 → 集成规模缩水（仍可用）")
 

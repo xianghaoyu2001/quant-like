@@ -149,9 +149,41 @@ def main() -> int:
             print(f"  ✓ {t.name}: {old!r} → {_cv!r}  sha={_sha(t)}")
             n_ok += 1
 
+    # 2026-10-27 修复（**部署事故之三**）：打戳只改了 artifact，但
+    #   - verify_deployment 读的是 registry.metrics_json
+    #   - **model_compat 也读 registry.metrics_json**
+    # 于是 artifact 有版本、注册表没有 → 兼容检查仍判"缺 feature_contract_version"
+    # → 模型会被拒绝。必须把版本同步写回注册表。
+    if not a.dry_run:
+        import json as _j
+        _upd = 0
+        for ver in vers:
+            row = store.query_one(
+                "SELECT metrics_json FROM model_registry WHERE model_version=?",
+                (ver,))
+            if not row:
+                continue
+            try:
+                _m = _j.loads(row["metrics_json"] or "{}")
+            except Exception:  # noqa: BLE001
+                _m = {}
+            if str(_m.get("feature_contract_version")) == str(_cv):
+                continue
+            _m["feature_contract_version"] = _cv
+            _m["feature_contract_evidence"] = {
+                "basis": "stamped by stamp_contract_version.py",
+                "contract_since": a.since or "",
+            }
+            store.execute(
+                "UPDATE model_registry SET metrics_json=? WHERE model_version=?",
+                (_j.dumps(_m, ensure_ascii=False), ver))
+            _upd += 1
+        print(f"注册表 metrics_json 同步更新 {_upd} 行")
+
     print(f"\n已打戳 {n_ok} / 已是最新 {n_skip} / 失败 {n_fail}")
     return 0 if n_fail == 0 else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
