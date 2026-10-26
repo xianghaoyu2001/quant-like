@@ -69,6 +69,19 @@ for T in star main; do
     #     **净 top-K alpha 会反向**，所以必须补一个"回到默认值"的对照：
     #     若 no_reg 的 IC 更低但 alpha 更高，说明正则化在削弱真正有用的行业信息。
     add "$T" no_reg       8 "--set ml.lgb_params.cat_smooth=10 --set ml.lgb_params.max_cat_threshold=32 --set ml.lgb_params.min_data_per_group=100"
+
+    # ===== 2026-10-26 追加：动量/风格暴露三变体 =====
+    # 动机（当日重大发现）：模型与近 60 日涨跌相关 -0.434（学反转），而 2026-08
+    # 之后市场切换到强势股抱团 -> 模型系统性做空动量。34 个交易日统计：涨停股的
+    # 模型分位中位数仅 29.7%（无关应为 50%），38.4% 落在最低 20% 档（p=0.0000）。
+    # 时间趋势在恶化（7月底 62~69% -> 10月 11~30%）。
+    #
+    # V11 no_mom：移除长效动量/趋势位置特征，保留短期反转（f_ret_1/5/20）。
+    add "$T" no_mom      8 "--set ml.drop_features_extra=[f_ret_60,f_ret_120,f_momentum_20_60,f_mom_20_5,f_dist_low_250,f_dist_high_250,f_mom_accel,f_mom_stability]"
+    # V12 mom_neutral：标签对 f_ret_60 做逐日截面 OLS 残差化（新增配置 residual_neutral_cols）
+    add "$T" mom_neutral  8 "--set ml.residual_neutral_cols=[f_ret_60]"
+    # V13 sz_mom_neutral：市值 + 动量双中性化（最纯的 alpha 检验）
+    add "$T" sz_mom_neutral 8 "--set ml.residual_neutral_cols=[f_market_cap_log,f_ret_60]"
 done
 
 # ---------- 3. 限并发投放 ----------

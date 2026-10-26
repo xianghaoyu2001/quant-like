@@ -159,6 +159,10 @@ class MlConfig(BaseModel):
     min_ic: float = 0.02      # 质量门 IC 下限（主门，与 ic_retrain_threshold 同量级）：
                               # 优先 ic_test（诚实 held-out），缺失回退 ic_valid
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
+    # 2026-10-26：对**任意特征列**做逐日截面残差化（泛化自 residual_neutral_size）。
+    # 用于剥离风格暴露（如 [f_ret_60] 剥动量、[f_market_cap,f_ret_60] 剥市值+动量），
+    # 检验模型的"纯 alpha"。空列表 = 不启用（旧行为）。
+    residual_neutral_cols: list[str] = Field(default_factory=list)
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，
                                              # 模型只学"个股相对行业的 alpha"——行业间方差(~22%)不再进目标，

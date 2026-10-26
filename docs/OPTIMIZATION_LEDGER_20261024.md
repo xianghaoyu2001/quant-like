@@ -686,3 +686,35 @@ Q5 组 **0%** 站上 MA20。
 | `regime_split` | 按市场风格（横截面动量离散度）分组训练 | 风格自适应 |
 
 **注**：正在跑的 18 个变体矩阵**不含**这三项，需追加。
+
+---
+
+## 【Bug 修复】residual_neutral_size 自 2026-08-10 起是空操作（2026-10-26 11:25）
+
+### 缺陷
+
+```
+features/pipeline.py:643   只生成 `f_market_cap_log`
+train.py:636/685           检查 `"f_market_cap" in labeled.columns`   ← 永远为 False
+```
+
+全仓库不存在名为 `f_market_cap` 的列 → `ml.residual_neutral_size: true` **从未真正执行过**。
+
+### 连带失效的结论
+
+`train.py:624-625` 记录：
+> "实证：原模型市值中性 IC=0.0000（全部预测力来自小市值暴露）——残差化后模型只能学市值外信息（真正 alpha 候选）"
+
+**这条结论是在一个从未执行的实验上得出的，无效。** 它还被当作"Alpha v2 路线 Experiment 1"的结论引用。
+
+### 修复
+
+- 旧路径：接受 `f_market_cap` 或 `f_market_cap_log`（实际存在的是后者）
+- 新增 `ml.residual_neutral_cols`：对**任意特征列**做逐日截面 OLS 残差化
+  （泛化自旧逻辑），用于剥离动量（`[f_ret_60]`）或市值+动量（`[f_market_cap_log,f_ret_60]`）
+- 向后兼容：`residual_neutral_cols` 为空时旧行为不变
+
+### 教训
+
+**"配置项存在"≠"配置项生效"。** 判断一个实验开关是否真的起作用，必须验证它依赖的列/前置条件真实存在，
+不能只看代码里有这个 if 分支。这类"静默空操作"最危险——它让人以为实验做过了、结论有了。
