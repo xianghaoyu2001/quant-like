@@ -238,6 +238,15 @@ class MlConfig(BaseModel):
     tree_count_selection: Literal["walk_forward_median", "seed_median_terminal",
                                   "terminal", "fixed"] = "walk_forward_median"
     fixed_n_estimators: int = 0      # >0 且 selection="fixed" 时用它作为回灌树数
+    # 2026-10-27 04:00（Codex 指令 D1）：**MlConfig 原先没有顶层 seed 字段**，
+    # 于是 YAML 里的 `ml.seed: 43` 会被当成"未知配置项（已忽略）"丢弃，
+    # 只剩嵌套 `ml.lgb_params.seed: 42` 生效。
+    # 现在声明为**显式可空**字段：None = 不覆盖（用 lgb_params.seed）；
+    # 给定值 = 覆盖（train.py 里已实现优先级）。
+    # 注意：`server_grid --set` 是在 load_config **之后**注入 dict，
+    # 那条路径本来就有效 —— 两条路径不应混为一谈。
+    seed: int | None = None          # 顶层 base seed（覆盖 lgb_params.seed）
+
     n_seeds: int = 3                 # 多 seed bagging 集成数（1 = 单模型）
     sample_decay_halflife_days: int = 365  # 样本时间衰减半衰期（0 = 不衰减）
     refit_full: bool = True          # M1：验证集选定树数后在 train+valid 全窗口
@@ -261,6 +270,13 @@ class MlConfig(BaseModel):
     def _h(cls, v: int) -> int:
         if not 1 <= v <= 60:
             raise ValueError("label_h 应在 1~60（交易日）")
+        return v
+
+    @field_validator("seed")
+    @classmethod
+    def _seed_range(cls, v: int | None) -> int | None:
+        if v is not None and not (0 <= int(v) <= 10_000_000):
+            raise ValueError("ml.seed 应在 0~1e7")
         return v
 
     @field_validator("n_seeds")
