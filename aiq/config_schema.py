@@ -162,6 +162,12 @@ class MlConfig(BaseModel):
     # 2026-10-26：对**任意特征列**做逐日截面残差化（泛化自 residual_neutral_size）。
     # 用于剥离风格暴露（如 [f_ret_60] 剥动量、[f_market_cap,f_ret_60] 剥市值+动量），
     # 检验模型的"纯 alpha"。空列表 = 不启用（旧行为）。
+    # 2026-10-26 用户决策：**训练板块**与**交易池**解耦。
+    # 空列表 = 全 A 股训练（默认）；非空 = 只在这些代码前缀上训练。
+    # 背景：用户只能买普通 A 股（无创业板/科创板权限），交易池收窄到主板后，
+    # 若训练池跟着收窄会少 40% 样本、25% 的行业组不足 5 只 → 行业中性标签退化。
+    # 用户明确要求"全 A 股训练然后分出来"，故训练默认全市场、交易只主板。
+    train_boards: list[str] = Field(default_factory=list)
     residual_neutral_cols: list[str] = Field(default_factory=list)
     residual_neutral_size: bool = False      # Alpha v2 Exp1：市值中性标签（实证原模型市值中性 IC=0——全部预测力来自小市值）
     label_industry_neutral: bool = False     # 两层架构 P1（2026-08-25 用户拍板）：训练标签按(日,行业)去均值，

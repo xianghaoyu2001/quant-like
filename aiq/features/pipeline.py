@@ -696,21 +696,21 @@ def build_market_state(index_bars: pd.DataFrame | None = None,
     from aiq.signals.regime import detect_regime
 
     # 1) 先算各日期的 breadth（宽度：实盘快照 / 训练全市场日线，as-of）
+    # 2026-10-26 审计 P0-2 修复（两个独立缺陷）：
+    #
+    # ① **单位差 100 倍**：快照 change_pct 是百分数（3.0），历史分支
+    #    close.pct_change() 是小数（0.03），旧实现两边都直接 .std()。
+    #    同一组 -3%~+3% 收益：历史 dispersion=0.0197、盘中=1.9667。
+    #    六个在役模型都用 f_mkt_dispersion，训练分布均值≈0.0272/std≈0.0064，
+    #    盘中输入 1.97 经缩放截断后落到边界 → 该特征实盘等于失效。
+    #    修法：快照归一化为小数（/100）再求 std。
+    #
+    # ② **快照顶掉历史 + 日期错位**：旧实现 `if snap_ok: ... elif bars_by_symbol:`
+    #    使盘中永不走历史分支；且快照无 ts 时 d0 回退成 asof_date（上一完整交易日），
+    #    把**今天**的市场状态写进**昨日**行 → 训练/实盘日期语义不一致。
+    #    修法：历史分支始终计算（基础），快照只写自己的真实日期且不覆盖历史值。
     snap_ok = snapshot is not None and not snapshot.empty
-    if snap_ok:
-        d0 = None
-        if "ts" in snapshot.columns:
-            try:
-                d0 = str(pd.Timestamp(snapshot["ts"].iloc[0]).date())
-            except Exception:  # noqa: BLE001
-                d0 = None
-        d0 = d0 or asof_date
-        chg = pd.to_numeric(snapshot.get("change_pct"), errors="coerce").dropna()
-        if d0 and len(chg) > 10:
-            rec = out.setdefault(d0, {})
-            rec["breadth"] = float((chg > 0).mean())
-            rec["dispersion"] = float(chg.std())
-    elif bars_by_symbol:
+    if bars_by_symbol:
         frames = []
         for _s, b in bars_by_symbol.items():
             if b is None or b.empty:
@@ -727,6 +727,24 @@ def build_market_state(index_bars: pd.DataFrame | None = None,
                 rec["breadth"] = float(br)
                 if not np.isnan(dp):
                     rec["dispersion"] = float(dp)
+    # 快照分支（修复后）：单位归一化为小数，写入快照自己的日期，不覆盖历史值。
+    if snap_ok:
+        d0 = None
+        if "ts" in snapshot.columns:
+            try:
+                _ts0 = pd.to_datetime(snapshot["ts"].iloc[0])
+                if pd.notna(_ts0):
+                    d0 = str(_ts0.date())
+            except Exception:  # noqa: BLE001
+                d0 = None
+        # 无 ts 时不回退 asof_date —— 否则又把今天的状态写进昨日行
+        if d0:
+            chg = pd.to_numeric(snapshot.get("change_pct"), errors="coerce").dropna()
+            if len(chg) > 10:
+                rec = out.setdefault(d0, {})
+                rec.setdefault("breadth", float((chg > 0).mean()))
+                if "dispersion" not in rec:
+                    rec["dispersion"] = float(chg.std() / 100.0)
     # 2) 先算各日期 zt_count（涨停家数，from sentiment_by_date）
     zt_series: dict[str, float] = {}
     if sentiment_by_date:

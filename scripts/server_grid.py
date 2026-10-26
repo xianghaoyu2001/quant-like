@@ -97,7 +97,17 @@ def main() -> int:
         boards = None
     else:
         _profile = track
-        boards = [str(b) for b in (profile_spec(cfg, track).get("boards") or [])] or None
+        # 2026-10-26 用户决策：**全 A 股训练，再筛出可交易板块**（方案 A）。
+        # 旧实现把训练板块绑到 profiles.<track>.boards —— 用户把交易池收窄到纯主板后，
+        # 训练样本会跟着掉 40%（628 万行 -> 380 万行），且 25% 的行业组内不足 5 只，
+        # 行业中性标签会退化成全市场中位数。用户明确要求"全 A 股训练然后分出来"。
+        # 现改为：训练板块由 ml.train_boards 独立控制（缺省空 = 全 A 股），
+        # 与 profiles.<track>.boards（交易池）彻底解耦。
+        _train_boards = (cfg.get("ml") or {}).get("train_boards")
+        if _train_boards:
+            boards = [str(b) for b in _train_boards]
+        else:
+            boards = None      # None = 不过滤板块 = 全 A 股训练
 
     print(f"[grid] track={track} name={args.name} threads={_threads}")
     print(f"[grid] 覆盖: {args.set}")
