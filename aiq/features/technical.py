@@ -159,6 +159,16 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     out["f_vol_skew"] = _v20 / _v60.replace(0, np.nan) - 1    # 波动率状态偏移
     # 动量变体
     out["f_mom_accel"] = out["f_ret_20"] - out["f_ret_10"]        # 动量加速
+    # 2026-10-26（Codex 特征审计"修正语义"）：`f_mom_accel = R20 - R10` 的
+    # 真实含义**不是加速度**。设近 10 日收益 A、此前 10 日收益 B，则
+    #   R20 = A + B + AB  →  R20 - R10 = B(1+A)
+    # 它主要编码**此前十日**的收益（审计："应按分段收益或反转信号解释"）。
+    # 正确的加速度 = 近期分段收益 − 前期分段收益（对数空间可加）：
+    #   log(C_t/C_{t-10}) - log(C_{t-10}/C_{t-20})
+    # 保留旧列（已训练模型依赖它的旧语义），新列供下一版重训对照。
+    _logc = np.log(close.where(close > 0))
+    out["f_log_accel_10_10"] = (_logc - _logc.shift(10)) - \
+        (_logc.shift(10) - _logc.shift(20))
     _r10 = close.pct_change(10)
     out["f_mom_stability"] = 1.0 / _r10.rolling(30, min_periods=15) \
         .std().replace(0, np.nan)                                  # 动量稳定性
