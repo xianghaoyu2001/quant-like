@@ -142,3 +142,37 @@ dry-run 报 `模型需要但输入缺失 1 列: f_net_profit_yoy`。查生产库
 2. 2026-08-10..10-11 v1 未复权行：新轮转窗口会在次日 `daily_update` 回补。
 3. `fundamental.revenue_yoy` 存在极端值（max=8,267,654 → 疑似单位错误行），需清洗后重训评估。
 4. sklearn 版本不一致告警（模型 pickle 自 1.7.2，exe 内 1.9.0）→ 下次重训统一环境。
+
+---
+
+## 10. 第二轮补强（2026-10-27 22:00–22:20）
+
+### 10.1 生产数据断供修复（A2 的"数据本体"部分，已实测生效）
+
+| 项 | 修复前 | 修复后 |
+|---|---|---|
+| 10-26 `amount` 缺失 | 4,491 / 5,527 | **335**（余下为 baostock 不支持的北交所 332 只）|
+| 10-27 `amount` 缺失 | 5,524 / 5,524 | **332** |
+| 10-27 `daily_valuation` 行数 | **12** | **5,199**（5,192 行 turnover+market_cap 齐全）|
+
+做法：服务器 fox-c03 单进程/单登录导出（`scripts/fetch_baostock_days.py`，5,202 次查询、740s、
+复用 `baostock_client._query_df` 的 rate_guard 护栏）→ CSV 拉回 → `scripts/apply_baostock_days.py`
+写生产库（amount 只填空；turnover 百分数→小数；market_cap=close×基准日推导股本）。
+抽样与 baostock 原值逐字段一致（000001：pe 5.119271 / pb 0.46693 / turn 0.7881%→0.007881）。
+
+**端到端验证**：修复后最后一次 dry-run（22:08–22:16，EXIT=0）**不再出现**
+`关键输入列覆盖率不足：f_amt_z60=0.0%, f_amt_z20=0.0%`，也不再有 `缺失 1 列 f_net_profit_yoy`；
+日志正常输出 `自动时序集成: 取最近 2 个模型`、`轨 main 完成: universe=2261 recs=5`。
+
+### 10.2 回放两遍迭代不收敛（t3 §6.1）修复
+
+`aiq/pipeline/replay.py`：新增 `_holdings_diff_ratio`；每遍打印"平均持仓 / 与上一遍差异%"；
+差异 <1% 视为收敛并提前结束；未收敛打 **WARNING**（说明 pass2 空仓起跑导致被降级的买入永远
+买不到、收益仓位系统性偏低）；`meta` 落 `replay_converged`/`replay_last_pass_diff`。
+测试：`tests/test_replay_convergence.py`（5）。
+
+### 10.3 验收
+
+- 全量 pytest：**702 passed**（新增 replay 收敛 5 条）
+- 生产：新 exe 运行中；3 次 dry-run（21:29 / 21:44 / 22:08）均 EXIT=0
+- 待定：`fixed_n_estimators` 200→300 的 3-seed / 182 日决定性 A/B（由 t4 在服务器执行）
