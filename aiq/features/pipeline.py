@@ -1350,10 +1350,23 @@ LIVE_FEATURE_CACHE_KEEP = 5
 # 盘中快照类特征：不缓存（每次用当前快照重算）
 LIVE_SNAPSHOT_COLS: tuple[str, ...] = ("f_change_pct_today", "f_turnover_today")
 
-# 参与指纹的源表（表名, 时间列, 是否带 data_version 列）。
-# 前 4 张是需求指定；limit_up_pool / lhb_record 会直接改变情绪特征
-# （f_is_zt / f_zt_* / f_lhb_*），asof 之后回填也必须让缓存失效，故一并纳入
-# （两表都很小，查询成本可忽略）。
+# 参与指纹的源表（表名, 时间列, 是否带 data_version 列, 窗口自然日上限）。
+# **窗口化**（2026-10-28 实盘未命中修复 B）：只统计 [asof-N, asof] 的行，
+# 历史回填/清理旧行不再导致无谓 miss（旧实现 count(*) 全表 → 回填旧数据必 miss）。
+# N 取"该表在特征里被读到的最大回看"：daily_bar 由 compute_features 的
+# bars_bulk_map(lookback=600 自然日) 决定 → 620；daily_valuation 还要供
+# f_ind_pb_pct 的 3 年（365*v_years）分位窗口 → 1100；fund_flow/行业状态 130
+# 自然日 → 150；limit_up_pool/lhb 只当天/近 10 日情绪 → 30。fundamental 的
+# 字段是**逐字段 ffill**（会一直往后带），故只做 announce_date<=asof 上界、
+# 不设下界（表仅 42.8 万行，成本 0.14s，可忽略）。
+_LIVE_FP_WINDOW_DAYS: dict[str, int] = {
+    "daily_bar": 620,
+    "daily_valuation": 1100,
+    "fundamental": 0,          # 0 = 不设下界（只卡 <= asof）
+    "fund_flow_daily": 150,
+    "limit_up_pool": 30,
+    "lhb_record": 30,
+}
 _LIVE_FP_TABLES: tuple[tuple[str, str, bool], ...] = (
     ("daily_bar", "trade_date", True),
     ("daily_valuation", "trade_date", True),
@@ -1393,33 +1406,47 @@ def live_source_hints(store) -> dict:
     return _out
 
 
-def live_feature_fingerprint(store, data_version: str) -> str:
-    """源表内容指纹：每表一行 COUNT(*) + MAX(date)，合成 md5。
+def live_feature_fingerprint(store, data_version: str,
+                             asof=None) -> str:
+    """源表内容指纹：每表在 **[asof-N, asof] 窗口内** 的 COUNT(*) + MAX(date)。
 
-    2026-10-27 P1 日频特征缓存：任何一张源表追加/回填/修订都会改变
-    count 或 max(date) → 缓存键变化 → 失效重算（避免"缓存只看数量不看
-    内容"的旧坑）。单表查询失败按 "err" 计入（宁可失效，不可误命中）。
-    进程内 memo 命中（见 live_source_hints）时不重复扫表。
+    2026-10-27 P1 日频特征缓存；2026-10-28 实盘未命中修复：
+      * **窗口化**（N 见 _LIVE_FP_WINDOW_DAYS）：只统计特征真正会读到的区间，
+        清理/回填窗口外旧行不再让缓存无谓失效；
+      * asof=None 时退回全表（单测/无 asof 场景），语义与旧版一致；
+      * 单表查询失败按 "err" 计入（宁可失效，不可误命中）；
+      * 进程内 memo（键含文件 stat + data_version + asof）命中时不重复扫表。
     """
     import hashlib as _hl
+    _asof = "" if asof is None else str(pd.Timestamp(asof).strftime("%Y-%m-%d"))
     _hints = live_source_hints(store)
     _memo_key = ""
     if _hints:
         _memo_key = "|".join(f"{k}={v[0]},{v[1]}"
                              for k, v in sorted(_hints.items()))
-        _memo_key += f"|dv={data_version}"
+        _memo_key += f"|dv={data_version}|asof={_asof}"
         if _LIVE_FP_MEMO.get("k") == _memo_key:
             return str(_LIVE_FP_MEMO.get("v") or "")
     parts: list[str] = []
     for _tbl, _col, _has_dv in _LIVE_FP_TABLES:
+        _conds: list[str] = []
+        _params: list[object] = []
+        if _has_dv:
+            _conds.append("data_version=?")
+            _params.append(str(data_version))
+        if _asof:
+            _days = int(_LIVE_FP_WINDOW_DAYS.get(_tbl, 0) or 0)
+            if _days > 0:
+                _conds.append(f"{_col} >= ?")
+                _params.append((pd.Timestamp(_asof)
+                                - pd.Timedelta(days=_days)).strftime("%Y-%m-%d"))
+            _conds.append(f"{_col} <= ?")
+            _params.append(_asof)
+        _where = (" WHERE " + " AND ".join(_conds)) if _conds else ""
         try:
-            if _has_dv:
-                _row = store.query_one(
-                    f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl} "
-                    "WHERE data_version=?", (str(data_version),)) or {}
-            else:
-                _row = store.query_one(
-                    f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl}") or {}
+            _row = store.query_one(
+                f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl}{_where}",
+                tuple(_params)) or {}
             parts.append(f"{_tbl}:{int(_row.get('n') or 0)}:"
                          f"{_row.get('mx') or ''}")
         except Exception as _e:  # noqa: BLE001
@@ -1432,7 +1459,13 @@ def live_feature_fingerprint(store, data_version: str) -> str:
 
 
 def live_feature_universe_fp(universe: Sequence[str]) -> str:
-    """股票池指纹（main/star 双轨同一 asof 时缓存不能串读）。"""
+    """**稳定宇宙**指纹（instrument+profile boards；main/star 不串读）。
+
+    2026-10-28 实盘未命中修复 A：缓存键里**不再包含实时快照 universe**（价格/
+    市值/涨跌停过滤让成员在 2261~2300 间漂移 → 每周期必 miss）。改为对
+    "instrument 在册 + 当前 profile boards" 的稳定股票池取指纹；快照成员变化
+    只影响命中后的切片，不影响缓存键。
+    """
     import hashlib as _hl
     raw = ",".join(sorted(str(s) for s in (universe or [])))
     return _hl.md5(raw.encode()).hexdigest()[:8]
@@ -1440,9 +1473,13 @@ def live_feature_universe_fp(universe: Sequence[str]) -> str:
 
 def live_feature_cache_key(asof, data_version: str, contract_version: str,
                            bars_max_date: str, fingerprint: str,
-                           universe_fp: str = "",
+                           stable_universe_fp: str = "",
                            config_fp: str = "") -> str:
-    """缓存键：(asof, dv, 契约版本, 日线末日, 源指纹, 股票池, 配置指纹) → md5[:16]。"""
+    """缓存键：(asof, dv, 契约版本, 日线末日, 窗口指纹, **稳定宇宙**, 配置) → md5[:16]。
+
+    注意：stable_universe_fp 是**稳定宇宙**（instrument+profile boards）的指纹，
+    **不是**实时快照 universe —— 后者每周期的成员漂移会让缓存永不命中。
+    """
     import hashlib as _hl
     raw = "|".join([
         pd.Timestamp(asof).strftime("%Y-%m-%dT%H:%M"),
@@ -1450,10 +1487,30 @@ def live_feature_cache_key(asof, data_version: str, contract_version: str,
         str(contract_version or ""),
         str(bars_max_date or "")[:10],
         str(fingerprint or ""),
-        str(universe_fp or ""),
+        str(stable_universe_fp or ""),
         str(config_fp or ""),
     ])
     return _hl.md5(raw.encode()).hexdigest()[:16]
+
+
+def live_feature_cache_components(asof, data_version: str,
+                                  contract_version: str,
+                                  bars_max_date: str, fingerprint: str,
+                                  stable_universe_fp: str = "",
+                                  config_fp: str = "",
+                                  stable_size: int = 0,
+                                  universe_size: int = 0) -> str:
+    """命中/未命中日志用的键分量字符串（2026-10-28 修复 C：定位哪个分量变了）。"""
+    return ("|".join([
+        f"asof={pd.Timestamp(asof).strftime('%Y-%m-%dT%H:%M')}",
+        f"dv={data_version}",
+        f"contract={contract_version}",
+        f"bar_max={str(bars_max_date or '')[:10]}",
+        f"fp={fingerprint}",
+        f"stable_univ={stable_universe_fp}({int(stable_size)})",
+        f"univ={int(universe_size)}",
+        f"cfg={config_fp}",
+    ]))
 
 
 def live_feature_cache_path(cache_dir, key: str):

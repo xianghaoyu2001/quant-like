@@ -29,7 +29,10 @@ from aiq.pipeline.stages import features as features_stage
 from aiq.pipeline.stages.features import FeatureStage
 
 DV = "v1"
+# ctx.universe（快照过滤后的当周期宇宙）默认 2 只；稳定宇宙（instrument+boards）
+# 多一只 600002 —— 用来验证"缓存按稳定宇宙算、命中后按当前 universe 切片"。
 SYMBOLS = ["600000", "600001"]
+SYMBOLS_ALL = ["600000", "600001", "600002"]
 INDEX = "000300"
 
 
@@ -49,7 +52,7 @@ def _bar_rows(sym: str, dates, base: float, amount: bool = True):
 
 def _seed_market(store, dates) -> None:
     rows = []
-    for sym in SYMBOLS:
+    for sym in SYMBOLS_ALL:
         rows.extend(_bar_rows(sym, dates, 10.0))
     store.upsert_bars(rows, DV, source="eastmoney")
     # 指数（000300 不在 instrument；index_guard 按"无成交量约束"判定为指数）
@@ -58,7 +61,7 @@ def _seed_market(store, dates) -> None:
         "INSERT OR REPLACE INTO instrument(symbol, name, board, list_date, "
         "delist_date, is_st, status, industry) VALUES(?,?,?,?,?,?,?,?)",
         [(s, f"股票{s}", s[:3], None, None, 0, "active", "银行")
-         for s in SYMBOLS])
+         for s in SYMBOLS_ALL])
 
 
 class _MiniCtx:
@@ -88,6 +91,7 @@ def live_env(tmp_path, store, monkeypatch):
     monkeypatch.setattr(registry, "gen_feature_version", lambda: "live_test")
     cfg = {
         "paths": {"data_dir": str(tmp_path), "db_file": "test.db"},
+        "universe": {"boards": ["600"]},
         "ml": {"valuation_window_years": 3, "min_critical_coverage": 0.0,
                "critical_coverage_fatal": False},
     }
@@ -154,9 +158,10 @@ def test_fingerprint_change_invalidates_cache(
     stage.run(ctx1)
     assert len(_cache_files(tmp_path)) == 1
 
-    # 改一张参与指纹的表（daily_valuation 追加一行 → count/max 变化）
+    # 改一张参与指纹的表（daily_valuation 在 **asof 当日** 追加一行 → 窗口内
+    # count/max 变化；注意 <1000 行会触发 asof 回退一个交易日，见 FeatureStage）
     store.upsert_valuation([{
-        "symbol": "600000", "trade_date": dates[-1], "pe_ttm": 12.0,
+        "symbol": "600000", "trade_date": dates[-2], "pe_ttm": 12.0,
         "pb_mrq": 1.2, "ps_ttm": None, "turnover_rate": 0.01,
         "market_cap": 1e10}], DV)
 
@@ -273,3 +278,59 @@ def test_fingerprint_changes_when_source_table_changes(live_env):
         "VALUES(?,?,?)", [(dates[-1], "600000", 1.0)])
     fp2 = live_feature_fingerprint(store, DV)
     assert fp1 != fp2, "源表追加数据后指纹必须变化"
+
+
+# ---------------------------------------------------------------------------
+# A（2026-10-28 实盘未命中修复）：同一 asof 下 universe 成员变化 → 仍命中、按新 universe 切片
+# ---------------------------------------------------------------------------
+def test_universe_drift_still_hits_and_slices(live_env, tmp_path, monkeypatch):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    # 第一个周期：快照过滤后 universe 只有 600000
+    ctx1 = _MiniCtx(store, cfg, ["600000"], now, snapshot=_snapshot(1.0))
+    stage.run(ctx1)
+    assert len(_cache_files(tmp_path)) == 1
+    assert list(ctx1.features["symbol"].astype(str)) == ["600000"]
+    ref = ctx1.features.reset_index(drop=True).copy()
+
+    # 第二个周期：universe 漂移成 [600000, 600002]（成员变化，稳定宇宙不变）
+    def _boom(*a, **kw):  # noqa: ARG001
+        raise AssertionError("universe 成员漂移不应导致重算")
+
+    monkeypatch.setattr(features_stage, "compute_features", _boom)
+    ctx2 = _MiniCtx(store, cfg, ["600000", "600002"], now, snapshot=_snapshot(1.0))
+    stage.run(ctx2)
+    assert len(_cache_files(tmp_path)) == 1, "universe 漂移不应产生新缓存/重算"
+    got = list(ctx2.features["symbol"].astype(str))
+    assert got == ["600000", "600002"], "命中后必须按新 universe 切片并保持顺序"
+    # 同一只票的逐列值与第一个周期一致（缓存超集 + 切片，逐位一致）
+    row_hit = ctx2.features[ctx2.features["symbol"] == "600000"] \
+        .reset_index(drop=True)
+    pd.testing.assert_frame_equal(row_hit, ref, check_like=True)
+
+
+# ---------------------------------------------------------------------------
+# B（2026-10-28）：指纹窗口外的旧数据变化 → 仍命中（历史回填不再无谓失效）
+# ---------------------------------------------------------------------------
+def test_out_of_window_old_data_change_still_hits(live_env, tmp_path, monkeypatch):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    ctx1 = _ctx(store, cfg, now)
+    stage.run(ctx1)
+    ref = ctx1.features.reset_index(drop=True).copy()
+    assert len(_cache_files(tmp_path)) == 1
+
+    # asof = dates[-2]（<1000 行会回退一个交易日，见 FeatureStage）
+    asof_date = dates[-2]
+    old_date = (pd.Timestamp(asof_date)
+                - pd.Timedelta(days=800)).strftime("%Y-%m-%d")
+    store.upsert_bars(_bar_rows("600000", [old_date], 9.0), DV, source="sina_raw")
+
+    def _boom(*a, **kw):  # noqa: ARG001
+        raise AssertionError("窗口外旧数据变化不应导致重算")
+
+    monkeypatch.setattr(features_stage, "compute_features", _boom)
+    ctx2 = _ctx(store, cfg, now)
+    stage.run(ctx2)
+    assert len(_cache_files(tmp_path)) == 1, "窗口外旧数据变化不应产生新缓存"
+    pd.testing.assert_frame_equal(ctx2.features.reset_index(drop=True), ref)
