@@ -246,3 +246,30 @@ dry-run 报 `模型需要但输入缺失 1 列: f_net_profit_yoy`。查生产库
 | 树数 | 200（判定 KEEP 200） |
 | GitHub | `main = a76bb6f` |
 | 测试 | 719 passed / 1 deselected / 0 failed |
+
+---
+
+## 13. 第四轮（2026-10-28 02:20~03:00）：P1b 内存可控 + 打开缓存
+
+### 13.1 P1b：冷跑分片（内存可控）
+
+- 冷跑按 700 只/片 分 5 片计算（仅缓存开启时启用），每片算完释放；合并后统一做快照/中性化 → 与不分片逐位一致（测试锁死）。
+- 实测（生产库、16GB/空闲 3.4GB）：冷跑 868s 完成，未被 OOM 终止（对比：不分片 3,194 只跑 302s 被杀）；5 片日志正常，落地缓存 3,183 行。
+- 热跑实测：特征阶段 13.67s、整周期 79s（原 500~800s）——其中 13.7s 主要是指纹首算（12.4s，每进程一次）。
+- 已知：峰值内存日志在本机返回「未知」（ctypes 取 PeakWorkingSetSize 失败），未拿到数字；但「同内存条件下完成 vs 被杀」已是直接证据。
+
+### 13.2 又一个打包陷阱：缓存 dtype 依赖 pyarrow
+
+- 部署后首次热跑报：日频特征缓存读取失败: No module named 'pyarrow' → 退化为全量重算。
+- 根因：pandas 3 的 str dtype 由 pyarrow 支撑，缓存 pickle 落盘后加载需要 pyarrow；而打包版为体积/稳定性主动排除 pyarrow（SLIM_PLAN 1.2）。
+- 修复：落盘前 _to_portable_dtypes()（str/string/category/pyarrow → object），切片处两路径 dtype 归一；新增回归测试（17 passed）。
+- 教训：任何「落盘再读」的缓存都要用便携 dtype，否则「源码能跑」≠「打包能跑」。
+
+### 13.3 最终部署
+
+| 项 | 值 |
+|---|---|
+| 生产 exe | 3946F43FC7EED248…（02:42:48，含 P1b 分片 + dtype 修复 + 缓存开启） |
+| 调度器 | 02:44:24 启动（SimpleScheduler 正常） |
+| 缓存 | ml.live_feature_cache: true（三份 YAML 同步） |
+| 回滚包 | _backup_20261028_0035（21:29 构建，已验证） |
