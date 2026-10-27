@@ -140,3 +140,16 @@ Get-Content 'E:\aiq-portable\data\logs\scheduler_console.log' -Tail 5
 4. **S2 第 2 组**（5 个无测试覆盖的 eval 脚本）未合并：先补冒烟测试再动。
 5. **未评估方向**：meta-labeling、`label_board_neutral=true`、分钟级因子（无分钟数据）。
 6. **打包陷阱已记录**：apscheduler 元数据必须 copy_metadata，否则调度器起不来（01:41 事故）。
+
+### 8.4 第四轮补充（2026-10-28 03:00）
+
+| 项 | 最终值 |
+|---|---|
+| 测试 | **724 passed / 0 code-failed**；唯一失败 `test_rl_env::test_ppo_learns_high_score_heavyweight` 是环境缺 `optree`（stable_baselines3 可选依赖），与本次改动无关 |
+| 生产 exe | `3946F43FC7EED248…`（02:42:48，含 P1b 分片 + dtype 便携化 + 缓存开启） |
+| 周期耗时 | 冷跑 744s（分片 5×700，未被 OOM 终止）；**热跑 79s**（特征 13.5s，原 500~800s） |
+| 缓存 | `ml.live_feature_cache: true`；热跑日志确认 `特征缓存命中 2255 只` |
+| 调度器 | 02:44:24 启动；面板 HTTP 200 |
+| GitHub | `main = 5083363`（同步） |
+
+**未关闭项（有意的技术债，已记录 §8.3）**：S2 第 2 组、注释瘦身、400 日窗口 A/B、meta-labeling、`label_board_neutral` A/B。
