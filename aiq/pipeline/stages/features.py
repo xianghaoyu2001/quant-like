@@ -30,7 +30,7 @@ from aiq.features.pipeline import (CRITICAL_COVERAGE_COLS,
                                    live_feature_cache_path,
                                    live_feature_fingerprint,
                                    live_feature_universe_fp,
-                                   load_live_feature_cache,
+                                   load_live_feature_cache_payload,
                                    load_sentiment_by_date,
                                    prune_live_feature_cache,
                                    save_live_feature_cache)
@@ -94,13 +94,17 @@ def _load_valuation_window_raw(store, symbols: list[str], dv: str,
     return out
 
 
-def _load_valuation_window(ctx: CycleContext, asof) -> dict[str, list[dict]]:
+def _load_valuation_window(ctx: CycleContext, asof,
+                           symbols: Sequence[str] | None = None,
+                           ) -> dict[str, list[dict]]:
     """带 [asof-N, asof] 窗口加载逐日估值（P0-1：不再全表进内存）。
 
     优先调 load_valuation_many(symbols, dv, start=..., end=...)（新签名由
     数据层任务并行落地）；TypeError 说明对方尚未落地 → 本地 SQL 兜底。
+    2026-10-28（增量补算）：可选 symbols 只加载缺口股票（复用缓存时避免全市场
+    估值读入）；不传 = 旧行为（ctx.universe）。
     """
-    _syms = list(ctx.universe)
+    _syms = [str(s) for s in (symbols or [])] or list(ctx.universe)
     if not _syms:
         return {}
     _dv = registry.current_data_version()
@@ -108,7 +112,7 @@ def _load_valuation_window(ctx: CycleContext, asof) -> dict[str, list[dict]]:
     _hi = _asof_hi(asof)
     try:
         return ctx.store.load_valuation_many(_syms, _dv, start=_lo, end=_hi)
-    except TypeError:  # TODO(P0-1)：数据层落地 start/end 后可删除本兜底分支
+    except TypeError:  # noqa: BLE001
         logger.warning("load_valuation_many 尚不支持 start/end（TypeError），"
                        "改用带窗口的自拼 SQL 兜底（窗口 %s ~ %s）", _lo, _hi)
         return _load_valuation_window_raw(ctx.store, _syms, _dv, _lo, _hi)
@@ -321,76 +325,66 @@ def _slice_to_universe(features: pd.DataFrame | None,
 def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
                                _asof, feature_version: str,
                                symbols: Sequence[str] | None = None,
-                               ) -> pd.DataFrame:
-    """特征阶段的全量重计算（原 FeatureStage.run 主体；P1 缓存未命中时调用）。
+                               context: dict | None = None,
+                               return_context: bool = False,
+                               ):
+    """特征阶段的全量重计算（P1 缓存未命中时调用；算法与原先逐行一致）。
 
-    2026-10-27 P1 日频特征缓存：这段是 cycle 里 ~6 分钟的重活（情绪窗口 /
-    行业+市场状态 / 估值窗口 / compute_features 全市场重算）。命中缓存时整段
-    跳过，因此抽成函数便于计时与单测；**算法本身零改动**（逐行搬移）。
-    2026-10-28：symbols = 稳定宇宙（超集）；None=退回 ctx.universe（旧行为）。
+    2026-10-28（增量补算）：
+      * context 非空 = **增量模式**：跳过全市场情绪/市场状态/行业动量/行业状态
+        重建，只对缺口股票算特征；市场/行业状态直接复用缓存 payload 的 asof 日
+        值（同一 asof + 同一指纹 ⇒ 与全量重算逐位相同）；
+      * return_context=True = **冷跑模式**：额外返回 {asof 日的 market_state /
+        industry_momentum / industry_state}，随缓存落盘供后续增量补算复用。
     """
+    _asof_iso = pd.Timestamp(_asof).date().isoformat()
+    _syms = [str(s) for s in (symbols or [])] or list(ctx.universe)
     # P（2026-10-22 审计 B P0-1）：情绪三表按 as-of 窄窗口读取。
-    # 实盘特征帧只有 asof 这一天，旧实现却全表读 621 万行资金流
-    # （53.4s / +5.1GB，是多次 OOM 的最大单笔）。回看 10 个自然日
-    # 足以覆盖周末/节假日（_add_sentiment 只按行日期精确对齐）。
     _sent_lo = (pd.Timestamp(_asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
     _sent_hi = pd.Timestamp(_asof).strftime("%Y-%m-%d")
-    sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo, end=_sent_hi)
-    # P：市场状态特征（牛熊 regime；实盘宽度/离散度来自当日快照，as-of）
-    # P（2026-10-22 审计 B P0-3）：asof_date 必须与特征行日期一致——旧实现传
-    # wall-clock `ctx.now`，而特征行是数据末日（_asof，盘中=上一交易日 15:00），
-    # 两者差一天 → f_mkt_breadth / f_mkt_dispersion 在盘中周期恒 NaN
-    # （两列都在在模 107 列里、训练覆盖率 1.0 → 推理被钉成训练均值）。
-    from aiq.features.pipeline import (build_market_state,
-                                       build_market_state_from_db)
-    _asof_iso = pd.Timestamp(_asof).date().isoformat()
-    # 2026-10-26 复核闭环（P0-2）：宽度/离散度改由 **daily_bar 窄窗口**直算。
-    # 旧调用传 snapshot 但内存帧**没有 ts 列**、且不传 bars_by_symbol →
-    # 两条分支都不跑 → 两列在生产恒 NaN（训练覆盖率 1.0，推理被钉成
-    # 训练均值 = 因子实盘失效）。
-    # 也不用 snapshot 的数值：快照是"今天盘中"状态，而本行特征属于上一交易日
-    # （_asof），把今天写进昨日会造成日期错配；训练口径本来就是"该行日期的
-    # 已实现状态"，所以这里用该日及之前的历史直算。
-    market_state = build_market_state(
-        view.market_index("000300"), sentiment_by_date=sentiment,
-        snapshot=None, asof_date=None)
-    # 2026-10-26 修复（Codex P1-2）：原先写 `from aiq import registry`，
-    # 项目实际模块是 aiq.ml.registry → ImportError 被吞、版本固定回退 v1；
-    # 切到 v2 后市场宽度/离散度仍从 v1 构造（跨版本混用）。
-    try:
-        _dv_now = registry.current_data_version()
-    except Exception:  # noqa: BLE001
-        _dv_now = "v1"
-    _hist_bd = build_market_state_from_db(
-        ctx.store, _dv_now, _asof_iso, lookback_days=45)
-    for _d, _rec in _hist_bd.items():
-        market_state.setdefault(_d, {}).update(_rec)
-    _ms_row = market_state.get(_asof_iso) or {}
-    _bd_v = _ms_row.get("breadth")
-    _dp_v = _ms_row.get("dispersion")
-    if _bd_v is None or _dp_v is None:
-        logger.warning("市场状态接线异常：%s 的 breadth/dispersion 缺失"
-                       "（历史窗口 %d 天）", _asof_iso, len(_hist_bd))
+    if context:
+        # 增量模式：情绪只查缺口股票（10 天窗口从数万行降到几十行）；
+        # 市场/行业状态复用缓存（同 asof 同指纹 ⇒ 同值，保证逐位一致）。
+        sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo,
+                                           end=_sent_hi, symbols=_syms)
+        market_state = dict(context.get("market_state") or {})
+        ind_mom = dict(context.get("industry_momentum") or {})
+        ind_state = dict(context.get("industry_state") or {})
     else:
-        logger.info("市场状态接线: %s breadth=%.4f dispersion=%.5f"
-                    "（历史窗口 %d 天）", _asof_iso, _bd_v, _dp_v,
-                    len(_hist_bd))
+        sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo, end=_sent_hi)
+        # P：市场状态特征（牛熊 regime；实盘宽度/离散度来自历史窗口，as-of）
+        from aiq.features.pipeline import (build_market_state,
+                                           build_market_state_from_db)
+        market_state = build_market_state(
+            view.market_index("000300"), sentiment_by_date=sentiment,
+            snapshot=None, asof_date=None)
+        try:
+            _dv_now = registry.current_data_version()
+        except Exception:  # noqa: BLE001
+            _dv_now = "v1"
+        _hist_bd = build_market_state_from_db(
+            ctx.store, _dv_now, _asof_iso, lookback_days=45)
+        for _d, _rec in _hist_bd.items():
+            market_state.setdefault(_d, {}).update(_rec)
+        _ms_row = market_state.get(_asof_iso) or {}
+        _bd_v = _ms_row.get("breadth")
+        _dp_v = _ms_row.get("dispersion")
+        if _bd_v is None or _dp_v is None:
+            logger.warning("市场状态接线异常：%s 的 breadth/dispersion 缺失"
+                           "（历史窗口 %d 天）", _asof_iso, len(_hist_bd))
+        else:
+            logger.info("市场状态接线: %s breadth=%.4f dispersion=%.5f"
+                        "（历史窗口 %d 天）", _asof_iso, _bd_v, _dp_v,
+                        len(_hist_bd))
+        ind_mom = _build_ind_mom(ctx, _asof)
+        ind_state = _build_ind_state(ctx, _asof)
     # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
-    # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
     valuation_by_symbol: dict[str, pd.DataFrame] = {}
     try:
-        # P0-1（2026-10-22 审计 E §4/§6）：原调用无时间窗口 →
-        # load_valuation_many 把生产 daily_valuation 6,560,728 行整表读进
-        # 内存（dict[str, list[dict]]）再转 5,533 个 DataFrame，是 9-30 停摆
-        # 的内存峰值之一。改为 [asof-120d, asof] 窗口（上界=asof，非 today）。
-        _val = _load_valuation_window(ctx, _asof)
+        _val = _load_valuation_window(ctx, _asof, symbols=_syms)
         for _sym, _rows in _val.items():
             if not _rows:
                 continue
-            # 防御（pandas 3.0.5 实测）：pd.DataFrame(list[sqlite3.Row]) 得到的是
-            # 0/1 整数列而非列名 → _add_valuation 的 v["trade_date"] KeyError →
-            # 整个估值块被吞成"估值特征全 NaN"。sqlite_store.query 已转 dict，
-            # 但数据层若改成直接返回 Row（新 start/end 签名），这里必须先转 dict。
             valuation_by_symbol[_sym] = pd.DataFrame(
                 _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
         logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
@@ -399,16 +393,61 @@ def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
                     _asof_hi(_asof))
     except Exception as _e:  # noqa: BLE001
         logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
-    _syms = list(symbols) if symbols else list(ctx.universe)
     features = compute_features(getattr(ctx, "asof", ctx.now), view, _syms,
                                 feature_version,
                                 sentiment_by_date=sentiment,
                                 industry_map=load_industry_map(ctx.store),
                                 market_state_by_date=market_state,
                                 valuation_by_symbol=valuation_by_symbol,
-                                industry_momentum_by_date=_build_ind_mom(ctx, _asof),
-                                industry_state_by_date=_build_ind_state(ctx, _asof))
+                                industry_momentum_by_date=ind_mom,
+                                industry_state_by_date=ind_state)
+    if return_context:
+        _ctx_out: dict = {
+            "market_state": ({_asof_iso: market_state.get(_asof_iso)}
+                             if isinstance(market_state, dict)
+                             and market_state.get(_asof_iso) is not None else {}),
+            "industry_momentum": ({_asof_iso: ind_mom.get(_asof_iso)}
+                                  if ind_mom and ind_mom.get(_asof_iso) is not None
+                                  else {}),
+            "industry_state": ({_asof_iso: ind_state.get(_asof_iso)}
+                               if ind_state and ind_state.get(_asof_iso) is not None
+                               else {}),
+        }
+        return features, _ctx_out
     return features
+
+
+def _cache_gap_limit(universe_size: int) -> int:
+    """缓存缺口增量补算阈值：max(10, 1% * |universe|)（2026-10-28 要求）。"""
+    try:
+        n = int(universe_size)
+    except (TypeError, ValueError):
+        n = 0
+    return max(10, int(round(float(n) * 0.01)))
+
+
+def _order_stable_frame(frame: pd.DataFrame | None,
+                        stable_syms: Sequence[str] | None
+                        ) -> pd.DataFrame | None:
+    """按稳定宇宙顺序重排行（增量补算 concat 后保持缓存帧的行序契约）。"""
+    if frame is None or frame.empty:
+        return frame
+    _ord = {str(s): i for i, s in enumerate(stable_syms or [])}
+    _out = frame.copy()
+    _out["_stable_ord"] = _out["symbol"].astype(str).map(_ord).fillna(
+        len(_ord) + 1)
+    return (_out.sort_values("_stable_ord", kind="mergesort")
+            .drop(columns=["_stable_ord"]).reset_index(drop=True))
+
+
+def _incremental_features(ctx: CycleContext, view: PointInTimeView, _asof,
+                          feature_version: str, missing: Sequence[str],
+                          context: dict) -> pd.DataFrame:
+    """只对缓存缺口股票补算特征（复用冷跑缓存里的 asof 日上下文）。"""
+    return _compute_features_uncached(ctx, view, _asof, feature_version,
+                                      symbols=list(missing), context=context)
+
+
 
 
 class FeatureStage(Stage):
@@ -469,6 +508,9 @@ class FeatureStage(Stage):
         _t_cache = time.perf_counter()
         features = None
         features_super = None
+        _cache_payload = None
+        _gap_state = "miss"       # miss / hit / hit_incr / hit_known
+        _gap_n = 0
         try:
             # B：指纹窗口化（[asof-N, asof]，N 见 _LIVE_FP_WINDOW_DAYS）；
             # 历史回填/清理窗口外旧行不再让缓存无谓失效。
@@ -480,34 +522,95 @@ class FeatureStage(Stage):
             _cache_dir = Path(str(((ctx.cfg or {}).get("paths") or {})
                                   .get("data_dir") or ".")) / "cache"
             _cache_path = live_feature_cache_path(_cache_dir, _cache_key)
-            features_super = load_live_feature_cache(_cache_path, key=_cache_key)
+            _cache_payload = load_live_feature_cache_payload(
+                _cache_path, key=_cache_key)
+            if _cache_payload is not None:
+                features_super = _cache_payload.get("frame")
         except Exception as _e:  # noqa: BLE001
             logger.warning("日频特征缓存检查失败（按未命中重算）: %s", _e)
-            features_super = None
-        # 覆盖性检查：当前 universe 中"本应有行但缓存没有"的票（极少数：
-        # instrument 尚未入册的新代码等）→ 视为未命中重算（宁可慢，不可漏票）。
-        if features_super is not None:
-            _cached_syms = set(features_super["symbol"].astype(str))
-            _missing = [str(s) for s in ctx.universe if str(s) not in _cached_syms]
-            if _missing:
-                try:
-                    _ph = ",".join("?" * len(_missing))
-                    _have = {str(x["symbol"]) for x in ctx.store.query(
-                        f"SELECT symbol, COUNT(*) AS n FROM daily_bar "
-                        "WHERE data_version=? AND symbol IN (" + _ph + ") "
-                        "GROUP BY symbol HAVING COUNT(*)>=65",
-                        (_dv_live, *_missing))}
-                except Exception:  # noqa: BLE001
-                    _have = set()
-                if _have:
-                    logger.warning("特征缓存未覆盖当前宇宙 %d 只（%s）→ 重算",
-                                   len(_have), ",".join(sorted(_have)[:5]))
-                    features_super = None
+            _cache_payload, features_super = None, None
         # C（2026-10-28）：命中/未命中日志都打印键分量，便于定位哪个分量变了。
         _comps = live_feature_cache_components(
             _asof, _dv_live, FEATURE_CONTRACT_VERSION, _bars_max_raw, _fp,
             _stable_fp, str(_valuation_window_years(ctx.cfg)),
             stable_size=len(_stable_syms), universe_size=len(ctx.universe))
+        if features_super is not None:
+            # 2026-10-28（增量补算）：命中后当前 universe 里可能有缓存没有的票
+            # （新上市/尚未入 instrument 等）。缺口 <= max(10, 1%|universe|) 时
+            # 只对缺口股票补算（复用缓存 context，不重建全市场上下文）；缺口
+            # 过大才回退全量重算。补算结果 concat 回缓存帧（同列序/去重/稳定
+            # 宇宙顺序），快照列照旧重算覆盖 → 与全量重算逐位一致。
+            _cached_syms = set(features_super["symbol"].astype(str))
+            _known_missing = set(str(s) for s in (
+                (_cache_payload or {}).get("known_missing") or []))
+            _missing = [str(s) for s in ctx.universe
+                        if str(s) not in _cached_syms
+                        and str(s) not in _known_missing]
+            _gap_limit = _cache_gap_limit(len(ctx.universe))
+            _ctx_ready = bool((_cache_payload or {}).get("context"))
+            if _missing:
+                _gap_n = len(_missing)
+                if len(_missing) <= _gap_limit and _ctx_ready:
+                    _t_inc = time.perf_counter()
+                    try:
+                        _inc = _incremental_features(
+                            ctx, view, _asof, feature_version, _missing,
+                            _cache_payload.get("context") or {})
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("增量补算失败（回退全量重算）: %s", _e)
+                        _inc = None
+                    if _inc is not None and not _inc.empty:
+                        # 同列序 + 按 (symbol,date) 去重 + 稳定宇宙顺序
+                        _inc = _inc.reindex(columns=features_super.columns)
+                        _merged = pd.concat([features_super, _inc],
+                                            ignore_index=True)
+                        _merged = _merged.drop_duplicates(
+                            subset=["symbol", "date"], keep="last")
+                        features_super = _order_stable_frame(
+                            _merged, _stable_syms)
+                        _gap_state = "hit_incr"
+                        # 部分缺口补出行、部分仍无行（新上市/无K线）→ 后者记
+                        # known_missing，避免下周期再重复补算。
+                        _inc_syms = set(_inc["symbol"].astype(str))
+                        _still_missing = set(_missing) - _inc_syms
+                        _known2 = sorted(_known_missing | _still_missing)
+                        _gap_n = len(_inc_syms & set(str(s) for s in ctx.universe))
+                        try:
+                            save_live_feature_cache(
+                                _cache_path, features_super, key=_cache_key,
+                                asof=pd.Timestamp(_asof).strftime("%Y-%m-%d"),
+                                feature_version=feature_version,
+                                context=_cache_payload.get("context"),
+                                known_missing=_known2)
+                        except Exception as _e:  # noqa: BLE001
+                            logger.warning(
+                                "增量补算后回写缓存失败（不影响本周期）: %s", _e)
+                        logger.info("增量补算完成：缺口 %d 只，补出行 %d 只，"
+                                    "仍无行 %d 只（记入 known_missing），耗时 %.2fs",
+                                    len(_missing), _gap_n, len(_still_missing),
+                                    time.perf_counter() - _t_inc)
+                    else:
+                        # 补算后仍无行（新上市/无K线）→ 记入 known_missing：
+                        # 下次命中直接视为已覆盖，避免每周期重复补算。
+                        _known2 = sorted(_known_missing | set(_missing))
+                        _gap_state = "hit_known"
+                        try:
+                            save_live_feature_cache(
+                                _cache_path, features_super, key=_cache_key,
+                                asof=pd.Timestamp(_asof).strftime("%Y-%m-%d"),
+                                feature_version=feature_version,
+                                context=_cache_payload.get("context"),
+                                known_missing=_known2)
+                        except Exception as _e:  # noqa: BLE001
+                            logger.warning("known_missing 回写失败: %s", _e)
+                        logger.info(
+                            "增量补算：缺口 %d 只补算后仍无行（新上市/无K线），"
+                            "记入 known_missing（下次直接命中）", len(_missing))
+                else:
+                    logger.warning(
+                        "特征缓存缺口 %d 只 > 阈值 %d（或缓存无 context）→ 全量重算",
+                        len(_missing), _gap_limit)
+                    features_super = None
         if features_super is not None:
             # 快照特征不进缓存：用本次周期快照在**超集**上覆盖 + 同序中性化，
             # 再切片（与未命中路径完全同序 → 逐位一致）。
@@ -516,16 +619,27 @@ class FeatureStage(Stage):
             features_super = _neutralize_snapshot_features(features_super)
             features = _slice_to_universe(features_super, ctx.universe)
             if features is not None and not features.empty:
-                logger.info(
-                    "特征缓存命中：key=%s 耗时=%.2fs 行数=%d | %s",
-                    _cache_key, time.perf_counter() - _t_cache,
-                    len(features), _comps)
+                if _gap_state == "hit_incr":
+                    logger.info(
+                        "特征缓存命中 %d 只 + 增量补算 %d 只：key=%s 耗时=%.2fs | %s",
+                        len(features) - _gap_n, _gap_n, _cache_key,
+                        time.perf_counter() - _t_cache, _comps)
+                else:
+                    logger.info(
+                        "特征缓存命中 %d 只：key=%s 耗时=%.2fs | %s",
+                        len(features), _cache_key,
+                        time.perf_counter() - _t_cache, _comps)
             else:
                 features = None      # 覆盖不足 → 落到重算
         if features is None:
             _t_compute = time.perf_counter()
-            features_super = _compute_features_uncached(
-                ctx, view, _asof, feature_version, symbols=_stable_syms)
+            _computed = _compute_features_uncached(
+                ctx, view, _asof, feature_version, symbols=_stable_syms,
+                return_context=True)
+            if isinstance(_computed, tuple):
+                features_super, _ctx_out = _computed
+            else:
+                features_super, _ctx_out = _computed, None
             _dt_compute = time.perf_counter() - _t_compute
             if features_super is None or features_super.empty:
                 raise CycleFatal("特征计算为空")
@@ -534,18 +648,21 @@ class FeatureStage(Stage):
                     save_live_feature_cache(
                         _cache_path, features_super, key=_cache_key,
                         asof=pd.Timestamp(_asof).strftime("%Y-%m-%d"),
-                        feature_version=feature_version)
+                        feature_version=feature_version,
+                        context=_ctx_out,
+                        known_missing=(_cache_payload or {}).get("known_missing"))
                     _n_pruned = prune_live_feature_cache(_cache_path.parent)
                     logger.info(
-                        "特征缓存重算：key=%s 耗时=%.2fs 行数=%d（写入缓存，清理 %d 份）| %s",
-                        _cache_key, _dt_compute, len(features_super), _n_pruned,
-                        _comps)
+                        "特征缓存全量重算（缺口 %d 只）：key=%s 耗时=%.2fs 行数=%d"
+                        "（写入缓存，清理 %d 份）| %s",
+                        _gap_n, _cache_key, _dt_compute, len(features_super),
+                        _n_pruned, _comps)
                 except Exception as _e:  # noqa: BLE001
                     logger.warning("日频特征缓存写入失败（不影响本周期）: %s", _e)
             else:
                 logger.info(
-                    "特征缓存重算：key=（缓存不可用）耗时=%.2fs 行数=%d | %s",
-                    _dt_compute, len(features_super), _comps)
+                    "特征缓存全量重算（缺口 %d 只）：key=（缓存不可用）耗时=%.2fs 行数=%d | %s",
+                    _gap_n, _dt_compute, len(features_super), _comps)
             features = _slice_to_universe(features_super, ctx.universe)
         if features is None or features.empty:
             raise CycleFatal("特征计算为空（当前宇宙无有效行）")

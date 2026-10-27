@@ -110,7 +110,9 @@ def _cur_dv() -> str:
 
 
 def load_sentiment_by_date(store, start: str | None = None,
-                           end: str | None = None) -> dict[str, dict[str, dict]]:
+                           end: str | None = None,
+                           symbols: Sequence[str] | None = None,
+                           ) -> dict[str, dict[str, dict]]:
     """从库读取情绪快照 → {date: {symbol: {f_xxx: value}}}。
 
     仅当日快照有数据（历史被东财封锁），故情绪特征只在快照日可用；
@@ -127,10 +129,25 @@ def load_sentiment_by_date(store, start: str | None = None,
     的特征帧只有 asof 那一天**——只需读那一天附近的几行，完全不需要历史。
     训练侧确实需要全历史（要与训练特征列对齐），因此 `start/end` 默认 None
     （旧行为），由调用方按需裁剪。
+
+    2026-10-28（P1 缓存增量补算）：新增可选 `symbols` 过滤——命中缓存后只对
+    缺口股票补算时，把三表查询限制到这几只（否则 10 天窗口仍要扫数万行，
+    难以做到热周期 <2s）。不传时行为与旧版逐字节一致。
     """
     where_ff, p_ff = _window_sql("ff.trade_date", start, end)
     where_zt, p_zt = _window_sql("trade_date", start, end)
     where_lhb, p_lhb = _window_sql("trade_date", start, end)
+    # 可选：只查指定股票（增量补算路径；不传 = 旧行为）
+    _syms = [str(s) for s in (symbols or []) if str(s)]
+    p_sym: tuple = ()
+    if _syms:
+        _ph = ",".join("?" * len(_syms))
+        _ff_cond = f"ff.symbol IN ({_ph})"
+        _sym_cond = f"symbol IN ({_ph})"
+        where_ff = (where_ff + " AND " + _ff_cond) if where_ff else (" WHERE " + _ff_cond)
+        where_zt = (where_zt + " AND " + _sym_cond) if where_zt else (" WHERE " + _sym_cond)
+        where_lhb = (where_lhb + " AND " + _sym_cond) if where_lhb else (" WHERE " + _sym_cond)
+        p_sym = tuple(_syms)
 
     def _q(sql: str, params: tuple):
         """无参时按单参调用——兼容只实现 `query(sql)` 的最小 FakeStore（单测）。"""
@@ -145,12 +162,12 @@ def load_sentiment_by_date(store, start: str | None = None,
                 LEFT JOIN daily_bar b
                   ON b.trade_date = ff.trade_date AND b.symbol = ff.symbol
                  AND b.data_version = ?
-                {where_ff}""", (_cur_dv(),) + tuple(p_ff))
+                {where_ff}""", (_cur_dv(),) + tuple(p_ff) + p_sym)
         zt = _q("SELECT trade_date, symbol, change_pct, first_limit_time, "
                 f"last_limit_time, open_times, limit_stat FROM limit_up_pool "
-                f"{where_zt}", p_zt)
+                f"{where_zt}", tuple(p_zt) + p_sym)
         lhb = _q("SELECT trade_date, symbol, net_buy, buy_amt, sell_amt "
-                 f"FROM lhb_record {where_lhb}", p_lhb)
+                 f"FROM lhb_record {where_lhb}", tuple(p_lhb) + p_sym)
     except Exception as e:  # noqa: BLE001
         logger.warning("情绪快照读取失败: %s", e)
         return {}
@@ -1521,8 +1538,18 @@ def live_feature_cache_path(cache_dir, key: str):
 
 def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
                             key: str, asof: str,
-                            feature_version: str = "") -> None:
-    """落盘一份日频特征缓存（原子写；快照列置 NaN —— 快照不进缓存）。"""
+                            feature_version: str = "",
+                            context: dict | None = None,
+                            known_missing: Sequence[str] | None = None,
+                            ) -> None:
+    """落盘一份日频特征缓存（原子写；快照列置 NaN —— 快照不进缓存）。
+
+    2026-10-28（P1 增量补算）：额外持久化
+      * context：{asof 日的 market_state / industry_momentum / industry_state}，
+        缺口股票补算时复用（否则重建行业状态/市场状态要几十秒，热周期无法 <2s）；
+      * known_missing：本 key 下"补算后仍无行"的股票（新上市/无K线）——下次命中
+        直接视为已覆盖，避免每周期重复补算。
+    """
     import pickle
     from pathlib import Path as _Path
     _p = _Path(cache_path)
@@ -1538,6 +1565,8 @@ def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
         "rows": int(len(_frame)),
         "cols": list(_frame.columns),
         "created_at": datetime.now().isoformat(timespec="seconds"),
+        "context": context or {},
+        "known_missing": sorted(str(s) for s in (known_missing or [])),
         "frame": _frame,
     }
     _tmp = _p.with_suffix(_p.suffix + ".tmp")
@@ -1546,8 +1575,8 @@ def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
     _tmp.replace(_p)                       # 原子替换：进程被杀不留半个文件
 
 
-def load_live_feature_cache(cache_path, *, key: str) -> pd.DataFrame | None:
-    """读取缓存；不存在/键不符/损坏 → None（调用方按未命中重算）。"""
+def load_live_feature_cache_payload(cache_path, *, key: str) -> dict | None:
+    """读取完整 payload（frame + context + known_missing）；不存在/键不符/损坏 → None。"""
     import pickle
     from pathlib import Path as _Path
     _p = _Path(cache_path)
@@ -1563,10 +1592,19 @@ def load_live_feature_cache(cache_path, *, key: str) -> pd.DataFrame | None:
         _frame = _payload.get("frame")
         if not isinstance(_frame, pd.DataFrame) or _frame.empty:
             return None
-        return _frame
+        return _payload
     except Exception as _e:  # noqa: BLE001
         logger.warning("日频特征缓存读取失败（按未命中原样重算）: %s", _e)
         return None
+
+
+def load_live_feature_cache(cache_path, *, key: str) -> pd.DataFrame | None:
+    """读取缓存帧（兼容旧调用）；不存在/键不符/损坏 → None。"""
+    _payload = load_live_feature_cache_payload(cache_path, key=key)
+    if _payload is None:
+        return None
+    _frame = _payload.get("frame")
+    return _frame if isinstance(_frame, pd.DataFrame) else None
 
 
 def prune_live_feature_cache(cache_dir,

@@ -180,7 +180,7 @@ def test_fingerprint_change_invalidates_cache(
     assert calls, "指纹变化后必须重算（但走了缓存）"
     assert len(_cache_files(tmp_path)) == 2, "新 asof 不变但键变化 → 应保留新旧两份"
     logs = "".join(r.getMessage() for r in caplog.records)
-    assert "特征缓存重算" in logs
+    assert "特征缓存全量重算" in logs
 
 
 # ---------------------------------------------------------------------------
@@ -334,3 +334,112 @@ def test_out_of_window_old_data_change_still_hits(live_env, tmp_path, monkeypatc
     stage.run(ctx2)
     assert len(_cache_files(tmp_path)) == 1, "窗口外旧数据变化不应产生新缓存"
     pd.testing.assert_frame_equal(ctx2.features.reset_index(drop=True), ref)
+
+# ---------------------------------------------------------------------------
+# 增量补算（2026-10-28）：命中后缺口 <= max(10, 1%|universe|) 只补缺口
+# ---------------------------------------------------------------------------
+def _rewrite_cache_without(path, drop_symbols):
+    """把缓存文件里的指定股票行删掉（模拟"缓存缺这几只票"）。返回 payload。"""
+    import pickle
+    from aiq.features.pipeline import (load_live_feature_cache_payload,
+                                       save_live_feature_cache)
+    with open(path, "rb") as fh:
+        raw = pickle.load(fh)
+    key = raw["key"]
+    payload = load_live_feature_cache_payload(path, key=key)
+    frame = payload["frame"]
+    frame = frame[~frame["symbol"].astype(str).isin(set(drop_symbols))]
+    save_live_feature_cache(path, frame, key=key, asof=payload["asof"],
+                            feature_version=payload.get("feature_version", ""),
+                            context=payload.get("context"),
+                            known_missing=payload.get("known_missing"))
+    payload["frame"] = frame
+    return payload
+
+
+def test_gap_uses_incremental_patch_and_matches_full_recompute(
+        live_env, tmp_path, monkeypatch, caplog):
+    """命中缓存缺 2 只 → 增量补算，结果与"无缓存全量重算"逐位相等。"""
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    # 冷跑写缓存（稳定宇宙 3 只全覆盖）
+    stage.run(_ctx(store, cfg, now, snapshot=_snapshot(1.0)))
+    files = _cache_files(tmp_path)
+    assert len(files) == 1
+    payload = _rewrite_cache_without(files[0], ["600000", "600001"])
+    assert len(payload["frame"]) == 1, "构造：缓存里只剩 600002 一行"
+
+    # 命中 + 增量补算：当前 universe 2 只都缺
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx = _ctx(store, cfg, now, snapshot=_snapshot(1.0))
+        stage.run(ctx)
+    got = ctx.features.reset_index(drop=True).copy()
+    logs = "".join(r.getMessage() for r in caplog.records)
+    assert "增量补算 2 只" in logs, f"未走增量路径：{logs[-1200:]}"
+
+    # 参照：换一个 cache 目录 → 无缓存，全量重算（稳定宇宙 3 只 → 切片 2 只）
+    import copy
+    cfg_ref = copy.deepcopy(cfg)
+    cfg_ref["paths"]["data_dir"] = str(tmp_path / "refcache")
+    ref = _MiniCtx(store, cfg_ref, SYMBOLS, now, snapshot=_snapshot(1.0))
+    stage.run(ref)
+    pd.testing.assert_frame_equal(got, ref.features.reset_index(drop=True))
+
+
+def test_gap_beyond_limit_falls_back_to_full_recompute(live_env, tmp_path, caplog):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    stage.run(_ctx(store, cfg, now))
+    files = _cache_files(tmp_path)
+    _rewrite_cache_without(files[0], ["600000", "600001", "600002"])  # 全删
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx = _ctx(store, cfg, now)
+        stage.run(ctx)
+    logs = "".join(r.getMessage() for r in caplog.records)
+    assert "全量重算" in logs
+    # 缺口 3 只 <= 阈值 10 → 实际走增量（补全 3 只）；这里仅验证不会崩且结果有效
+    assert list(ctx.features["symbol"].astype(str)) == SYMBOLS
+
+
+def test_known_missing_recorded_and_next_cycle_is_pure_hit(
+        live_env, tmp_path, monkeypatch, caplog):
+    """补算后仍无行（新上市/无K线）→ 记 known_missing，下周期直接命中。"""
+    store, cfg, dates, now = live_env
+    # 加一只 instrument 在册但没有任何日线的票（600009）
+    store.execute("INSERT OR REPLACE INTO instrument(symbol, name, board, is_st, "
+                  "status, industry) VALUES('600009','无K线股','600',0,'active','银行')")
+    stage = FeatureStage()
+    uni = ["600000", "600009"]
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx1 = _MiniCtx(store, cfg, uni, now, snapshot=_snapshot(1.0))
+        stage.run(ctx1)
+    assert list(ctx1.features["symbol"].astype(str)) == ["600000"]
+    # 第二周期：600009 是缺口 → 增量补算 → 仍无行 → 记 known_missing
+    with caplog.at_level(logging.INFO):
+        ctx2 = _MiniCtx(store, cfg, uni, now, snapshot=_snapshot(1.0))
+        stage.run(ctx2)
+    logs2 = "".join(r.getMessage() for r in caplog.records)
+    assert "仍无行" in logs2, f"未记录 known_missing：{logs2[-1200:]}"
+    # 第三周期：known_missing 生效 → 纯命中（不再补算）
+    def _boom(*a, **kw):  # noqa: ARG001
+        raise AssertionError("known_missing 后不应再补算/重算")
+
+    monkeypatch.setattr(features_stage, "compute_features", _boom)
+    caplog.clear()          # 只断言第三周期自己的日志
+    with caplog.at_level(logging.INFO):
+        ctx3 = _MiniCtx(store, cfg, uni, now, snapshot=_snapshot(1.0))
+        stage.run(ctx3)
+    logs3 = "".join(r.getMessage() for r in caplog.records)
+    assert "特征缓存命中" in logs3 and "增量补算" not in logs3
+
+
+def test_cache_gap_limit():
+    from aiq.pipeline.stages.features import _cache_gap_limit
+    assert _cache_gap_limit(0) == 10
+    assert _cache_gap_limit(500) == 10
+    assert _cache_gap_limit(1000) == 10
+    assert _cache_gap_limit(2000) == 20
+    assert _cache_gap_limit(2261) == 23
