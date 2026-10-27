@@ -55,7 +55,7 @@ ml:
   # 2026-10-27 审计 A2：关键列覆盖率硬门（生产库 10-27 daily_valuation 仅 12 行、
   # f_turnover/f_market_cap_log 覆盖 4.8% 仍照常出信号）
   # 2026-10-28：日频特征缓存（默认关；16GB 生产机冷跑 OOM 风险，待分块验证后再开）
-  live_feature_cache: false
+  live_feature_cache: true
   min_critical_coverage: 0.5
   critical_coverage_fatal: false
   regime_models: false              # 牛熊分桶模型：bear 桶 IC 仅 13 天、bull 37 天（ICIR 2.24

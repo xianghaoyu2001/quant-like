@@ -59,7 +59,7 @@ ml:
   # 2026-10-27 生产库 daily_valuation 仅 12 行 → f_turnover/f_market_cap_log 覆盖 4.8%、
   # f_amt_z* 0%，两列 gain 合计 21.8% 被训练均值填充，周期仍记 ok 并出信号。
   # 2026-10-28：日频特征缓存（默认关；16GB 生产机冷跑 OOM 风险，待分块验证后再开）
-  live_feature_cache: false
+  live_feature_cache: true
   min_critical_coverage: 0.5        # 关键列当日覆盖率 < 此值 → ERROR + app_state 告警
   critical_coverage_fatal: false    # true = 覆盖率不达标直接 CycleFatal（停止出信号）
   regime_models: false              # 牛熊分桶模型关闭（bear 桶 IC 仅 13 天、bull 37 天不可信）
