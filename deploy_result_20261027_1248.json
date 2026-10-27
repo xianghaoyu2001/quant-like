@@ -1,0 +1,26 @@
+{
+  "started_at": "2026-10-27T12:48:51+08:00",
+  "versions": [
+    "lgb_20261026_224449_main"
+  ],
+  "steps": [
+    {
+      "step": "①预检",
+      "skipped": true
+    },
+    {
+      "step": "②部署",
+      "skipped": true
+    },
+    {
+      "step": "③打戳",
+      "skipped": true
+    },
+    {
+      "step": "④验证",
+      "skipped": true
+    }
+  ],
+  "elapsed_s": 0.0,
+  "finished_at": "2026-10-27T12:48:51+08:00"
+}
