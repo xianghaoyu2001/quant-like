@@ -53,6 +53,14 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/：统一入口同目录
+
+# 2026-10-27 S2 收敛：成本/可交易过滤/多头净收益/缺列护栏改为**单一实现**引用——
+# 本文件不再维护副本。tests/test_eval_audit_fixes.py 直接调用
+# apply_tradability_filter / long_net_portfolio，故这两个名字在模块级 re-export。
+from eval_model import (apply_tradability_filter, cost_rate_from_cfg,  # noqa: E402
+                        guard_missing_cols)
+from eval_portfolio import long_net_portfolio  # noqa: E402
 
 # 评估口径常量（改动会改变所有历史结论，务必同步 tests/test_eval_holdout.py）
 LOOKBACK_DAYS = 500          # 上下文 builder 的回看自然日（pb_pct 需 250 交易日）
@@ -131,84 +139,6 @@ def resolve_model(spec: str, models_dir: Path, store=None,
 
 
 # ---------------------------------------------------------------------------
-# 可交易性过滤（审计 A8 / task-12 D6）
-# ---------------------------------------------------------------------------
-
-def _entry_side_frame(bars: pd.DataFrame) -> pd.DataFrame:
-    """单只股票日线 → "决策日 → 次日(入场日)开盘/涨停价" 映射。
-
-    ret_fwd 口径 = close_{t+1+h}/open_{t+1}-1（T 收盘出信号、T+1 开盘入场），
-    所以决策日 t 的入场 bar 是 t 的下一根 bar；买不到 = 入场日一字涨停。
-    """
-    b = bars.sort_values("trade_date").reset_index(drop=True)
-    nxt = b.shift(-1)
-    out = pd.DataFrame({
-        "date": b["trade_date"].astype(str).str[:10],
-        "entry_open": nxt.get("open"),
-        "entry_high": nxt.get("high"),
-        "entry_low": nxt.get("low"),
-        "entry_close": nxt.get("close"),
-        "entry_limit_up": nxt.get("limit_up"),
-        "prev_close": b.get("close"),
-    })
-    return out
-
-
-def apply_tradability_filter(lab: pd.DataFrame, bars_track: dict,
-                             verbose: bool = True) -> tuple[pd.DataFrame, dict]:
-    """剔除"信号日次日一字涨停、实盘买不到"的样本（审计 A8 / task-12 D6）。
-
-    口径与 broker.py 可买判定一致：入场日 open >= limit_up - 1e-3 → 不可买入。
-    limit_up 缺失/全 NaN 时回退 close/prev_close 涨幅近似（主板 10%、科创/创业 20%），
-    并打印 WARNING —— 该过滤此时只能挡"开盘即涨停且全天一字"的近似集合。
-    返回 (过滤后 lab, stats)；stats 进评估输出，便于核对样本量。
-    """
-    frames = []
-    for s, b in (bars_track or {}).items():
-        if b is None or len(b) == 0 or "open" not in b.columns:
-            continue
-        fr = _entry_side_frame(b)
-        fr["symbol"] = str(s)
-        frames.append(fr)
-    if not frames:
-        return lab, {"n_rows_before": int(len(lab)), "n_blocked": 0,
-                     "blocked_share": 0.0, "source": "no_bars",
-                     "limit_up_missing": True}
-    ent = pd.concat(frames, ignore_index=True)
-    have_lu = bool(ent["entry_limit_up"].notna().any())
-    if not have_lu and verbose:
-        print("  ⚠ 面板日线缺 limit_up（或全 NaN）→ 买不到过滤回退 close/prev_close "
-              "涨幅近似（一字涨停判定为近似口径）", flush=True)
-    m = lab.merge(ent, on=["symbol", "date"], how="left")
-    prev = pd.to_numeric(m["prev_close"], errors="coerce")
-    eo = pd.to_numeric(m["entry_open"], errors="coerce")
-    lu = pd.to_numeric(m["entry_limit_up"], errors="coerce")
-    ec = pd.to_numeric(m["entry_close"], errors="coerce")
-    eh = pd.to_numeric(m["entry_high"], errors="coerce")
-    el = pd.to_numeric(m["entry_low"], errors="coerce")
-    blocked = np.isfinite(eo) & np.isfinite(lu) & (eo >= lu - 1e-3)
-    # 无涨停价时回退：一字（high==low）且 开盘/收盘 接近板限涨幅
-    _sic = m["symbol"].astype(str).str[:3]
-    _lim = pd.Series(np.where(_sic.str.startswith(("688", "689", "300", "301")),
-                              0.195, 0.098), index=m.index)
-    with np.errstate(all="ignore"):
-        _one = (eh == el) & np.isfinite(eh)
-        _chg = ec / prev - 1.0
-        _fallback = (~np.isfinite(lu)) & _one & (_chg >= _lim - 0.005) & (eo >= ec * 0.999)
-    blocked = blocked.to_numpy() | _fallback.to_numpy()
-    out = lab.loc[~blocked].copy()
-    stats = {"n_rows_before": int(len(lab)), "n_blocked": int(blocked.sum()),
-             "blocked_share": (float(blocked.mean()) if len(lab) else 0.0),
-             "source": "limit_up" if have_lu else "fallback_close_pct",
-             "limit_up_missing": (not have_lu)}
-    if verbose:
-        print(f"  买不到过滤（次日一字涨停）：剔除 {stats['n_blocked']:,} 行 / "
-              f"{stats['n_rows_before']:,}（{stats['blocked_share']:.3%}），"
-              f"口径={stats['source']}", flush=True)
-    return out, stats
-
-
-# ---------------------------------------------------------------------------
 # 面板构建（窗口化，≤10 分钟）
 # ---------------------------------------------------------------------------
 
@@ -268,8 +198,8 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
     dv = registry.current_data_version()
     h = int(cfg["ml"]["label_h"])
     bt = cfg["backtest"]
-    cost_rate = (2 * float(bt["commission_rate"]) + float(bt["stamp_tax_rate"])
-                 + 2 * float(bt["slippage"]))
+    # S2 收敛：成本口径单一来源（eval_model.cost_rate_from_cfg，≈0.0030）
+    cost_rate = cost_rate_from_cfg(cfg)
     spec = profile_spec(cfg, track)
     boards = tuple(str(b) for b in (spec.get("boards") or []))
 
@@ -515,48 +445,13 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
 # 单模型评估
 # ---------------------------------------------------------------------------
 
-def long_net_portfolio(panel: dict, pred, k: int, turnover: float = 1.0) -> dict | None:
-    """按持有期 h 调仓的**多头净收益**净值/年化/夏普/MDD（审计 A16 / task-12 D9）。
-
-    旧实现只报"相对中位数的 alpha"且把成本从 alpha 里扣，而基准（中位数）不付
-    成本 → 报出的"年化"不是可交易 P&L。本函数直接在**原始收益**上构造可交易组合：
-      每个决策日取 Top-K 等权、持有 h 日、每期扣一次往返成本（turnover 折算），
-      按 h 抽样成非重叠期间复合净值。
-    返回 {n_periods, h, total_ret, ann_ret, ann_vol, sharpe, mdd, cost_rate, turnover}。
-    """
-    from aiq.ml.eval_holdout import topk_alpha
-    frame = panel["frame"]
-    h = int(panel.get("h") or 1)
-    cr = float(panel.get("cost_rate") or 0.0)
-    tk = topk_alpha(pred, frame[panel["raw_target"]].to_numpy(),
-                    frame["date"].to_numpy(), k=int(k), min_n=MIN_N)
-    ser = list(tk.get("topk_series") or [])
-    if len(ser) < max(3, h):
-        return None
-    step = max(1, h)                              # 按 h 调仓 → 非重叠期间
-    sel = ser[::step]
-    net = np.array([float(v) - cr * float(turnover) for _d, v in sel], dtype=float)
-    eq = np.cumprod(1.0 + net)
-    n = len(net)
-    per_year = 252.0 / step
-    total = float(eq[-1] - 1.0)
-    ann = float(eq[-1] ** (per_year / n) - 1.0) if (n and eq[-1] > 0) else None
-    vol = float(np.std(net, ddof=1) * np.sqrt(per_year)) if n > 1 else None
-    mdd = float((eq / np.maximum.accumulate(eq) - 1.0).min())
-    return {"n_periods": int(n), "h": step, "total_ret": round(total, 4),
-            "ann_ret": (round(ann, 4) if ann is not None else None),
-            "ann_vol": (round(vol, 4) if vol else None),
-            "sharpe": (round(ann / vol, 3) if (vol and ann is not None) else None),
-            "mdd": round(mdd, 4), "cost_rate": cr, "turnover": float(turnover)}
-
-
 def evaluate_model(path: Path, label: str, panel: dict, *,
                    min_n: int = MIN_N, turnover: float = 1.0,
                    k: int | None = None) -> dict:
     """对面板跑一个模型的全部指标。返回可直接 JSON 化的报告。"""
     from aiq.ml import lgb_model
-    from aiq.ml.eval_holdout import (apply_cost, check_missing_cols,
-                                    daily_cs_ic, decile_profile, topk_alpha)
+    from aiq.ml.eval_holdout import (apply_cost, daily_cs_ic,
+                                    decile_profile, topk_alpha)
 
     frame = panel["frame"]
     t = time.time()
@@ -570,17 +465,9 @@ def evaluate_model(path: Path, label: str, panel: dict, *,
     pred = lgb_model.predict(path, frame)
     predict_s = round(time.time() - t, 2)
     present = [c for c in frame.columns if c.startswith("f_")]
-    # 2026-10-27 修复（审计 A7 / task-12 D7）：列集不可读 → **fail-closed**。
-    # 旧实现 lower_bound=False / n_missing=0 → 护栏放行（fail-open），
-    # 而"读不到模型列集"恰恰意味着无法证明口径完整。现置 lower_bound=True，
-    # compare_reports 见到即判 INVALID（不再允许当胜负证据）。
-    if art_cols:
-        missing = check_missing_cols(art_cols, present)
-    else:
-        missing = {"n_model_cols": None, "n_missing": None, "missing": [],
-                   "lower_bound": True,
-                   "message": "⚠ 无法读取模型列集（fail-closed）→ 无法证明口径完整，禁止胜负判定",
-                   "error": _art_err}
+    # 2026-10-27 S2 收敛：缺列护栏单一实现（eval_model.guard_missing_cols）。
+    # 列集不可读 → fail-closed（lower_bound=True → compare_reports 判 INVALID）。
+    missing = guard_missing_cols(art_cols, present, error=_art_err)
     kk = int(k if k is not None else panel.get("top_k") or 5)
     d = frame["date"].to_numpy()
     prim = daily_cs_ic(pred, frame[panel["target"]], d, min_n=min_n)
