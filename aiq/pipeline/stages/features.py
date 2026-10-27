@@ -13,11 +13,25 @@
 from __future__ import annotations
 import logging
 import threading
+import time
+from pathlib import Path
+
 import pandas as pd
 from aiq.data.industry import load_industry_map
 from aiq.data.point_in_time import PointInTimeView
-from aiq.features.pipeline import (CRITICAL_COVERAGE_COLS, compute_features,
-                                   load_sentiment_by_date)
+from aiq.features.pipeline import (CRITICAL_COVERAGE_COLS,
+                                   FEATURE_CONTRACT_VERSION,
+                                   _add_snapshot_features,
+                                   _neutralize_snapshot_features,
+                                   compute_features,
+                                   live_feature_cache_key,
+                                   live_feature_cache_path,
+                                   live_feature_fingerprint,
+                                   live_feature_universe_fp,
+                                   load_live_feature_cache,
+                                   load_sentiment_by_date,
+                                   prune_live_feature_cache,
+                                   save_live_feature_cache)
 from aiq.ml import registry
 from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
@@ -239,6 +253,95 @@ def _critical_coverage(features: pd.DataFrame | None, cfg: dict | None) -> dict:
             "bad": {c: v for c, v in cov.items() if v < thr}}
 
 
+def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
+                               _asof, feature_version: str) -> pd.DataFrame:
+    """特征阶段的全量重计算（原 FeatureStage.run 主体；P1 缓存未命中时调用）。
+
+    2026-10-27 P1 日频特征缓存：这段是 cycle 里 ~6 分钟的重活（情绪窗口 /
+    行业+市场状态 / 估值窗口 / compute_features 全市场重算）。命中缓存时整段
+    跳过，因此抽成函数便于计时与单测；**算法本身零改动**（逐行搬移）。
+    """
+    # P（2026-10-22 审计 B P0-1）：情绪三表按 as-of 窄窗口读取。
+    # 实盘特征帧只有 asof 这一天，旧实现却全表读 621 万行资金流
+    # （53.4s / +5.1GB，是多次 OOM 的最大单笔）。回看 10 个自然日
+    # 足以覆盖周末/节假日（_add_sentiment 只按行日期精确对齐）。
+    _sent_lo = (pd.Timestamp(_asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+    _sent_hi = pd.Timestamp(_asof).strftime("%Y-%m-%d")
+    sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo, end=_sent_hi)
+    # P：市场状态特征（牛熊 regime；实盘宽度/离散度来自当日快照，as-of）
+    # P（2026-10-22 审计 B P0-3）：asof_date 必须与特征行日期一致——旧实现传
+    # wall-clock `ctx.now`，而特征行是数据末日（_asof，盘中=上一交易日 15:00），
+    # 两者差一天 → f_mkt_breadth / f_mkt_dispersion 在盘中周期恒 NaN
+    # （两列都在在模 107 列里、训练覆盖率 1.0 → 推理被钉成训练均值）。
+    from aiq.features.pipeline import (build_market_state,
+                                       build_market_state_from_db)
+    _asof_iso = pd.Timestamp(_asof).date().isoformat()
+    # 2026-10-26 复核闭环（P0-2）：宽度/离散度改由 **daily_bar 窄窗口**直算。
+    # 旧调用传 snapshot 但内存帧**没有 ts 列**、且不传 bars_by_symbol →
+    # 两条分支都不跑 → 两列在生产恒 NaN（训练覆盖率 1.0，推理被钉成
+    # 训练均值 = 因子实盘失效）。
+    # 也不用 snapshot 的数值：快照是"今天盘中"状态，而本行特征属于上一交易日
+    # （_asof），把今天写进昨日会造成日期错配；训练口径本来就是"该行日期的
+    # 已实现状态"，所以这里用该日及之前的历史直算。
+    market_state = build_market_state(
+        view.market_index("000300"), sentiment_by_date=sentiment,
+        snapshot=None, asof_date=None)
+    # 2026-10-26 修复（Codex P1-2）：原先写 `from aiq import registry`，
+    # 项目实际模块是 aiq.ml.registry → ImportError 被吞、版本固定回退 v1；
+    # 切到 v2 后市场宽度/离散度仍从 v1 构造（跨版本混用）。
+    try:
+        _dv_now = registry.current_data_version()
+    except Exception:  # noqa: BLE001
+        _dv_now = "v1"
+    _hist_bd = build_market_state_from_db(
+        ctx.store, _dv_now, _asof_iso, lookback_days=45)
+    for _d, _rec in _hist_bd.items():
+        market_state.setdefault(_d, {}).update(_rec)
+    _ms_row = market_state.get(_asof_iso) or {}
+    _bd_v = _ms_row.get("breadth")
+    _dp_v = _ms_row.get("dispersion")
+    if _bd_v is None or _dp_v is None:
+        logger.warning("市场状态接线异常：%s 的 breadth/dispersion 缺失"
+                       "（历史窗口 %d 天）", _asof_iso, len(_hist_bd))
+    else:
+        logger.info("市场状态接线: %s breadth=%.4f dispersion=%.5f"
+                    "（历史窗口 %d 天）", _asof_iso, _bd_v, _dp_v,
+                    len(_hist_bd))
+    # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
+    # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
+    valuation_by_symbol: dict[str, pd.DataFrame] = {}
+    try:
+        # P0-1（2026-10-22 审计 E §4/§6）：原调用无时间窗口 →
+        # load_valuation_many 把生产 daily_valuation 6,560,728 行整表读进
+        # 内存（dict[str, list[dict]]）再转 5,533 个 DataFrame，是 9-30 停摆
+        # 的内存峰值之一。改为 [asof-120d, asof] 窗口（上界=asof，非 today）。
+        _val = _load_valuation_window(ctx, _asof)
+        for _sym, _rows in _val.items():
+            if not _rows:
+                continue
+            # 防御（pandas 3.0.5 实测）：pd.DataFrame(list[sqlite3.Row]) 得到的是
+            # 0/1 整数列而非列名 → _add_valuation 的 v["trade_date"] KeyError →
+            # 整个估值块被吞成"估值特征全 NaN"。sqlite_store.query 已转 dict，
+            # 但数据层若改成直接返回 Row（新 start/end 签名），这里必须先转 dict。
+            valuation_by_symbol[_sym] = pd.DataFrame(
+                _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
+        logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
+                    len(valuation_by_symbol),
+                    _asof_lo(_asof, _VALUATION_LOAD_LOOKBACK_DAYS),
+                    _asof_hi(_asof))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
+    features = compute_features(getattr(ctx, "asof", ctx.now), view, ctx.universe,
+                                feature_version,
+                                sentiment_by_date=sentiment,
+                                industry_map=load_industry_map(ctx.store),
+                                market_state_by_date=market_state,
+                                valuation_by_symbol=valuation_by_symbol,
+                                industry_momentum_by_date=_build_ind_mom(ctx, _asof),
+                                industry_state_by_date=_build_ind_state(ctx, _asof))
+    return features
+
+
 class FeatureStage(Stage):
     name = "特征"
     fatal = True
@@ -253,6 +356,9 @@ class FeatureStage(Stage):
         # （盘中用昨日收盘打分 = 防未来函数的正确语义）。
         _mx = ctx.store.query_one("SELECT MAX(trade_date) AS mx FROM daily_bar")
         _max_date = _mx["mx"] if _mx and _mx["mx"] else ctx.now.date().isoformat()
+        # P1 日频特征缓存（2026-10-27）：原始数据末日（**不**被下面的行数回退
+        # 修正）作为缓存键的一部分；回退发生在同一数据末日内，不改变源数据。
+        _bars_max_raw = str(_max_date)[:10]
         if _max_date:
             _cnt = ctx.store.query_one(
                 "SELECT COUNT(*) AS n FROM daily_bar WHERE trade_date=?",
@@ -274,86 +380,65 @@ class FeatureStage(Stage):
         ctx.view = view
         ctx.asof = _asof
         feature_version = registry.gen_feature_version()
-        # P（2026-10-22 审计 B P0-1）：情绪三表按 as-of 窄窗口读取。
-        # 实盘特征帧只有 asof 这一天，旧实现却全表读 621 万行资金流
-        # （53.4s / +5.1GB，是多次 OOM 的最大单笔）。回看 10 个自然日
-        # 足以覆盖周末/节假日（_add_sentiment 只按行日期精确对齐）。
-        _sent_lo = (pd.Timestamp(_asof) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-        _sent_hi = pd.Timestamp(_asof).strftime("%Y-%m-%d")
-        sentiment = load_sentiment_by_date(ctx.store, start=_sent_lo, end=_sent_hi)
-        # P：市场状态特征（牛熊 regime；实盘宽度/离散度来自当日快照，as-of）
-        # P（2026-10-22 审计 B P0-3）：asof_date 必须与特征行日期一致——旧实现传
-        # wall-clock `ctx.now`，而特征行是数据末日（_asof，盘中=上一交易日 15:00），
-        # 两者差一天 → f_mkt_breadth / f_mkt_dispersion 在盘中周期恒 NaN
-        # （两列都在在模 107 列里、训练覆盖率 1.0 → 推理被钉成训练均值）。
-        from aiq.features.pipeline import (build_market_state,
-                                           build_market_state_from_db)
-        _asof_iso = pd.Timestamp(_asof).date().isoformat()
-        # 2026-10-26 复核闭环（P0-2）：宽度/离散度改由 **daily_bar 窄窗口**直算。
-        # 旧调用传 snapshot 但内存帧**没有 ts 列**、且不传 bars_by_symbol →
-        # 两条分支都不跑 → 两列在生产恒 NaN（训练覆盖率 1.0，推理被钉成
-        # 训练均值 = 因子实盘失效）。
-        # 也不用 snapshot 的数值：快照是"今天盘中"状态，而本行特征属于上一交易日
-        # （_asof），把今天写进昨日会造成日期错配；训练口径本来就是"该行日期的
-        # 已实现状态"，所以这里用该日及之前的历史直算。
-        market_state = build_market_state(
-            view.market_index("000300"), sentiment_by_date=sentiment,
-            snapshot=None, asof_date=None)
-        # 2026-10-26 修复（Codex P1-2）：原先写 `from aiq import registry`，
-        # 项目实际模块是 aiq.ml.registry → ImportError 被吞、版本固定回退 v1；
-        # 切到 v2 后市场宽度/离散度仍从 v1 构造（跨版本混用）。
+        # ---- P1 日频特征缓存（2026-10-27）：同一 asof 的第 2~4 个盘中周期复用 ----
+        # 生产实测：单次 cycle ~8 分钟里 ~6 分钟在特征阶段。asof（上一完整
+        # 交易日 15:00）与源表不变时 compute_features 的结果逐位相同；命中即
+        # 跳过下面全部重活。**快照特征不缓存**：命中后用当前周期快照重算两列
+        # 并重新中性化。任何缓存异常都降级为"未命中重算"（缓存不允许让周期失败）。
         try:
-            _dv_now = registry.current_data_version()
+            _dv_live = registry.current_data_version()
         except Exception:  # noqa: BLE001
-            _dv_now = "v1"
-        _hist_bd = build_market_state_from_db(
-            ctx.store, _dv_now, _asof_iso, lookback_days=45)
-        for _d, _rec in _hist_bd.items():
-            market_state.setdefault(_d, {}).update(_rec)
-        _ms_row = market_state.get(_asof_iso) or {}
-        _bd_v = _ms_row.get("breadth")
-        _dp_v = _ms_row.get("dispersion")
-        if _bd_v is None or _dp_v is None:
-            logger.warning("市场状态接线异常：%s 的 breadth/dispersion 缺失"
-                           "（历史窗口 %d 天）", _asof_iso, len(_hist_bd))
-        else:
-            logger.info("市场状态接线: %s breadth=%.4f dispersion=%.5f"
-                        "（历史窗口 %d 天）", _asof_iso, _bd_v, _dp_v,
-                        len(_hist_bd))
-        # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
-        # ——否则估值特征列全 NaN，估值因子实盘失效（训练有、推理无 = 分布错位）
-        valuation_by_symbol: dict[str, pd.DataFrame] = {}
+            _dv_live = "v1"
+        _cache_key = ""
+        _cache_path = None
+        features = None
+        _t_cache = time.perf_counter()
         try:
-            # P0-1（2026-10-22 审计 E §4/§6）：原调用无时间窗口 →
-            # load_valuation_many 把生产 daily_valuation 6,560,728 行整表读进
-            # 内存（dict[str, list[dict]]）再转 5,533 个 DataFrame，是 9-30 停摆
-            # 的内存峰值之一。改为 [asof-120d, asof] 窗口（上界=asof，非 today）。
-            _val = _load_valuation_window(ctx, _asof)
-            for _sym, _rows in _val.items():
-                if not _rows:
-                    continue
-                # 防御（pandas 3.0.5 实测）：pd.DataFrame(list[sqlite3.Row]) 得到的是
-                # 0/1 整数列而非列名 → _add_valuation 的 v["trade_date"] KeyError →
-                # 整个估值块被吞成"估值特征全 NaN"。sqlite_store.query 已转 dict，
-                # 但数据层若改成直接返回 Row（新 start/end 签名），这里必须先转 dict。
-                valuation_by_symbol[_sym] = pd.DataFrame(
-                    _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
-            logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
-                        len(valuation_by_symbol),
-                        _asof_lo(_asof, _VALUATION_LOAD_LOOKBACK_DAYS),
-                        _asof_hi(_asof))
+            _fp = live_feature_fingerprint(ctx.store, _dv_live)
+            _cache_key = live_feature_cache_key(
+                _asof, _dv_live, FEATURE_CONTRACT_VERSION, _bars_max_raw,
+                _fp, live_feature_universe_fp(ctx.universe),
+                config_fp=str(_valuation_window_years(ctx.cfg)))
+            _cache_dir = Path(str(((ctx.cfg or {}).get("paths") or {})
+                                  .get("data_dir") or ".")) / "cache"
+            _cache_path = live_feature_cache_path(_cache_dir, _cache_key)
+            features = load_live_feature_cache(_cache_path, key=_cache_key)
         except Exception as _e:  # noqa: BLE001
-            logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
-        features = compute_features(getattr(ctx, "asof", ctx.now), view, ctx.universe,
-                                    feature_version,
-                                    sentiment_by_date=sentiment,
-                                    industry_map=load_industry_map(ctx.store),
-                                    market_state_by_date=market_state,
-                                    valuation_by_symbol=valuation_by_symbol,
-                                    industry_momentum_by_date=_build_ind_mom(ctx, _asof),
-                                    industry_state_by_date=_build_ind_state(ctx, _asof))
+            logger.warning("日频特征缓存检查失败（按未命中重算）: %s", _e)
+            features = None
+        if features is not None:
+            # 快照特征不进缓存：用本次周期快照覆盖 + 与重算路径同序中性化
+            features = _add_snapshot_features(features, view.snapshot())
+            features = _neutralize_snapshot_features(features)
+            features.attrs["feature_version"] = feature_version
+            logger.info("特征缓存命中：key=%s 耗时=%.2fs 行数=%d",
+                        _cache_key, time.perf_counter() - _t_cache, len(features))
+        else:
+            _t_compute = time.perf_counter()
+            features = _compute_features_uncached(ctx, view, _asof, feature_version)
+            _dt_compute = time.perf_counter() - _t_compute
+            if features is None or features.empty:
+                raise CycleFatal("特征计算为空")
+            if _cache_path is not None:
+                try:
+                    save_live_feature_cache(
+                        _cache_path, features, key=_cache_key,
+                        asof=pd.Timestamp(_asof).strftime("%Y-%m-%d"),
+                        feature_version=feature_version)
+                    _n_pruned = prune_live_feature_cache(_cache_path.parent)
+                    logger.info(
+                        "特征缓存重算：key=%s 耗时=%.2fs 行数=%d（写入缓存，清理 %d 份）",
+                        _cache_key, _dt_compute, len(features), _n_pruned)
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning("日频特征缓存写入失败（不影响本周期）: %s", _e)
+            else:
+                logger.info("特征缓存重算：key=（缓存不可用）耗时=%.2fs 行数=%d",
+                            _dt_compute, len(features))
         if features is None or features.empty:
             raise CycleFatal("特征计算为空")
+        # 命中/重算两条路径的 attrs 对齐（gen_feature_version 每次调用不同；
+        # 缓存帧与重算帧在 attrs 上也要一致，否则等价性断言会因元数据失败）
+        features.attrs["feature_version"] = feature_version
         # ---- 额外因子（缓存后置，**必须与训练路径同口径**）----
         # 训练侧在 compute_features_cached 之后调用 add_extra_factors；推理侧若不做
         # 同样的事，模型里那些列在实盘就是缺失 → lgb_predict 直接失败或全 NaN。

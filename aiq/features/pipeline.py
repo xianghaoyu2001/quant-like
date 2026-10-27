@@ -1327,6 +1327,225 @@ def feature_cache_path(data_dir, data_version: str) -> "Path":
     return _Path(data_dir) / "cache" / f"features_{key}.pkl"
 
 
+# ---------------------------------------------------------------------------
+# 日内「日频特征」缓存（P1 提效，2026-10-27）
+# ---------------------------------------------------------------------------
+# 生产实测：单次 cycle ~8 分钟，其中 ~6 分钟耗在特征阶段（bars_bulk_map +
+# 行业/市场状态 + compute_features 全市场重算）。而**同一交易日的第 2~4 个
+# 盘中周期**里 asof（上一完整交易日 15:00）与源表都没变 → compute_features
+# 的结果逐位相同，却每周期重算一遍。
+#
+# 这里缓存 compute_features 的产物（已切片到 asof 当日、覆盖 ctx.universe）：
+#   * 缓存键 = (asof, data_version, FEATURE_CONTRACT_VERSION, daily_bar 最大日期,
+#     源表指纹, universe 指纹, 特征相关配置指纹)；任一变化即失效重算；
+#   * **盘中快照列不进缓存**：落盘前把 f_change_pct_today / f_turnover_today
+#     置 NaN，命中后用当前周期快照重算（_add_snapshot_features + 中性化）；
+#   * 滚动保留最近 LIVE_FEATURE_CACHE_KEEP 份（按 asof 新→旧），防占满磁盘。
+#
+# 正确性不变量：命中帧与重算帧必须逐位一致（tests/test_live_feature_cache.py
+# 用 pandas.testing.assert_frame_equal 锁住）。任何缓存异常 → 按未命中重算，
+# 不允许因缓存本身让周期失败。
+LIVE_FEATURE_CACHE_PREFIX = "live_features_"
+LIVE_FEATURE_CACHE_KEEP = 5
+# 盘中快照类特征：不缓存（每次用当前快照重算）
+LIVE_SNAPSHOT_COLS: tuple[str, ...] = ("f_change_pct_today", "f_turnover_today")
+
+# 参与指纹的源表（表名, 时间列, 是否带 data_version 列）。
+# 前 4 张是需求指定；limit_up_pool / lhb_record 会直接改变情绪特征
+# （f_is_zt / f_zt_* / f_lhb_*），asof 之后回填也必须让缓存失效，故一并纳入
+# （两表都很小，查询成本可忽略）。
+_LIVE_FP_TABLES: tuple[tuple[str, str, bool], ...] = (
+    ("daily_bar", "trade_date", True),
+    ("daily_valuation", "trade_date", True),
+    ("fundamental", "announce_date", True),
+    ("fund_flow_daily", "trade_date", False),
+    ("limit_up_pool", "trade_date", False),
+    ("lhb_record", "trade_date", False),
+)
+
+
+# 指纹进程内 memo：键 = 主库/WAL 文件的 (size, mtime_ns) + data_version。
+# 动机（2026-10-27 实测，生产库 5GB）：6 张表的 COUNT(*) 热态合计 ~5.8s、冷态
+# ~49s。同日第 2~4 个周期 / replay 逐日回放时源表根本没变，不该反复扫全表；
+# 文件 stat 变化 ⇒ 一定有写入 ⇒ 重算完整指纹。memo 只影响"是否重算指纹"，
+# 写进缓存键的仍是 count+max 的内容哈希。
+_LIVE_FP_MEMO: dict[str, object] = {}
+
+
+def live_source_hints(store) -> dict:
+    """数据文件写入指纹（廉价）：(db, -wal, -shm) 的 size + mtime_ns。
+
+    任何写入（含其他进程/回填）都会改变 WAL 或主库的 size/mtime → 提示"源可能
+    变了"；配合 count+max 指纹使用：hints 不变 → 直接复用上次指纹（省 ~5.8s/次），
+    hints 变化 → 重算完整指纹判断是否真的变了。
+    """
+    from pathlib import Path as _P
+    _db = getattr(store, "db_path", None)
+    if not _db:
+        return {}
+    _out: dict[str, tuple[int, int]] = {}
+    for _tag, _suffix in (("db", ""), ("wal", "-wal"), ("shm", "-shm")):
+        try:
+            _st = _P(str(_db) + _suffix).stat()
+            _out[_tag] = (int(_st.st_size), int(_st.st_mtime_ns))
+        except Exception:  # noqa: BLE001
+            _out[_tag] = (0, 0)
+    return _out
+
+
+def live_feature_fingerprint(store, data_version: str) -> str:
+    """源表内容指纹：每表一行 COUNT(*) + MAX(date)，合成 md5。
+
+    2026-10-27 P1 日频特征缓存：任何一张源表追加/回填/修订都会改变
+    count 或 max(date) → 缓存键变化 → 失效重算（避免"缓存只看数量不看
+    内容"的旧坑）。单表查询失败按 "err" 计入（宁可失效，不可误命中）。
+    进程内 memo 命中（见 live_source_hints）时不重复扫表。
+    """
+    import hashlib as _hl
+    _hints = live_source_hints(store)
+    _memo_key = ""
+    if _hints:
+        _memo_key = "|".join(f"{k}={v[0]},{v[1]}"
+                             for k, v in sorted(_hints.items()))
+        _memo_key += f"|dv={data_version}"
+        if _LIVE_FP_MEMO.get("k") == _memo_key:
+            return str(_LIVE_FP_MEMO.get("v") or "")
+    parts: list[str] = []
+    for _tbl, _col, _has_dv in _LIVE_FP_TABLES:
+        try:
+            if _has_dv:
+                _row = store.query_one(
+                    f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl} "
+                    "WHERE data_version=?", (str(data_version),)) or {}
+            else:
+                _row = store.query_one(
+                    f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl}") or {}
+            parts.append(f"{_tbl}:{int(_row.get('n') or 0)}:"
+                         f"{_row.get('mx') or ''}")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("特征缓存指纹查询失败 %s: %s", _tbl, _e)
+            parts.append(f"{_tbl}:err")
+    _fp = _hl.md5("|".join(parts).encode()).hexdigest()[:16]
+    if _memo_key:
+        _LIVE_FP_MEMO.update({"k": _memo_key, "v": _fp})
+    return _fp
+
+
+def live_feature_universe_fp(universe: Sequence[str]) -> str:
+    """股票池指纹（main/star 双轨同一 asof 时缓存不能串读）。"""
+    import hashlib as _hl
+    raw = ",".join(sorted(str(s) for s in (universe or [])))
+    return _hl.md5(raw.encode()).hexdigest()[:8]
+
+
+def live_feature_cache_key(asof, data_version: str, contract_version: str,
+                           bars_max_date: str, fingerprint: str,
+                           universe_fp: str = "",
+                           config_fp: str = "") -> str:
+    """缓存键：(asof, dv, 契约版本, 日线末日, 源指纹, 股票池, 配置指纹) → md5[:16]。"""
+    import hashlib as _hl
+    raw = "|".join([
+        pd.Timestamp(asof).strftime("%Y-%m-%dT%H:%M"),
+        str(data_version or ""),
+        str(contract_version or ""),
+        str(bars_max_date or "")[:10],
+        str(fingerprint or ""),
+        str(universe_fp or ""),
+        str(config_fp or ""),
+    ])
+    return _hl.md5(raw.encode()).hexdigest()[:16]
+
+
+def live_feature_cache_path(cache_dir, key: str):
+    """缓存文件路径：<cache_dir>/live_features_<key>.pkl。"""
+    from pathlib import Path as _Path
+    return _Path(cache_dir) / f"{LIVE_FEATURE_CACHE_PREFIX}{key}.pkl"
+
+
+def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
+                            key: str, asof: str,
+                            feature_version: str = "") -> None:
+    """落盘一份日频特征缓存（原子写；快照列置 NaN —— 快照不进缓存）。"""
+    import pickle
+    from pathlib import Path as _Path
+    _p = _Path(cache_path)
+    _p.parent.mkdir(parents=True, exist_ok=True)
+    _frame = features.copy()
+    for _c in LIVE_SNAPSHOT_COLS:          # 快照特征不缓存
+        if _c in _frame.columns:
+            _frame[_c] = np.nan
+    _payload = {
+        "key": str(key),
+        "asof": str(asof)[:10],
+        "feature_version": str(feature_version or ""),
+        "rows": int(len(_frame)),
+        "cols": list(_frame.columns),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "frame": _frame,
+    }
+    _tmp = _p.with_suffix(_p.suffix + ".tmp")
+    with open(_tmp, "wb") as _f:
+        pickle.dump(_payload, _f, protocol=pickle.HIGHEST_PROTOCOL)
+    _tmp.replace(_p)                       # 原子替换：进程被杀不留半个文件
+
+
+def load_live_feature_cache(cache_path, *, key: str) -> pd.DataFrame | None:
+    """读取缓存；不存在/键不符/损坏 → None（调用方按未命中重算）。"""
+    import pickle
+    from pathlib import Path as _Path
+    _p = _Path(cache_path)
+    if not _p.exists():
+        return None
+    try:
+        with open(_p, "rb") as _f:
+            _payload = pickle.load(_f)
+        if not isinstance(_payload, dict):
+            return None
+        if str(_payload.get("key")) != str(key):
+            return None                    # 键不符（hash 截断/手工改名）→ 不串读
+        _frame = _payload.get("frame")
+        if not isinstance(_frame, pd.DataFrame) or _frame.empty:
+            return None
+        return _frame
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("日频特征缓存读取失败（按未命中原样重算）: %s", _e)
+        return None
+
+
+def prune_live_feature_cache(cache_dir,
+                             keep: int = LIVE_FEATURE_CACHE_KEEP) -> int:
+    """滚动清理：只保留最近 keep 份（按 asof 新→旧，其次 mtime）。返回删除数。"""
+    import pickle
+    from pathlib import Path as _Path
+    try:
+        _files = list(_Path(cache_dir).glob(f"{LIVE_FEATURE_CACHE_PREFIX}*.pkl"))
+    except Exception:  # noqa: BLE001
+        return 0
+    if len(_files) <= max(1, int(keep)):
+        return 0
+    _metas = []
+    for _p in _files:
+        _asof = ""
+        try:
+            with open(_p, "rb") as _f:
+                _asof = str((pickle.load(_f) or {}).get("asof") or "")
+        except Exception:  # noqa: BLE001
+            _asof = ""
+        try:
+            _metas.append((_asof, _p.stat().st_mtime, _p))
+        except Exception:  # noqa: BLE001
+            continue
+    _metas.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    _deleted = 0
+    for _, _, _p in _metas[max(1, int(keep)):]:
+        try:
+            _p.unlink()
+            _deleted += 1
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("特征缓存清理失败 %s: %s", _p, _e)
+    return _deleted
+
+
 def _incr_worker_payload(payload: dict) -> list[dict]:
     """进程池 worker（模块级——Windows spawn 可 pickle；每任务只带自己块的 bars）。"""
     from aiq.features import technical as _tech

@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""P1 日频特征缓存（2026-10-27）回归锁。
+
+生产实测：单次 cycle ~8 分钟里 ~6 分钟耗在特征阶段；而同一交易日的第 2~4 个
+盘中周期里 asof（上一完整交易日 15:00）与源表都没变 → compute_features 结果
+逐位相同。本文件锁定：
+
+  ① 同 asof 两次调用结果 DataFrame 完全相等（pandas.testing.assert_frame_equal）；
+  ② 源表指纹变化（任一张参与指纹的表追加数据）→ 缓存失效、重算；
+  ③ 快照特征不缓存（缓存文件里 f_change_pct_today/f_turnover_today 全 NaN；
+     命中后用当前快照重算，快照变化则列值变化）；
+  ④ 滚动清理只保留最近 keep 份（按 asof 新→旧）。
+
+测试用最小真实库（2 只股票 + 指数 000300 的 130 根日线）：FeatureStage.run
+完整跑一遍（含 compute_features 全链路），第二次调用必须命中缓存。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import aiq.ml.registry as registry
+from aiq.pipeline.stages import features as features_stage
+from aiq.pipeline.stages.features import FeatureStage
+
+DV = "v1"
+SYMBOLS = ["600000", "600001"]
+INDEX = "000300"
+
+
+# ---------------------------------------------------------------------------
+# 最小行情库 + 假 ctx
+# ---------------------------------------------------------------------------
+def _bar_rows(sym: str, dates, base: float, amount: bool = True):
+    rows = []
+    for i, d in enumerate(dates):
+        close = base * (1.0 + 0.001 * i)
+        rows.append({"symbol": sym, "trade_date": d, "open": close * 0.999,
+                     "high": close * 1.01, "low": close * 0.99,
+                     "close": close, "volume": 1_000_000.0,
+                     "amount": (1e7 if amount else None)})
+    return rows
+
+
+def _seed_market(store, dates) -> None:
+    rows = []
+    for sym in SYMBOLS:
+        rows.extend(_bar_rows(sym, dates, 10.0))
+    store.upsert_bars(rows, DV, source="eastmoney")
+    # 指数（000300 不在 instrument；index_guard 按"无成交量约束"判定为指数）
+    store.upsert_bars(_bar_rows(INDEX, dates, 4000.0), DV, source="eastmoney")
+    store.executemany(
+        "INSERT OR REPLACE INTO instrument(symbol, name, board, list_date, "
+        "delist_date, is_st, status, industry) VALUES(?,?,?,?,?,?,?,?)",
+        [(s, f"股票{s}", s[:3], None, None, 0, "active", "银行")
+         for s in SYMBOLS])
+
+
+class _MiniCtx:
+    """够 FeatureStage.run 用的最小 ctx（不依赖 CycleContext 的其余字段）。"""
+
+    def __init__(self, store, cfg, universe, now, snapshot=None):
+        self.store = store
+        self.cfg = cfg
+        self.universe = list(universe)
+        self.now = now
+        self.snapshot = snapshot
+        self.features = None
+        self.view = None
+        self.asof = None
+        self.progs: list[tuple] = []
+
+    def prog(self, *args, **kwargs):
+        self.progs.append((args, kwargs))
+
+
+@pytest.fixture
+def live_env(tmp_path, store, monkeypatch):
+    """(store, cfg, dates, patch_registry) —— 130 根日线 + 已 patch 的版本号。"""
+    dates = pd.bdate_range("2025-08-01", periods=130).strftime("%Y-%m-%d").tolist()
+    _seed_market(store, dates)
+    monkeypatch.setattr(registry, "current_data_version", lambda: DV)
+    monkeypatch.setattr(registry, "gen_feature_version", lambda: "live_test")
+    cfg = {
+        "paths": {"data_dir": str(tmp_path), "db_file": "test.db"},
+        "ml": {"valuation_window_years": 3, "min_critical_coverage": 0.0,
+               "critical_coverage_fatal": False},
+    }
+    # now 晚于最后交易日 → FeatureStage 回退 asof 到数据末日 15:00
+    now = _dt.datetime.combine(
+        pd.Timestamp(dates[-1]).date() + pd.Timedelta(days=3), _dt.time(10, 0))
+    return store, cfg, dates, now
+
+
+def _ctx(store, cfg, now, snapshot=None) -> _MiniCtx:
+    return _MiniCtx(store, cfg, SYMBOLS, now, snapshot=snapshot)
+
+
+def _snapshot(change_pct: float):
+    return pd.DataFrame({
+        "symbol": SYMBOLS,
+        "change_pct": [change_pct, -change_pct],
+        "turnover_rate": [1.0, 2.0],
+    })
+
+
+def _cache_files(tmp_path) -> list[Path]:
+    return sorted((Path(tmp_path) / "cache").glob("live_features_*.pkl"))
+
+
+# ---------------------------------------------------------------------------
+# ① 同 asof 两次调用：逐位相等，且第二次不再调用 compute_features
+# ---------------------------------------------------------------------------
+def test_same_asof_two_runs_identical_and_second_hits_cache(
+        live_env, tmp_path, monkeypatch, caplog):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx1 = _ctx(store, cfg, now, snapshot=_snapshot(1.5))
+        stage.run(ctx1)
+        first = ctx1.features.copy(deep=True)
+        files_after_first = _cache_files(tmp_path)
+        assert len(files_after_first) == 1, "首次未命中后应写出 1 份缓存"
+
+        # 第二次：把 compute_features 换成"一调用就爆炸"，证明走的是缓存
+        def _boom(*a, **kw):  # noqa: ARG001
+            raise AssertionError("缓存命中时不应重算 compute_features")
+
+        monkeypatch.setattr(features_stage, "compute_features", _boom)
+        ctx2 = _ctx(store, cfg, now, snapshot=_snapshot(1.5))
+        stage.run(ctx2)
+    second = ctx2.features.copy(deep=True)
+
+    pd.testing.assert_frame_equal(first, second)
+    logs = "".join(r.getMessage() for r in caplog.records)
+    assert "特征缓存命中" in logs, f"命中日志缺失：{logs[:500]}"
+
+
+# ---------------------------------------------------------------------------
+# ② 源表指纹变化 → 失效重算（并写出新的缓存文件）
+# ---------------------------------------------------------------------------
+def test_fingerprint_change_invalidates_cache(
+        live_env, tmp_path, monkeypatch, caplog):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    ctx1 = _ctx(store, cfg, now)
+    stage.run(ctx1)
+    assert len(_cache_files(tmp_path)) == 1
+
+    # 改一张参与指纹的表（daily_valuation 追加一行 → count/max 变化）
+    store.upsert_valuation([{
+        "symbol": "600000", "trade_date": dates[-1], "pe_ttm": 12.0,
+        "pb_mrq": 1.2, "ps_ttm": None, "turnover_rate": 0.01,
+        "market_cap": 1e10}], DV)
+
+    calls = []
+    orig = features_stage.compute_features
+
+    def _counting(*a, **kw):
+        calls.append(1)
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(features_stage, "compute_features", _counting)
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx2 = _ctx(store, cfg, now)
+        stage.run(ctx2)
+    assert calls, "指纹变化后必须重算（但走了缓存）"
+    assert len(_cache_files(tmp_path)) == 2, "新 asof 不变但键变化 → 应保留新旧两份"
+    logs = "".join(r.getMessage() for r in caplog.records)
+    assert "特征缓存重算" in logs
+
+
+# ---------------------------------------------------------------------------
+# ③ 快照特征不缓存：缓存文件里两列为 NaN；命中后用当前快照重算
+# ---------------------------------------------------------------------------
+def test_snapshot_features_are_not_cached(live_env, tmp_path, monkeypatch):
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    # 首次：快照 +3%/-3%
+    stage.run(_ctx(store, cfg, now, snapshot=_snapshot(3.0)))
+
+    # 缓存文件里快照列必须全 NaN（= 快照信息没有落盘）
+    p = _cache_files(tmp_path)[0]
+    with open(p, "rb") as fh:
+        payload = pickle.load(fh)
+    for col in ("f_change_pct_today", "f_turnover_today"):
+        assert col in payload["frame"].columns
+        assert payload["frame"][col].isna().all(), f"快照列 {col} 被写进缓存"
+
+    # 第二次：换快照 -5%/+5% → 命中缓存但快照列必须反映新值
+    def _boom(*a, **kw):  # noqa: ARG001
+        raise AssertionError("缓存命中时不应重算 compute_features")
+
+    monkeypatch.setattr(features_stage, "compute_features", _boom)
+    ctx2 = _ctx(store, cfg, now, snapshot=_snapshot(-5.0))
+    stage.run(ctx2)
+    got = ctx2.features.set_index("symbol")["f_change_pct_today"]
+    # 中性化后 -5 与 +5 的均值是 0 → 两股分别约 -5 / +5（float32 精度）
+    assert got.loc["600000"] < -4.0
+    assert got.loc["600001"] > 4.0
+
+
+# ---------------------------------------------------------------------------
+# ④ 滚动清理只保留最近 N 份（按 asof）
+# ---------------------------------------------------------------------------
+def test_prune_keeps_latest_n(tmp_path):
+    from aiq.features.pipeline import (live_feature_cache_path,
+                                       prune_live_feature_cache,
+                                       save_live_feature_cache)
+    frame = pd.DataFrame({"symbol": ["600000"], "date": ["2026-01-01"],
+                          "f_ret_1": [0.01]})
+    for i in range(7):
+        asof = f"2026-01-{i + 1:02d}"
+        path = live_feature_cache_path(tmp_path / "cache", f"key{i}")
+        save_live_feature_cache(path, frame, key=f"key{i}", asof=asof)
+    assert len(_cache_files(tmp_path)) == 7
+    deleted = prune_live_feature_cache(tmp_path / "cache", keep=5)
+    assert deleted == 2
+    left = _cache_files(tmp_path)
+    assert len(left) == 5
+    # 留的是 asof 最新的 5 份（01-03..01-07）
+    asofs = []
+    for p in left:
+        with open(p, "rb") as fh:
+            asofs.append(pickle.load(fh)["asof"])
+    assert sorted(asofs) == [f"2026-01-{i:02d}" for i in range(3, 8)]
+
+
+# ---------------------------------------------------------------------------
+# 键/指纹函数（单元级）
+# ---------------------------------------------------------------------------
+def test_cache_key_components(live_env):
+    from aiq.features.pipeline import (FEATURE_CONTRACT_VERSION,
+                                       live_feature_cache_key,
+                                       live_feature_universe_fp)
+    base = live_feature_cache_key("2026-01-29 15:00", DV,
+                                  FEATURE_CONTRACT_VERSION, "2026-01-29",
+                                  "fp1", "uni1", "3")
+    same = live_feature_cache_key("2026-01-29 15:00", DV,
+                                  FEATURE_CONTRACT_VERSION, "2026-01-29",
+                                  "fp1", "uni1", "3")
+    assert base == same
+    for variant in (
+            live_feature_cache_key("2026-01-30 15:00", DV,
+                                   FEATURE_CONTRACT_VERSION, "2026-01-29",
+                                   "fp1", "uni1", "3"),
+            live_feature_cache_key("2026-01-29 15:00", "v2",
+                                   FEATURE_CONTRACT_VERSION, "2026-01-29",
+                                   "fp1", "uni1", "3"),
+            live_feature_cache_key("2026-01-29 15:00", DV, "2026-10-26",
+                                   "2026-01-30", "fp2", "uni2", "3")):
+        assert variant != base
+    assert live_feature_universe_fp(SYMBOLS) ==         live_feature_universe_fp(list(reversed(SYMBOLS)))
+    assert live_feature_universe_fp(SYMBOLS) != live_feature_universe_fp(["600000"])
+
+
+def test_fingerprint_changes_when_source_table_changes(live_env):
+    from aiq.features.pipeline import live_feature_fingerprint
+    store, cfg, dates, now = live_env
+    fp1 = live_feature_fingerprint(store, DV)
+    assert fp1 == live_feature_fingerprint(store, DV)
+    # 追加一行到 fund_flow_daily（无 data_version 列的表也参与指纹）
+    store.executemany(
+        "INSERT OR REPLACE INTO fund_flow_daily(trade_date, symbol, main_net) "
+        "VALUES(?,?,?)", [(dates[-1], "600000", 1.0)])
+    fp2 = live_feature_fingerprint(store, DV)
+    assert fp1 != fp2, "源表追加数据后指纹必须变化"
