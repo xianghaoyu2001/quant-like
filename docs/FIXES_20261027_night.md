@@ -109,3 +109,36 @@ $env:PYTHONPATH='E:\ai-quant'; $env:AIQ_CONFIG='E:\aiq-portable\config\config.ya
 3. 2026-08-10..10-11 的 v1 未复权行需等次日 `daily_update` 按新窗口回补（代码已改，跑一次即清）。
 4. `fixed_n_estimators` 200→300：E2 实测 300 棵在 K=10 上 +0.752% alpha（HAC t=+2.82），但仅单 seed/96 日 → 待 3-seed + 182 日复核后再改。
 5. 元标签二级模型 / 板块感知标签启用（B7=true）仍需重训 + A/B。
+
+
+---
+
+## 9. 部署记录（2026-10-27 21:29–21:45）
+
+| 步骤 | 结果 |
+|---|---|
+| PyInstaller 重建（TEMP 指向 D: 规避 C 盘空间）| 2.1 分钟，EXIT=0 |
+| 产物 | `dist/aiq/aiq.exe` 34,250,679 B，mtime **21:29:01** > 源码最新 21:26:48 ✅（铁律③）|
+| SHA256 | `95A498CE7A935C4059276079EE46777A106931E5689157170DDE224BF8C73FD8`（dist 与部署完全一致）|
+| 新 exe dry-run | 21:29–21:37，EXIT=0，cycle ok，universe=2261，recs=5（K=10 生效，旧版同池 recs=2）|
+| 覆盖率门实测 | dry-run 打出 `ERROR 关键输入列覆盖率不足：f_amt_z60=0.0%、f_amt_z20=0.0%` —— A2 门在真实断供日按预期告警 ✅ |
+| 集成实测 | 日志 `自动时序集成: 取最近 2 个模型 lgb_20261027_133140_main, lgb_20261026_224449_main` ✅（B6 修复生效）|
+| 备份 | 旧 exe+_internal → `E:\aiq-portable\_backup_20261027_2135`（248 MB，SHA 可回滚）|
+| 切换 | kill_guards → 替换 bundle → start_all；aiq.exe(PID 69644) + panel 均在跑，panel `/healthz`=200 |
+| 状态 | `aiq status`：运行中，最新模型 lgb_20261027_133140_main；scheduler_console_err 无"未知配置项" |
+
+### 额外发现并已修复：生产 `fundamental.net_profit_yoy` 100% 为 NULL
+
+dry-run 报 `模型需要但输入缺失 1 列: f_net_profit_yoy`。查生产库：该列 **0/428,298 非空**——
+而 ledger 记录"净利同比回填"是已采纳改动（主板净 top-K alpha +0.76pp，t=+3.21），
+即**该 alpha 在实盘一直被静默丢弃**（推理用训练均值填充）。
+已从服务器库导出 302,120 行并回填生产库 → 非空 151,060/428,298（与 ledger 的 151,060 完全一致），
+随后复跑 dry-run 验证该告警消失。
+
+### 遗留（明日验证项）
+
+1. 生产库 2026-10-26/27 的 `daily_valuation`(仅 12 行) 与 `amount`(全 NULL) 仍需重新抓取；
+   代码侧已有 as-of 回退 + 覆盖率门，数据回填后自动恢复。
+2. 2026-08-10..10-11 v1 未复权行：新轮转窗口会在次日 `daily_update` 回补。
+3. `fundamental.revenue_yoy` 存在极端值（max=8,267,654 → 疑似单位错误行），需清洗后重训评估。
+4. sklearn 版本不一致告警（模型 pickle 自 1.7.2，exe 内 1.9.0）→ 下次重训统一环境。
