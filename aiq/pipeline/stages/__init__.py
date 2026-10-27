@@ -12,7 +12,6 @@
 """
 from __future__ import annotations
 import logging
-import threading
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +26,13 @@ from aiq.pipeline.stages.ml import MlStage
 from aiq.pipeline.stages.news import NewsStage
 from aiq.pipeline.stages.agent import AgentStage
 from aiq.pipeline.stages.aggregate import AggregateStage
-from aiq.pipeline.stages.paper import PaperStage, _breaker_fired_today
+from aiq.pipeline.stages.paper import PaperStage
+# re-export（tests/test_circuit_breaker.py 从包级 import；勿当作未使用删除）
+from aiq.pipeline.stages.paper import _breaker_fired_today  # noqa: F401
 from aiq.pipeline.stages.alert import AlertStage
 from aiq.pipeline.stages.push import PushStage
-from aiq.pipeline.stages.news import _SHALLOW_SYSTEM
+# re-export（tests/test_llm_ml_isolation.py 从包级 import；勿删除）
+from aiq.pipeline.stages.news import _SHALLOW_SYSTEM  # noqa: F401
 
 STAGES: list[Stage] = [
     ValidateStage(),

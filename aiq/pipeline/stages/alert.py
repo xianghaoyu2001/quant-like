@@ -1,18 +1,9 @@
-"""周期阶段化管线（P0-5）——run_cycle 的拆解实现。
+"""持仓盘中异动告警（跌幅超阈值即时推送）。
 
-原 cycle.py 是 400+ 行单函数、10 个阶段靠注释分隔、巨型 try/except。
-本模块把每个阶段抽为独立 Stage 类：
-  - 每阶段独立 try/except 降级（致命阶段抛 CycleFatal 终止周期）；
-  - 每阶段独立可测（直接实例化传 fake ctx）；
-  - 每阶段可配置跳过（config stages.<name>: false）。
-对外 API 不变：run_cycle(now, dry_run, force) 在 cycle.py 保留薄壳。
-
-阶段顺序：校验 → 快照 → 股票池 → 特征 → ML → LLM 池/新闻 → 智能体 → 聚合
-→ 模拟盘 → 盘中告警 → 推送。
+管线总览/阶段顺序/降级语义的唯一权威：aiq.pipeline.stages.__init__。
 """
 from __future__ import annotations
 import logging
-import threading
 from aiq.pipeline.stages._shared import CycleContext, Stage
 
 logger = logging.getLogger(__name__)
@@ -28,7 +19,6 @@ class AlertStage(Stage):
             thr = float(ctx.cfg["push"].get("alert_drop_pct", 3.0))
             if thr <= 0 or ctx.snapshot is None or ctx.snapshot.empty:
                 return
-            from aiq.notify.weixin_channel import WeixinChannel
             today = ctx.now.strftime("%Y-%m-%d")
             alerts = {r["symbol"] for r in ctx.store.query(
                 "SELECT symbol FROM alert_log WHERE ts>=? AND kind='drop'",

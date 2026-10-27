@@ -15,6 +15,7 @@ import logging
 import threading
 import time
 from pathlib import Path
+from typing import Sequence
 
 import pandas as pd
 from aiq.data.industry import load_industry_map
@@ -24,6 +25,7 @@ from aiq.features.pipeline import (CRITICAL_COVERAGE_COLS,
                                    _add_snapshot_features,
                                    _neutralize_snapshot_features,
                                    compute_features,
+                                   live_feature_cache_components,
                                    live_feature_cache_key,
                                    live_feature_cache_path,
                                    live_feature_fingerprint,
@@ -253,13 +255,79 @@ def _critical_coverage(features: pd.DataFrame | None, cfg: dict | None) -> dict:
             "bad": {c: v for c, v in cov.items() if v < thr}}
 
 
+# ---------------------------------------------------------------------------
+# P1 日频特征缓存：稳定宇宙 / 切片（2026-10-28 实盘未命中修复 A）
+# ---------------------------------------------------------------------------
+# 问题（实盘实测）：缓存键里放"实时快照 universe"→ 快照价格/市值/涨跌停过滤让
+# 成员在 2261~2300 间漂移 → 每个周期 key 都变、永不命中（冷跑 940s / 热跑 727s）。
+# 修法：缓存按**稳定宇宙**计算 = instrument 在册（status=active）且代码前缀属于
+# 当前 profile 的 universe.boards，**不做**价格/市值/快照过滤；命中后按当前
+# ctx.universe 切片返回（切片是毫秒级），并保持 ctx.universe 的原始顺序。
+# 代价：冷跑计算量从 ~2,261 只升到 ~3,200~3,500 只（+40%），换来后续周期全命中。
+def _stable_universe(ctx: CycleContext) -> list[str]:
+    """缓存计算用的稳定宇宙（instrument 在册 + profile boards，无快照过滤）。
+
+    兜底：instrument/boards 查不到时退回 ctx.universe（旧行为，保证不空转）；
+    ctx.universe 中 instrument 尚未入册的新代码（IPO 当天等）追加在末尾，
+    避免"快照有票、缓存没有"导致漏票或永久 miss。
+    """
+    _cfg = ctx.cfg or {}
+    _uni_cfg = _cfg.get("universe") or {}
+    _boards = [str(b) for b in (_uni_cfg.get("boards") or [])]
+    if _uni_cfg.get("include_main_board"):
+        _boards += ["600", "601", "603", "605", "000", "001", "002", "003"]
+    _boards = sorted(set(b for b in _boards if b))
+    try:
+        _rows = ctx.store.query(
+            "SELECT symbol FROM instrument WHERE status='active'")
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("稳定宇宙查询失败（退回当前 universe）: %s", _e)
+        return list(ctx.universe)
+    if _boards:
+        _pref = tuple(_boards)
+        _syms = [str(r["symbol"]) for r in _rows
+                 if str(r["symbol"])[:3] in _pref]
+    else:
+        _syms = [str(r["symbol"]) for r in _rows]
+    _syms = sorted(set(_syms))
+    if not _syms:
+        return list(ctx.universe)
+    _extra = sorted(set(str(s) for s in ctx.universe) - set(_syms))
+    return _syms + _extra
+
+
+def _slice_to_universe(features: pd.DataFrame | None,
+                       universe) -> pd.DataFrame | None:
+    """把"稳定宇宙超集"特征帧按当前 ctx.universe 切片（保持 universe 原顺序）。
+
+    命中与未命中两条路径都调用本函数 → 返回帧的行集合/行序/列集完全一致。
+    """
+    if features is None or features.empty:
+        return features
+    _wanted = [str(s) for s in (universe or [])]
+    if not _wanted:
+        return features.iloc[0:0].reset_index(drop=True)
+    _ord = {s: i for i, s in enumerate(_wanted)}
+    _mask = features["symbol"].astype(str).isin(set(_ord))
+    _out = features.loc[_mask].copy()
+    if _out.empty:
+        return _out.reset_index(drop=True)
+    _out["_univ_ord"] = _out["symbol"].astype(str).map(_ord)
+    _out = (_out.sort_values("_univ_ord", kind="mergesort")
+            .drop(columns=["_univ_ord"]).reset_index(drop=True))
+    return _out
+
+
 def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
-                               _asof, feature_version: str) -> pd.DataFrame:
+                               _asof, feature_version: str,
+                               symbols: Sequence[str] | None = None,
+                               ) -> pd.DataFrame:
     """特征阶段的全量重计算（原 FeatureStage.run 主体；P1 缓存未命中时调用）。
 
     2026-10-27 P1 日频特征缓存：这段是 cycle 里 ~6 分钟的重活（情绪窗口 /
     行业+市场状态 / 估值窗口 / compute_features 全市场重算）。命中缓存时整段
     跳过，因此抽成函数便于计时与单测；**算法本身零改动**（逐行搬移）。
+    2026-10-28：symbols = 稳定宇宙（超集）；None=退回 ctx.universe（旧行为）。
     """
     # P（2026-10-22 审计 B P0-1）：情绪三表按 as-of 窄窗口读取。
     # 实盘特征帧只有 asof 这一天，旧实现却全表读 621 万行资金流
@@ -331,7 +399,8 @@ def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
                     _asof_hi(_asof))
     except Exception as _e:  # noqa: BLE001
         logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
-    features = compute_features(getattr(ctx, "asof", ctx.now), view, ctx.universe,
+    _syms = list(symbols) if symbols else list(ctx.universe)
+    features = compute_features(getattr(ctx, "asof", ctx.now), view, _syms,
                                 feature_version,
                                 sentiment_by_date=sentiment,
                                 industry_map=load_industry_map(ctx.store),
@@ -389,53 +458,97 @@ class FeatureStage(Stage):
             _dv_live = registry.current_data_version()
         except Exception:  # noqa: BLE001
             _dv_live = "v1"
+        # A（2026-10-28 实盘未命中修复）：缓存按**稳定宇宙**计算、命中后按当前
+        # ctx.universe 切片。键里放稳定宇宙指纹（instrument+boards），**不含**
+        # 实时快照成员——后者每周期的价格/市值过滤会让成员漂移 → 必 miss。
+        _stable_syms = _stable_universe(ctx)
+        _stable_fp = live_feature_universe_fp(_stable_syms)
         _cache_key = ""
         _cache_path = None
-        features = None
+        _fp = ""
         _t_cache = time.perf_counter()
+        features = None
+        features_super = None
         try:
-            _fp = live_feature_fingerprint(ctx.store, _dv_live)
+            # B：指纹窗口化（[asof-N, asof]，N 见 _LIVE_FP_WINDOW_DAYS）；
+            # 历史回填/清理窗口外旧行不再让缓存无谓失效。
+            _fp = live_feature_fingerprint(ctx.store, _dv_live, asof=_asof)
             _cache_key = live_feature_cache_key(
                 _asof, _dv_live, FEATURE_CONTRACT_VERSION, _bars_max_raw,
-                _fp, live_feature_universe_fp(ctx.universe),
+                _fp, _stable_fp,
                 config_fp=str(_valuation_window_years(ctx.cfg)))
             _cache_dir = Path(str(((ctx.cfg or {}).get("paths") or {})
                                   .get("data_dir") or ".")) / "cache"
             _cache_path = live_feature_cache_path(_cache_dir, _cache_key)
-            features = load_live_feature_cache(_cache_path, key=_cache_key)
+            features_super = load_live_feature_cache(_cache_path, key=_cache_key)
         except Exception as _e:  # noqa: BLE001
             logger.warning("日频特征缓存检查失败（按未命中重算）: %s", _e)
-            features = None
-        if features is not None:
-            # 快照特征不进缓存：用本次周期快照覆盖 + 与重算路径同序中性化
-            features = _add_snapshot_features(features, view.snapshot())
-            features = _neutralize_snapshot_features(features)
-            features.attrs["feature_version"] = feature_version
-            logger.info("特征缓存命中：key=%s 耗时=%.2fs 行数=%d",
-                        _cache_key, time.perf_counter() - _t_cache, len(features))
-        else:
+            features_super = None
+        # 覆盖性检查：当前 universe 中"本应有行但缓存没有"的票（极少数：
+        # instrument 尚未入册的新代码等）→ 视为未命中重算（宁可慢，不可漏票）。
+        if features_super is not None:
+            _cached_syms = set(features_super["symbol"].astype(str))
+            _missing = [str(s) for s in ctx.universe if str(s) not in _cached_syms]
+            if _missing:
+                try:
+                    _ph = ",".join("?" * len(_missing))
+                    _have = {str(x["symbol"]) for x in ctx.store.query(
+                        f"SELECT symbol, COUNT(*) AS n FROM daily_bar "
+                        "WHERE data_version=? AND symbol IN (" + _ph + ") "
+                        "GROUP BY symbol HAVING COUNT(*)>=65",
+                        (_dv_live, *_missing))}
+                except Exception:  # noqa: BLE001
+                    _have = set()
+                if _have:
+                    logger.warning("特征缓存未覆盖当前宇宙 %d 只（%s）→ 重算",
+                                   len(_have), ",".join(sorted(_have)[:5]))
+                    features_super = None
+        # C（2026-10-28）：命中/未命中日志都打印键分量，便于定位哪个分量变了。
+        _comps = live_feature_cache_components(
+            _asof, _dv_live, FEATURE_CONTRACT_VERSION, _bars_max_raw, _fp,
+            _stable_fp, str(_valuation_window_years(ctx.cfg)),
+            stable_size=len(_stable_syms), universe_size=len(ctx.universe))
+        if features_super is not None:
+            # 快照特征不进缓存：用本次周期快照在**超集**上覆盖 + 同序中性化，
+            # 再切片（与未命中路径完全同序 → 逐位一致）。
+            features_super = _add_snapshot_features(
+                features_super, view.snapshot())
+            features_super = _neutralize_snapshot_features(features_super)
+            features = _slice_to_universe(features_super, ctx.universe)
+            if features is not None and not features.empty:
+                logger.info(
+                    "特征缓存命中：key=%s 耗时=%.2fs 行数=%d | %s",
+                    _cache_key, time.perf_counter() - _t_cache,
+                    len(features), _comps)
+            else:
+                features = None      # 覆盖不足 → 落到重算
+        if features is None:
             _t_compute = time.perf_counter()
-            features = _compute_features_uncached(ctx, view, _asof, feature_version)
+            features_super = _compute_features_uncached(
+                ctx, view, _asof, feature_version, symbols=_stable_syms)
             _dt_compute = time.perf_counter() - _t_compute
-            if features is None or features.empty:
+            if features_super is None or features_super.empty:
                 raise CycleFatal("特征计算为空")
             if _cache_path is not None:
                 try:
                     save_live_feature_cache(
-                        _cache_path, features, key=_cache_key,
+                        _cache_path, features_super, key=_cache_key,
                         asof=pd.Timestamp(_asof).strftime("%Y-%m-%d"),
                         feature_version=feature_version)
                     _n_pruned = prune_live_feature_cache(_cache_path.parent)
                     logger.info(
-                        "特征缓存重算：key=%s 耗时=%.2fs 行数=%d（写入缓存，清理 %d 份）",
-                        _cache_key, _dt_compute, len(features), _n_pruned)
+                        "特征缓存重算：key=%s 耗时=%.2fs 行数=%d（写入缓存，清理 %d 份）| %s",
+                        _cache_key, _dt_compute, len(features_super), _n_pruned,
+                        _comps)
                 except Exception as _e:  # noqa: BLE001
                     logger.warning("日频特征缓存写入失败（不影响本周期）: %s", _e)
             else:
-                logger.info("特征缓存重算：key=（缓存不可用）耗时=%.2fs 行数=%d",
-                            _dt_compute, len(features))
+                logger.info(
+                    "特征缓存重算：key=（缓存不可用）耗时=%.2fs 行数=%d | %s",
+                    _dt_compute, len(features_super), _comps)
+            features = _slice_to_universe(features_super, ctx.universe)
         if features is None or features.empty:
-            raise CycleFatal("特征计算为空")
+            raise CycleFatal("特征计算为空（当前宇宙无有效行）")
         # 命中/重算两条路径的 attrs 对齐（gen_feature_version 每次调用不同；
         # 缓存帧与重算帧在 attrs 上也要一致，否则等价性断言会因元数据失败）
         features.attrs["feature_version"] = feature_version

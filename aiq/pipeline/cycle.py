@@ -17,6 +17,12 @@ from pathlib import Path
 
 from aiq.common import calendar as _calendar
 from aiq.common.net import set_network_guard
+# P1-7②（2026-10-25 审查）：进程存活检查曾在本文件与 aiq/common/task_lock.py 各
+# 复制一份（两份必须同修；曾因只修一处导致僵尸判定不一致——旧实现"OpenProcess
+# 成功即存活"，僵尸进程被当活进程，周期锁白等一个周期）。S3（2026-10-28 优雅化）：
+# 收敛为 task_lock._pid_alive 单一实现（Windows 侧查 GetExitCodeProcess==STILL_ACTIVE）。
+# 保留模块级别名 _pid_alive —— tests/test_cycle_lock.py 用 monkeypatch.setattr 注入。
+from aiq.common.task_lock import _pid_alive
 from aiq.common.timezone import now as now_cn
 from aiq.config import load_config
 from aiq.data.provider import DataProvider
@@ -49,37 +55,6 @@ def _lock_ttl_minutes(cfg: dict) -> float:
     except (TypeError, ValueError, AttributeError):
         return _DEFAULT_LOCK_TTL_MINUTES
     return _v if _v > 0 else _DEFAULT_LOCK_TTL_MINUTES
-
-
-def _pid_alive(pid: int) -> bool:
-    """进程存活检查（Windows）。
-
-    P1-7①（2026-10-25 审查）：**必须与 aiq.common.task_lock._pid_alive 同修**。
-    本轮只修了 task_lock 那一处，cycle.py 与 scheduler/manager.py 两处复制仍是
-    "OpenProcess 成功即存活"——同一僵尸进程（已退出但句柄未释放）在这里仍判活。
-    后果：周期锁靠 45 分钟 TTL 兜底（不会永久占死），但会白等一个周期。
-    """
-    if os.name == "nt":
-        import ctypes
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        h = ctypes.windll.kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not h:
-            return False
-        try:
-            code = ctypes.c_ulong(0)
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-            if not ok:
-                return False
-            return int(code.value) == STILL_ACTIVE
-        finally:
-            ctypes.windll.kernel32.CloseHandle(h)
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def _parse_dt(v) -> datetime | None:
@@ -320,8 +295,10 @@ def run_cycle(now: datetime | None = None, dry_run: bool = False, force: bool = 
     # 网络兜底：DNS 挂死用线程隔离，其余 socket 超时 20s
     set_network_guard(20.0)
 
-    from aiq.pipeline.stages import (CycleContext, CycleFatal, PaperStage,
-                                     ValidateStage, run_stages)
+    # 局部导入：stages 包在 import 时会实例化全部 Stage，避免 cycle 顶层与
+    # scheduler/CLI 的导入链在启动时引入阶段实现（亦防潜在的循环导入）。
+    from aiq.pipeline.stages import (CycleContext, CycleFatal, ValidateStage,
+                                     run_stages)
 
     def prog(phase: str, pct: int, msg: str, status: str = "running",
              error: str | None = None):
