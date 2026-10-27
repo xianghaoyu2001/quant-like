@@ -208,3 +208,41 @@ dry-run 报 `模型需要但输入缺失 1 列: f_net_profit_yoy`。查生产库
 - 修复②（进行中）：当前 universe 有 3 只新票不在缓存覆盖内 → 全量重算回退。改为"**增量补算**"（缺口 ≤ max(10,1%) 时只算缺口并 concat，保证与全量结果逐位一致）。
 - 冷成本 +41%（3,191 只 vs 2,261，每数据日一次）；目标热周期特征阶段 <2s、cycle ~2min。
 - **注意：含 P1 的 00:32 构建暂不部署**（在增量补算完成前，它每个周期都会全量重算 → 比现役更慢）。
+
+---
+
+## 12. 部署与事故（2026-10-28 凌晨 01:40~01:55）
+
+### 12.1 一次"好心"的部署事故（已完整回滚并修复）
+
+- 01:38 部署含 P1 缓存的构建 → 调度器起不来，stderr：
+  `apscheduler/__init__.py line 5: release = importlib.metadata.version("APScheduler").split("-")[0]`
+  → `AttributeError: 'NoneType' object has no attribute 'split'`
+- 根因：PyInstaller 没把 `apscheduler-3.11.3.dist-info` 打进包；冻结环境下
+  `importlib.metadata.version()` 返回 **None**（不抛 PackageNotFoundError），apscheduler 顶层没有 None 兜底。
+- 处置：01:42 用 `_backup_20261028_0035`（21:29 构建）**完整回滚** → 调度器恢复（PID 68664）；
+  01:52 修复后重新部署（`copy_metadata('APScheduler')` + jobs.py 版本号兜底），
+  01:54 调度器正常启动（intraday_0935/1035/1300/1400 + close_summary 15:05），面板 HTTP 200。
+- 教训（已写入 spec 注释与 jobs.py）：**"打包成功/进程能起" ≠ "调度器能起"**；今后每次重建后必须验证
+  scheduler 进程 + `SimpleScheduler 启动` 日志，而不仅是 exe 能跑 cycle。
+
+### 12.2 P1 日频特征缓存：代码已交付但**默认关闭**（配置门）
+
+- 16GB 生产机空闲仅 3.4GB；缓存按稳定宇宙(3,194)冷跑比旧路径(2,261) 多 41% 内存，
+  01:14 实测冷跑 302s 时被系统终止（OOM 风险实证）。
+- 因此加 `ml.live_feature_cache`（默认 **false**）：关闭时走旧路径，行为与部署前完全一致。
+- 打开前必须完成：① 按 symbol 分块计算（上限峰值内存）；② 冷跑内存上限实测；
+  ③ 或把稳定宇宙按 ST/价格/市值做**静态**过滤（仍与快照无关）。
+- 当前状态：14 条缓存测试全绿（含"增量补算结果 = 全量结果"逐位一致），只等内存方案。
+
+### 12.3 最终状态
+
+| 项 | 值 |
+|---|---|
+| 生产 exe | SHA256 `FB5991A2…`（01:52:43 构建，含今日全部修复 + 缓存默认关闭） |
+| 回滚包 | `E:\aiq-portable\_backup_20261028_0035`（247MB，21:29 构建） |
+| 调度器 | PID 75780，SimpleScheduler 启动正常 |
+| 模型 | 在役 `lgb_20261027_133140_main`（判定 KEEP_CURRENT） |
+| 树数 | 200（判定 KEEP 200） |
+| GitHub | `main = a76bb6f` |
+| 测试 | 719 passed / 1 deselected / 0 failed |
