@@ -52,8 +52,10 @@ _FIELDS = "date,close,volume,amount,turn,peTTM,pbMRQ,psTTM"
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dates", required=True,
-                    help="逗号分隔交易日，如 2026-10-23,2026-10-26")
+    ap.add_argument("--dates", default="",
+                    help="逗号分隔交易日（与 --range 二选一）")
+    ap.add_argument("--range", dest="date_range", default="",
+                    help="日期区间 lo:hi，如 2026-07-01:2026-10-26")
     ap.add_argument("--data-version", default="v1")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
@@ -71,8 +73,26 @@ def main() -> int:
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = a.data_version
     dates = [d.strip() for d in a.dates.split(",") if d.strip()]
+    dv0 = a.data_version
+    # 2026-10-27：支持 `--range lo:hi` —— 用 daily_bar 里真实存在的交易日展开。
+    # f_amt_z60 需要 60 日窗口，逐日指定不现实。**必须在 min() 之前展开**。
+    if not dates and a.date_range:
+        _rlo, _rhi = [x.strip() for x in a.date_range.split(":")]
+        from aiq.data.sqlite_store import SqliteStore as _SS
+        from aiq.config import load_config as _lc
+        from pathlib import Path as _P
+        _cfg = _lc()
+        _st = _SS(_P(_cfg["paths"]["data_dir"]) / _cfg["paths"]["db_file"])
+        dates = [str(r["trade_date"]) for r in _st.query(
+            "SELECT DISTINCT trade_date FROM daily_bar WHERE data_version=? "
+            "AND trade_date BETWEEN ? AND ? ORDER BY trade_date",
+            (dv0, _rlo, _rhi))]
+        print(f"  --range 展开为 {len(dates)} 个交易日（{dates[0] if dates else '-'} ~ "
+              f"{dates[-1] if dates else '-'}）")
+    if not dates:
+        print("✗ 必须给 --dates 或 --range")
+        return 1
     lo, hi = min(dates), max(dates)
-
     bar_days = {str(r["trade_date"]) for r in store.query(
         "SELECT DISTINCT trade_date FROM daily_bar WHERE data_version=? "
         "AND trade_date BETWEEN ? AND ?", (dv, lo, hi))}
@@ -91,9 +111,19 @@ def main() -> int:
             (dv, *dates))
         syms = [str(r["symbol"]).zfill(6) for r in rows]
     else:
+        # 2026-10-27：`both` 模式改为**只处理仍缺数据的股票**（可续跑）。
+        # 原因：doc/FETCH_POLICY 第七节的"长会话退化"——单会话跑久了速率从
+        # 0.4s/只 掉到 3s/只。政策要求每 2,000~3,000 只重启会话，那就必须能
+        # 续跑，否则每次重启都从头再跑一遍。
+        _ph = ",".join("?" * len(dates))
         rows = store.query(
-            f"SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
-            f"AND trade_date IN ({','.join('?' * len(dates))}) ORDER BY symbol",
+            f"SELECT DISTINCT b.symbol FROM daily_bar b "
+            f"LEFT JOIN daily_valuation v ON v.symbol=b.symbol "
+            f"AND v.trade_date=b.trade_date AND v.data_version=b.data_version "
+            f"WHERE b.data_version=? AND b.trade_date IN ({_ph}) "
+            f"AND ( (b.amount IS NULL OR b.amount=0) "
+            f"      OR v.turnover_rate IS NULL OR v.market_cap IS NULL ) "
+            f"ORDER BY b.symbol",
             (dv, *dates))
         syms = [str(r["symbol"]).zfill(6) for r in rows]
     syms = [s for s in syms if bc.supports_symbol(s)]
