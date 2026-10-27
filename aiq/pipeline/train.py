@@ -1220,7 +1220,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 try:
                     from aiq.ml.labels import label_exit_dates as _led
                     _ed = _led(bars_by_symbol, int(h))
-                    _tr_days = set(str(x)[:10] for x in tr['date'].unique())
+                    # 2026-10-27 修正：原先用 `tr`（某个 CV 折的训练子集，样本很少）
+                    # → max(exit_date) 落在 2025-06-27，比 train_end(2025-11-20) 还早
+                    # 5 个月，物理上不可能。必须用**全量回灌训练帧** full_df。
+                    _tr_days = set(str(x)[:10] for x in full_df['date'].unique())
                     _mx = None
                     for _s, _ser in _ed.items():
                         _hit = _ser.index[_ser.index.isin(pd.to_datetime(sorted(_tr_days)))]

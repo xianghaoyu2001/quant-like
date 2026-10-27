@@ -266,14 +266,20 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
 
     # ---- 2) 窗口内全市场日线 + 指数 ----
     rows = store.query(
-        "SELECT symbol, trade_date, open, close FROM daily_bar "
+        # 2026-10-27 修复（**评估面板缺 amount 导致行业资金流特征全 NaN**）：
+        # 原先只取 open/close，而 build_industry_state 的 f_ind_flow_5/20
+        # 需要净流量与成交额**同时有效**（2026-10-27 共同人口修复）——
+        # 没有 amount → 该特征在整个评估面板不产出，而生产推理有 amount
+        # → 训练/评估/推理三条路径输入不一致。实测 f_ind_flow 测试期 100% NaN。
+        "SELECT symbol, trade_date, open, high, low, close, volume, amount "
+        "FROM daily_bar "
         "WHERE trade_date >= ? AND data_version = ?", (lookback_start, dv))
     bdf = pd.DataFrame(rows)
     del rows
     bdf["trade_date"] = bdf["trade_date"].astype(str)
-    bars_all = {s: g[["trade_date", "open", "close"]].sort_values("trade_date")
+    bars_all = {s: g[["trade_date", "open", "high", "low", "close", "volume", "amount"]]
+                .sort_values("trade_date")
                 .reset_index(drop=True) for s, g in bdf.groupby("symbol", sort=False)}
-    del bdf
     tick(f"窗口日线 {len(bars_all):,} 只")
 
     idx = store.load_bars("000300", dv, start=lookback_start)
