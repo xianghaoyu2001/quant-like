@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+# 2026-10-27 提效（P3）：测试默认离线——无外网时避免 industry/provider 的
+# 15s 超时拖慢全量测试（实测单测 15s × 多处）。生产不设该变量，行为不变。
+os.environ.setdefault("AIQ_OFFLINE", "1")
 
 import numpy as np
 import pandas as pd

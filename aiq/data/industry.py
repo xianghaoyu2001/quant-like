@@ -33,6 +33,14 @@ def _fetch_and_store(store: SqliteStore) -> dict[str, str]:
     原实现走 akshare（17.push2 节点）——该节点在本机被 DNS fake-IP 劫持
     （198.18.x 保留段）导致 ProxyError；push2delay 同 API 直连稳定可用。
     """
+    # 2026-10-27 提效（P3）：测试/离线模式直接短路。
+    # 背景：本机与 CI 无外网时，每个触发抓取的测试都要等 15s 连接超时
+    # （实测全量测试 315s 里约 100s 耗在这）。conftest 会设 AIQ_OFFLINE=1；
+    # 生产不设该变量，行为不变。
+    import os as _os
+    if str(_os.environ.get("AIQ_OFFLINE", "")).strip().lower() in ("1", "true", "yes", "on"):
+        raise RuntimeError("AIQ_OFFLINE=1（离线/测试模式，跳过行业网络抓取）")
+
     import requests
 
     def _clist(fs: str, pz: int = 200) -> list[dict]:
