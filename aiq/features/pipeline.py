@@ -1200,6 +1200,37 @@ def _data_fingerprint(bars_by_symbol: dict) -> str:
     return f"{n_sym}|{n_rows}|{dmax}|{_h.hexdigest()[:16]}"
 
 
+def _valuation_fingerprint(val_by_symbol) -> str:
+    """daily_valuation 内容指纹（2026-10-27）。
+
+    ## 为什么必须加
+
+    缓存键此前 = `_data_fingerprint(daily_bar) + "|f:" + _fund_fingerprint(fundamental)`，
+    **daily_valuation 完全不在指纹里**。于是修正 turnover_rate 量纲
+    （2026-08-17 起从 2.9 改成 0.029，差 100 倍）后，缓存**没有失效**，
+    重训直接复用了污染特征 —— 实测两次训练的 rank_ic **逐位完全相同**
+    （0.126127 / 0.128322 / 0.127031 / 0.144615 …），等于白跑 90 分钟。
+
+    pe/pb/ps/turnover/market_cap 任一列被修订都会改变 f_pe_ttm / f_pb_mrq /
+    f_ps_ttm / f_turnover / f_market_cap_log 的取值 → 必须让缓存作废。
+
+    与 _fund_fingerprint 同样只遍历股票数（几千次），开销可忽略。
+    """
+    import hashlib as _hl
+    _h = _hl.md5()
+    _cols = ("pe_ttm", "pb_mrq", "ps_ttm", "turnover_rate", "market_cap")
+    for _s, _v in sorted((val_by_symbol or {}).items()):
+        if _v is None or len(_v) == 0:
+            continue
+        _h.update(str(len(_v)).encode())
+        for _c in _cols:
+            if _c in _v.columns:
+                _arr = pd.to_numeric(_v[_c], errors="coerce").to_numpy(dtype="float64")
+                _h.update(_arr.tobytes())
+    return _h.hexdigest()
+
+
+
 def _fund_fingerprint(fund_by_symbol: dict) -> str:
     """财务数据内容指纹（2026-10-26，Codex 特征审计 四.5）。
 
@@ -1356,7 +1387,10 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     # 2026-10-26：指纹 = 日线内容 + **财务内容**（审计 四.5：财务修订此前
     # 不会使缓存失效）
     _cur_fp = (_data_fingerprint(bars_by_symbol)
-               + "|f:" + _fund_fingerprint(fund_by_symbol))
+               + "|f:" + _fund_fingerprint(fund_by_symbol)
+               # 2026-10-27：daily_valuation 也必须进指纹 —— 否则修正
+               # turnover_rate 量纲后缓存不失效，重训复用污染特征
+               + "|v:" + _valuation_fingerprint(valuation_by_symbol))
     _sc = _fp_sidecar(cache_path)
     if _Path(cache_path).exists():
         try:
