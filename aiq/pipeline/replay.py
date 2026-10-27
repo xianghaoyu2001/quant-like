@@ -299,6 +299,29 @@ def _holdings_qty_evolve(bt_result, dates: list[str]) -> dict[str, dict[str, int
     return out
 
 
+def _holdings_diff_ratio(a: dict[str, set[str]] | None,
+                         b: dict[str, set[str]] | None) -> float:
+    """两遍持仓集的平均差异率（0~1）。
+
+    2026-10-27 审计（t3 §6.1）：两遍迭代**不保证收敛**——pass2 用 pass1 的持仓
+    做"已持仓不加仓"降级，但 pass2 的引擎从空仓起跑，被降级的买入永远买不到，
+    于是 pass2 的持仓与 pass1 又不同。生产实测 P2 口径全年平均仅 1.5 只持仓 /
+    最多 2 只 / 仓位 18.6%，所有 replay 收益结论都建立在这个未收敛的近似上。
+    这里给出可观测的收敛判据，供调用方在未收敛时 WARNING 而不是静默。
+    """
+    if not a or not b:
+        return 1.0
+    days = set(a) | set(b)
+    if not days:
+        return 0.0
+    tot = 0.0
+    for d in days:
+        sa, sb = a.get(d, set()), b.get(d, set())
+        union = sa | sb
+        tot += (len(union - sa) + len(union - sb)) / len(union) if union else 0.0
+    return tot / len(days)
+
+
 @exclusive("backtest")
 def run_replay_all_profiles(cfg: dict | None = None, start: str | None = None,
                             end: str | None = None, top_k: int | None = None,
@@ -404,7 +427,11 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     holdings_by_date: dict[str, set[str]] | None = None
     holdings_qty_by_date: dict[str, dict[str, int]] | None = None
     result = None
-    for i in range(max(1, passes)):
+    _converged = False
+    _diff = 1.0
+    _prev_hold: dict[str, set[str]] | None = None
+    _n_passes = max(1, passes)
+    for i in range(_n_passes):
         prog("信号", 60 + 10 * i, f"重建实盘信号（第 {i + 1} 遍）")
         signals = build_replay_signals(cfg, store, features, news_scores,
                                        agent_by_date, holdings_by_date, board_map,
@@ -422,11 +449,31 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
                            benchmark=bars_by_symbol.get(cfg["backtest"]["benchmark"]),
                            top_k=_top_k, run_id=registry.gen_run_id(),
                            news_by_date=news_scores or None)
-        holdings_by_date = _holdings_evolve(result, result.dates)
+        _new_hold = _holdings_evolve(result, result.dates)
+        # 2026-10-27 审计（t3 §6.1）：可观测收敛判据——两遍持仓集差异率 <1% 视为收敛。
+        # 未收敛时必须 WARNING（旧实现静默返回未收敛结果，导致"2 只票/18.6% 仓位"
+        # 的近似被当作策略收益）。
+        _diff = _holdings_diff_ratio(_prev_hold, _new_hold) if _prev_hold else 1.0
+        _converged = bool(_prev_hold is not None and _diff < 0.01)
+        holdings_by_date = _new_hold
         holdings_qty_by_date = _holdings_qty_evolve(result, result.dates)
-        logger.info("回放第 %d 遍：%d 个决策日有信号，成交 %d 笔（warmup %d 点）",
-                    i + 1, n_sig_days, len(result.trades),
+        logger.info("回放第 %d/%d 遍：%d 个决策日有信号，成交 %d 笔，"
+                    "平均持仓 %.2f 只，与上一遍差异 %.1f%%%s（warmup %d 点）",
+                    i + 1, _n_passes, n_sig_days, len(result.trades),
+                    (sum(len(v) for v in holdings_by_date.values())
+                     / max(1, len(holdings_by_date))),
+                    _diff * 100.0, "  → 已收敛" if _converged else "",
                     getattr(result, "warmup_days", 0))
+        _prev_hold = _new_hold
+        if _converged:
+            break
+    if not _converged and _n_passes > 1:
+        logger.warning(
+            "回放两遍迭代**未收敛**（持仓差异 %.1f%%）：pass2 的引擎从空仓起跑，"
+            "pass1 的持仓只用来做『已持仓不加仓』降级 → 被降级的买入在 pass2 永远"
+            "买不到。本结果仍是近似，收益/仓位可能系统性偏低；"
+            "建议 --passes 3~4，或按审计建议改『相邻两遍 positions 收敛才停』。",
+            _diff * 100.0)
     prog("落库", 90, "回放结果落库")
 
     run_id = result.run_id
@@ -435,7 +482,9 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
              "bench": [float(v) for v in (result.benchmark_curve or [])]}
     meta = {"mode": "full_replay", "timeline": timeline,
             "news_days": n_news_days, "agent_days": n_agent_days,
-            "passes": passes, "top_k": top_k,
+            "passes": _n_passes, "top_k": top_k,
+            "replay_converged": _converged,
+            "replay_last_pass_diff": round(_diff, 4),
             "warmup_days": getattr(result, "warmup_days", 0),
             "industry_caps": industry_map is not None}
     store.insert_backtest_run({
