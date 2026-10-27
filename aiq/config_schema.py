@@ -245,6 +245,10 @@ class MlConfig(BaseModel):
     # 抛 CycleFatal（默认 false 保持旧行为：只告警不中断）。
     min_critical_coverage: float = 0.5
     critical_coverage_fatal: bool = False
+    # 2026-10-28：日频特征缓存开关（默认**关闭**——16GB 生产机空闲仅 3.4GB，
+    # 缓存按稳定宇宙(3,194)冷跑比旧路径(2,261)多 41% 内存，实测冷跑被系统终止；
+    # 打开后同日第 2~4 周期特征阶段 <1.5s。需先在服务器完成分块/内存上限验证）
+    live_feature_cache: bool = False
     # P（2026-10-22 审计 E P0-1）：估值/行业 PB 分位的取数窗口（年）。旧实现
     # 无窗口一次拉 656 万行 ≈2GB，是 9-30 停摆的真因；3 年与全历史的
     # f_ind_pb_pct 实测 max|diff|=0.0（语义无损），内存降 16.9×

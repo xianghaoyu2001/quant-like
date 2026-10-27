@@ -92,8 +92,10 @@ def live_env(tmp_path, store, monkeypatch):
     cfg = {
         "paths": {"data_dir": str(tmp_path), "db_file": "test.db"},
         "universe": {"boards": ["600"]},
+        # 2026-10-28：缓存改为配置开关（默认 False，生产 16GB 冷跑 OOM 风险）；
+        # 本文件测的是缓存本身 → 显式打开。
         "ml": {"valuation_window_years": 3, "min_critical_coverage": 0.0,
-               "critical_coverage_fatal": False},
+               "critical_coverage_fatal": False, "live_feature_cache": True},
     }
     # now 晚于最后交易日 → FeatureStage 回退 asof 到数据末日 15:00
     now = _dt.datetime.combine(
@@ -443,3 +445,25 @@ def test_cache_gap_limit():
     assert _cache_gap_limit(1000) == 10
     assert _cache_gap_limit(2000) == 20
     assert _cache_gap_limit(2261) == 23
+
+
+# ---------------------------------------------------------------------------
+# ⑦ 配置关闭（默认）：不读不写缓存、仍走旧全量路径
+# ---------------------------------------------------------------------------
+def test_cache_disabled_by_config_skips_cache(live_env, tmp_path, caplog):
+    """ml.live_feature_cache=false（默认）→ 不产生缓存文件、行为与旧版一致。"""
+    store, cfg, dates, now = live_env
+    cfg = {**cfg, "ml": {**cfg["ml"], "live_feature_cache": False}}
+    stage = FeatureStage()
+    import logging
+    with caplog.at_level(logging.INFO):
+        ctx1 = _ctx(store, cfg, now, snapshot=_snapshot(1.5))
+        stage.run(ctx1)
+        first = ctx1.features.copy(deep=True)
+        assert _cache_files(tmp_path) == [], "关闭时不应写缓存"
+        ctx2 = _ctx(store, cfg, now, snapshot=_snapshot(1.5))
+        stage.run(ctx2)
+        pd.testing.assert_frame_equal(first, ctx2.features)
+        assert _cache_files(tmp_path) == []
+    assert any("cache=off" in r.message for r in caplog.records), \
+        "关闭时应记录 cache=off"

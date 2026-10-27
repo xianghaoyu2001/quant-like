@@ -40,6 +40,14 @@ from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 logger = logging.getLogger(__name__)
 
 
+class _CacheDisabled(Exception):
+    """配置 ml.live_feature_cache=false 时用：跳过缓存读写，直接走全量重算。
+
+    2026-10-28：生产机 16GB，缓存按稳定宇宙冷跑 +41% 内存会 OOM，
+    默认关闭；用异常而非 if/else 是为了让"关闭"复用同一条异常降级路径。
+    """
+
+
 # ---------------------------------------------------------------------------
 # 取数窗口工具（P0-1：特征阶段内存爆炸 = 9-30 停摆真因）
 # ---------------------------------------------------------------------------
@@ -488,6 +496,12 @@ class FeatureStage(Stage):
         ctx.view = view
         ctx.asof = _asof
         feature_version = registry.gen_feature_version()
+        # 2026-10-28：日频特征缓存**默认关闭**（稳定性优先）。
+        # 生产机仅 16GB、空闲 3.4GB：缓存按稳定宇宙(3,194)冷跑比旧路径(2,261)多
+        # 41% 内存，实测冷跑中途被系统终止（OOM 风险）。等"分块计算 + 冷跑内存
+        # 上限"落地并验证后再在 YAML 里打开 ml.live_feature_cache: true。
+        _cache_on = bool(((ctx.cfg or {}).get("ml") or {}).get(
+            "live_feature_cache", False))
         # ---- P1 日频特征缓存（2026-10-27）：同一 asof 的第 2~4 个盘中周期复用 ----
         # 生产实测：单次 cycle ~8 分钟里 ~6 分钟在特征阶段。asof（上一完整
         # 交易日 15:00）与源表不变时 compute_features 的结果逐位相同；命中即
@@ -500,7 +514,7 @@ class FeatureStage(Stage):
         # A（2026-10-28 实盘未命中修复）：缓存按**稳定宇宙**计算、命中后按当前
         # ctx.universe 切片。键里放稳定宇宙指纹（instrument+boards），**不含**
         # 实时快照成员——后者每周期的价格/市值过滤会让成员漂移 → 必 miss。
-        _stable_syms = _stable_universe(ctx)
+        _stable_syms = _stable_universe(ctx) if _cache_on else list(ctx.universe)
         _stable_fp = live_feature_universe_fp(_stable_syms)
         _cache_key = ""
         _cache_path = None
@@ -512,6 +526,8 @@ class FeatureStage(Stage):
         _gap_state = "miss"       # miss / hit / hit_incr / hit_known
         _gap_n = 0
         try:
+            if not _cache_on:
+                raise _CacheDisabled()   # 配置关闭 → 走下面的全量重算（旧行为）
             # B：指纹窗口化（[asof-N, asof]，N 见 _LIVE_FP_WINDOW_DAYS）；
             # 历史回填/清理窗口外旧行不再让缓存无谓失效。
             _fp = live_feature_fingerprint(ctx.store, _dv_live, asof=_asof)
@@ -526,14 +542,17 @@ class FeatureStage(Stage):
                 _cache_path, key=_cache_key)
             if _cache_payload is not None:
                 features_super = _cache_payload.get("frame")
+        except _CacheDisabled:
+            _cache_key, _cache_path = "", None
         except Exception as _e:  # noqa: BLE001
             logger.warning("日频特征缓存检查失败（按未命中重算）: %s", _e)
             _cache_payload, features_super = None, None
         # C（2026-10-28）：命中/未命中日志都打印键分量，便于定位哪个分量变了。
-        _comps = live_feature_cache_components(
+        _comps = (live_feature_cache_components(
             _asof, _dv_live, FEATURE_CONTRACT_VERSION, _bars_max_raw, _fp,
             _stable_fp, str(_valuation_window_years(ctx.cfg)),
             stable_size=len(_stable_syms), universe_size=len(ctx.universe))
+            if _cache_on else "cache=off")
         if features_super is not None:
             # 2026-10-28（增量补算）：命中后当前 universe 里可能有缓存没有的票
             # （新上市/尚未入 instrument 等）。缺口 <= max(10, 1%|universe|) 时
