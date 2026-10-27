@@ -323,6 +323,13 @@ def _slice_to_universe(features: pd.DataFrame | None,
     _ord = {s: i for i, s in enumerate(_wanted)}
     _mask = features["symbol"].astype(str).isin(set(_ord))
     _out = features.loc[_mask].copy()
+    # 2026-10-28：symbol/date 统一成 object（便携 dtype）。
+    # 原因：pandas 3 的 str dtype 由 pyarrow 支撑，而打包版排除了 pyarrow →
+    # 缓存读回后 dtype 变成 object、新算仍是 str，会让"命中 vs 重算"逐位一致性
+    # 断言失真，严重时下游按 dtype 分支出错。两条路径都在这里归一。
+    for _c in ("symbol", "date"):
+        if _c in _out.columns and str(_out[_c].dtype) != "object":
+            _out[_c] = _out[_c].astype(object)
     if _out.empty:
         return _out.reset_index(drop=True)
     _out["_univ_ord"] = _out["symbol"].astype(str).map(_ord)

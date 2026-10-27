@@ -1536,6 +1536,22 @@ def live_feature_cache_path(cache_dir, key: str):
     return _Path(cache_dir) / f"{LIVE_FEATURE_CACHE_PREFIX}{key}.pkl"
 
 
+def _to_portable_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """把 pandas 扩展 dtype（str/string/category/pyarrow）转成 numpy/object。
+
+    2026-10-28 部署事故：pandas 3 的 str dtype 由 pyarrow 支撑，pickle 落盘后
+    加载需要 pyarrow；打包版为体积/稳定性已排除 pyarrow → 生产读缓存直接报
+    "No module named 'pyarrow'"，热周期退化回全量重算（缓存等于没开）。
+    落盘前统一转便携 dtype：缓存只存数值 + object 字符串，任何环境都能读。
+    """
+    _out = df.copy(deep=False)
+    for _c in _out.columns:
+        _dt = str(_out[_c].dtype)
+        if _dt in ("str", "string", "category") or "pyarrow" in _dt:
+            _out[_c] = _out[_c].astype(object)
+    return _out
+
+
 def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
                             key: str, asof: str,
                             feature_version: str = "",
@@ -1554,10 +1570,13 @@ def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
     from pathlib import Path as _Path
     _p = _Path(cache_path)
     _p.parent.mkdir(parents=True, exist_ok=True)
-    _frame = features.copy()
+    _frame = _to_portable_dtypes(features)
     for _c in LIVE_SNAPSHOT_COLS:          # 快照特征不缓存
         if _c in _frame.columns:
             _frame[_c] = np.nan
+    _ctx = {}
+    for _k, _v in (context or {}).items():  # context 内的 DataFrame 同样要便携化
+        _ctx[_k] = _to_portable_dtypes(_v) if isinstance(_v, pd.DataFrame) else _v
     _payload = {
         "key": str(key),
         "asof": str(asof)[:10],
@@ -1565,7 +1584,7 @@ def save_live_feature_cache(cache_path, features: pd.DataFrame, *,
         "rows": int(len(_frame)),
         "cols": list(_frame.columns),
         "created_at": datetime.now().isoformat(timespec="seconds"),
-        "context": context or {},
+        "context": _ctx,
         "known_missing": sorted(str(s) for s in (known_missing or [])),
         "frame": _frame,
     }

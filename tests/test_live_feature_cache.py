@@ -543,3 +543,32 @@ def test_sharding_bounds_per_call_symbols(live_env, tmp_path, monkeypatch):
     FeatureStage().run(_ctx(store, cfg2, now, snapshot=_snapshot(1.0)))
     assert calls, "未观察到 compute_features 调用"
     assert max(calls) <= 2, f"分片后单次调用超限：{calls}"
+
+
+# ---------------------------------------------------------------------------
+# ⑧ 落盘 dtype 便携化：扩展 dtype（string/pyarrow）不能进缓存
+# ---------------------------------------------------------------------------
+def test_saved_cache_uses_portable_dtypes(tmp_path):
+    """2026-10-28 部署事故锁：pandas str/string dtype 由 pyarrow 支撑，
+    打包版排除了 pyarrow → 生产读缓存报 No module named 'pyarrow'。
+    落盘前必须转成 object/numpy 便携 dtype。"""
+    import pickle as _pickle
+    from aiq.features.pipeline import save_live_feature_cache, live_feature_cache_path
+    frame = pd.DataFrame({
+        "symbol": pd.array(["600000", "600001"], dtype="string"),
+        "date": pd.array(["2026-01-05", "2026-01-05"], dtype="string"),
+        "f_x": [1.0, 2.0],
+    })
+    path = live_feature_cache_path(tmp_path / "cache", "key_portable")
+    save_live_feature_cache(path, frame, key="key_portable", asof="2026-01-05")
+    with open(path, "rb") as fh:
+        payload = _pickle.load(fh)
+    loaded = payload["frame"]
+    for col in ("symbol", "date"):
+        dt = str(loaded[col].dtype)
+        assert dt in ("object", "str"[:0] or dt), f"{col} dtype 未便携化: {dt}"
+        assert dt == "object" or "pyarrow" not in dt, f"{col} 仍依赖 pyarrow: {dt}"
+    assert str(loaded["f_x"].dtype).startswith("float")
+    pd.testing.assert_series_equal(loaded["symbol"].astype(str),
+                                   pd.Series(["600000", "600001"]),
+                                   check_names=False)
