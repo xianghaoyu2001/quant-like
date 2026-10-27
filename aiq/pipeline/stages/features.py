@@ -11,6 +11,7 @@
 → 模拟盘 → 盘中告警 → 推送。
 """
 from __future__ import annotations
+import gc
 import logging
 import threading
 import time
@@ -330,11 +331,91 @@ def _slice_to_universe(features: pd.DataFrame | None,
     return _out
 
 
+# 冷跑分片大小（2026-10-28 P1b，生产机 16GB）：稳定宇宙 3,194 只全量计算
+# 峰值超过旧路径（2,261 只）→ OOM；切 ~700 只/片，逐片算完立即释放，
+# 峰值 ≈ 上下文 + 1 片数据（≤ 旧路径）。仅缓存开启时启用（默认关闭保持旧行为）。
+_COLD_SHARD_SIZE = 700
+
+
+def _peak_memory_mb() -> float | None:
+    """当前进程**峰值**内存（MB）；Windows=GetProcessMemoryInfo，Linux=VmHWM。"""
+    try:
+        import os as _os
+        if _os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            _c = _PMC()
+            _c.cb = ctypes.sizeof(_PMC)
+            _h = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                    _h, ctypes.byref(_c), _c.cb):
+                return float(_c.PeakWorkingSetSize) / (1024.0 * 1024.0)
+            return None
+        with open("/proc/self/status", "r", encoding="utf-8") as _f:
+            for _line in _f:
+                if _line.startswith("VmHWM:"):
+                    return float(_line.split()[1]) / 1024.0
+        return None
+    except Exception:  # noqa: BLE001
+        try:
+            import resource
+            return float(resource.getrusage(
+                resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def _log_cold_peak_memory(n_shards: int, rows: int) -> None:
+    """冷跑结束打印峰值内存（2026-10-28 P1b：证明 ≤ 旧路径 / 定位 OOM）。"""
+    _peak = _peak_memory_mb()
+    if _peak is None:
+        logger.info("冷跑峰值内存 未知（分片 %d，行数 %d）", n_shards, rows)
+    else:
+        logger.info("冷跑峰值内存 %.0f MB（分片 %d，行数 %d）",
+                    _peak, n_shards, rows)
+
+
+def _load_valuation_map(ctx: CycleContext, _asof, syms: Sequence[str],
+                        log: bool = False) -> dict[str, pd.DataFrame]:
+    """加载 [asof-120d, asof] 估值窗口 → {symbol: DataFrame}（分片/全量共用）。"""
+    out: dict[str, pd.DataFrame] = {}
+    try:
+        _val = _load_valuation_window(ctx, _asof, symbols=list(syms))
+        for _sym, _rows in _val.items():
+            if not _rows:
+                continue
+            out[_sym] = pd.DataFrame(
+                _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
+        if log:
+            logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
+                        len(out), _asof_lo(_asof, _VALUATION_LOAD_LOOKBACK_DAYS),
+                        _asof_hi(_asof))
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
+    return out
+
+
 def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
                                _asof, feature_version: str,
                                symbols: Sequence[str] | None = None,
                                context: dict | None = None,
                                return_context: bool = False,
+                               shard_size: int | None = None,
                                ):
     """特征阶段的全量重计算（P1 缓存未命中时调用；算法与原先逐行一致）。
 
@@ -344,6 +425,12 @@ def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
         值（同一 asof + 同一指纹 ⇒ 与全量重算逐位相同）；
       * return_context=True = **冷跑模式**：额外返回 {asof 日的 market_state /
         industry_momentum / industry_state}，随缓存落盘供后续增量补算复用。
+
+    2026-10-28（P1b 内存可控）：shard_size 非空且 symbols 数量大于它时，**冷跑
+    分片**：每片 ~shard_size 只调用 compute_features，算完立即 del+gc，峰值
+    ≈ 上下文 + 1 片数据（≤ 旧路径 2,261 只水平）。跨截面特征（快照两列）
+    不在片内做：分片用 snapshot=None 的 view，合并后统一 _add_snapshot_features
+    + _neutralize_snapshot_features 一次 → 与不分片结果逐位一致。
     """
     _asof_iso = pd.Timestamp(_asof).date().isoformat()
     _syms = [str(s) for s in (symbols or [])] or list(ctx.universe)
@@ -386,29 +473,50 @@ def _compute_features_uncached(ctx: CycleContext, view: PointInTimeView,
                         len(_hist_bd))
         ind_mom = _build_ind_mom(ctx, _asof)
         ind_state = _build_ind_state(ctx, _asof)
+    _industry_map = load_industry_map(ctx.store)
     # P（2026-08-13 估值透传）：实盘加载逐日估值（pe/pb/换手/市值）供特征
-    valuation_by_symbol: dict[str, pd.DataFrame] = {}
-    try:
-        _val = _load_valuation_window(ctx, _asof, symbols=_syms)
-        for _sym, _rows in _val.items():
-            if not _rows:
-                continue
-            valuation_by_symbol[_sym] = pd.DataFrame(
-                _rows if isinstance(_rows[0], dict) else [dict(r) for r in _rows])
-        logger.info("估值窗口加载完成：%d 只（窗口 %s ~ %s）",
-                    len(valuation_by_symbol),
-                    _asof_lo(_asof, _VALUATION_LOAD_LOOKBACK_DAYS),
-                    _asof_hi(_asof))
-    except Exception as _e:  # noqa: BLE001
-        logger.warning("估值数据加载失败（估值特征全 NaN）: %s", _e)
-    features = compute_features(getattr(ctx, "asof", ctx.now), view, _syms,
-                                feature_version,
-                                sentiment_by_date=sentiment,
-                                industry_map=load_industry_map(ctx.store),
-                                market_state_by_date=market_state,
-                                valuation_by_symbol=valuation_by_symbol,
-                                industry_momentum_by_date=ind_mom,
-                                industry_state_by_date=ind_state)
+    _shard = int(shard_size) if (context is None and shard_size) else 0
+    if _shard and len(_syms) > _shard:
+        # ---- 冷跑分片（P1b，2026-10-28）----
+        _chunks = [_syms[i:i + _shard] for i in range(0, len(_syms), _shard)]
+        # 分片用 snapshot=None 的 view：跨截面（快照两列）留到合并后统一做
+        _plain_view = PointInTimeView(ctx.store, _asof, view.data_version,
+                                      intraday_snapshot=None)
+        _parts: list[pd.DataFrame] = []
+        for _i, _ch in enumerate(_chunks, 1):
+            _val_map = _load_valuation_map(ctx, _asof, _ch)
+            _part = compute_features(
+                getattr(ctx, "asof", ctx.now), _plain_view, list(_ch),
+                feature_version, sentiment_by_date=sentiment,
+                industry_map=_industry_map, market_state_by_date=market_state,
+                valuation_by_symbol=_val_map,
+                industry_momentum_by_date=ind_mom,
+                industry_state_by_date=ind_state)
+            _parts.append(_part)
+            del _part, _val_map
+            gc.collect()
+            logger.info("冷跑分片 %d/%d 完成（本片 %d 只）",
+                        _i, len(_chunks), len(_ch))
+        features = (pd.concat(_parts, ignore_index=True)
+                    if _parts else pd.DataFrame())
+        del _parts
+        gc.collect()
+        # 合并后统一横截面：先铺原始快照值，再按**全量帧**中性化一次（与不分片同序）
+        features = _add_snapshot_features(features, view.snapshot())
+        features = _neutralize_snapshot_features(features)
+        _log_cold_peak_memory(len(_chunks), len(features))
+    else:
+        valuation_by_symbol = _load_valuation_map(ctx, _asof, _syms, log=True)
+        features = compute_features(getattr(ctx, "asof", ctx.now), view, _syms,
+                                    feature_version,
+                                    sentiment_by_date=sentiment,
+                                    industry_map=_industry_map,
+                                    market_state_by_date=market_state,
+                                    valuation_by_symbol=valuation_by_symbol,
+                                    industry_momentum_by_date=ind_mom,
+                                    industry_state_by_date=ind_state)
+        if context is None:
+            _log_cold_peak_memory(1, len(features))
     if return_context:
         _ctx_out: dict = {
             "market_state": ({_asof_iso: market_state.get(_asof_iso)}
@@ -654,7 +762,8 @@ class FeatureStage(Stage):
             _t_compute = time.perf_counter()
             _computed = _compute_features_uncached(
                 ctx, view, _asof, feature_version, symbols=_stable_syms,
-                return_context=True)
+                return_context=True,
+                shard_size=(_COLD_SHARD_SIZE if _cache_on else None))
             if isinstance(_computed, tuple):
                 features_super, _ctx_out = _computed
             else:

@@ -467,3 +467,79 @@ def test_cache_disabled_by_config_skips_cache(live_env, tmp_path, caplog):
         assert _cache_files(tmp_path) == []
     assert any("cache=off" in r.message for r in caplog.records), \
         "关闭时应记录 cache=off"
+
+# ---------------------------------------------------------------------------
+# P1b（2026-10-28）：冷跑分片内存可控 —— 分片与不分片结果逐位相等
+# ---------------------------------------------------------------------------
+def test_sharded_cold_compute_equals_unsharded(live_env):
+    """分片（每片1只=3片）与不分片的 compute_features 产物逐位相等。
+
+    覆盖所有现役特征列（实盘契约无 f_cs_*：那是训练/旧模型才生成的 legacy 列，
+    FeatureStage 路径不生成）；快照两列是唯一帧内横截面特征，必须合并后统一做。
+    """
+    import json
+    from aiq.data.point_in_time import PointInTimeView
+    from aiq.pipeline.stages.features import _compute_features_uncached
+
+    store, cfg, dates, now = live_env
+    asof = pd.Timestamp(f"{dates[-2]} 15:00")
+    snap = _snapshot(1.0)
+    view = PointInTimeView(store, asof, DV, intraday_snapshot=snap)
+    ctx = _MiniCtx(store, cfg, SYMBOLS_ALL, now, snapshot=snap)
+    ctx.asof = asof          # 直接调 helper 时要显式给决策日（run() 内会设置）
+    full, ctx_full = _compute_features_uncached(
+        ctx, view, asof, "fv_test", symbols=SYMBOLS_ALL,
+        return_context=True, shard_size=None)
+    sharded, ctx_sh = _compute_features_uncached(
+        ctx, view, asof, "fv_test", symbols=SYMBOLS_ALL,
+        return_context=True, shard_size=1)
+    pd.testing.assert_frame_equal(sharded.reset_index(drop=True),
+                                  full.reset_index(drop=True))
+    assert json.dumps(ctx_full, sort_keys=True, default=str) == \
+        json.dumps(ctx_sh, sort_keys=True, default=str)
+
+
+def test_feature_stage_sharded_cold_matches_unsharded(
+        live_env, tmp_path, monkeypatch, caplog):
+    """FeatureStage 冷跑：分片(1只/片) 与不分片 结果逐位相等 + 打印峰值内存。"""
+    store, cfg, dates, now = live_env
+    stage = FeatureStage()
+    import copy
+    import logging
+
+    cfg_sh = copy.deepcopy(cfg)
+    cfg_sh["paths"]["data_dir"] = str(tmp_path / "shard")
+    monkeypatch.setattr(features_stage, "_COLD_SHARD_SIZE", 1)
+    with caplog.at_level(logging.INFO):
+        ctx1 = _ctx(store, cfg_sh, now, snapshot=_snapshot(1.0))
+        stage.run(ctx1)
+    logs = "".join(r.getMessage() for r in caplog.records)
+    assert "冷跑峰值内存" in logs, f"缺峰值内存日志：{logs[-800:]}"
+    assert "冷跑分片" in logs
+
+    cfg_one = copy.deepcopy(cfg)
+    cfg_one["paths"]["data_dir"] = str(tmp_path / "oneshot")
+    monkeypatch.setattr(features_stage, "_COLD_SHARD_SIZE", 10000)
+    ctx2 = _ctx(store, cfg_one, now, snapshot=_snapshot(1.0))
+    stage.run(ctx2)
+    pd.testing.assert_frame_equal(ctx1.features.reset_index(drop=True),
+                                  ctx2.features.reset_index(drop=True))
+
+def test_sharding_bounds_per_call_symbols(live_env, tmp_path, monkeypatch):
+    """P1b：分片后单次 compute_features 的股票数 <= 分片大小（内存上限来源）。"""
+    import copy
+    store, cfg, dates, now = live_env
+    calls = []
+    orig = features_stage.compute_features
+
+    def _rec(asof, view, universe, *a, **kw):
+        calls.append(len(list(universe)))
+        return orig(asof, view, universe, *a, **kw)
+
+    monkeypatch.setattr(features_stage, "compute_features", _rec)
+    monkeypatch.setattr(features_stage, "_COLD_SHARD_SIZE", 2)
+    cfg2 = copy.deepcopy(cfg)
+    cfg2["paths"]["data_dir"] = str(tmp_path / "bounded")
+    FeatureStage().run(_ctx(store, cfg2, now, snapshot=_snapshot(1.0)))
+    assert calls, "未观察到 compute_features 调用"
+    assert max(calls) <= 2, f"分片后单次调用超限：{calls}"
