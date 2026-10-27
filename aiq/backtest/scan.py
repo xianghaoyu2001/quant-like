@@ -29,6 +29,16 @@ def scan_strategy(store, cfg, start="2025-08-01", end="2026-08-07",
                            prog=lambda *a, **k: None)
     features, index_bars, bars_by_symbol = (prep["features"], prep["index_bars"],
                                             prep["bars_by_symbol"])
+    # 审计 t1 A7（2026-10-27）：基准**代码撞车防护**——与 pipeline/backtest.py 同一
+    # 校验（000905/000852 在库内是个股、000300 不在 instrument 表）。config 的
+    # benchmark 若命中个股，回测引擎会把个股 K 线当"指数基准"，超额收益全错。
+    # resolve_benchmark 命中个股/无行情时 logger.error 并回退 000300（不静默）。
+    from aiq.data.index_guard import resolve_benchmark
+    _bench_cfg = str(cfg.get("backtest", {}).get("benchmark", "000300"))
+    bench_sym, _bench_reason = resolve_benchmark(store, _bench_cfg)
+    if _bench_reason:
+        logger.error("扫描基准 %s 校验未通过：%s（本次扫描改用 %s）",
+                     _bench_cfg, _bench_reason, bench_sym)
     # P0-5（2026-10-22）：含退役模型——走前回放需要历史各代模型，
     # 否则时间线只剩最新模型（用未来模型回放历史 = 前视偏差）。
     models = store.models_timeline("lgb", include_retired=True)
@@ -56,7 +66,8 @@ def scan_strategy(store, cfg, start="2025-08-01", end="2026-08-07",
                 for _ in range(max(1, passes)):
                     result = bt_engine(
                         cfg=c, signals=signals, bars_lookup=bars_by_symbol,
-                        benchmark=bars_by_symbol.get(c["backtest"]["benchmark"]),
+                        # 审计 t1 A7：用校验后的 bench_sym（撞码个股已回退 000300）
+                        benchmark=bars_by_symbol.get(bench_sym),
                         top_k=int((c.get("signals") or {}).get("top_k_recommend", 5)),
                         run_id=registry.gen_run_id())
                     holdings = _holdings_evolve(result, result.dates)

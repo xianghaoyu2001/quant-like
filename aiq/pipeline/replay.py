@@ -370,7 +370,12 @@ def run_replay_backtest(cfg: dict | None = None, start: str | None = None,
     # P0-5（2026-10-22）：回放必须看见**历史各代模型**（含已被新模型退役的旧代），
     # 否则时间线只剩最新一代 → 用最新模型回放全历史 = 前视偏差。
     # P1-2：按轨取模型时间线（不分轨会让两轨模型互相串用）
-    models = store.models_timeline("lgb", include_retired=True, profile=profile)
+    # C7（2026-10-27 审计）：profile 标记 2026-10-23 才启用——严格按 profile 过滤会把
+    # 历史窗口变成"无模型 → 无信号"（生产库实测近 1 年 223 个交易日只有 2 天有模型）。
+    # 回放需要**历史各代模型**，故允许用 profile IS NULL 的旧代模型补齐更早历史段
+    # （模型时间线内部会打 WARNING/INFO；结果 metrics 的 model_version 仍可追溯）。
+    models = store.models_timeline("lgb", include_retired=True, profile=profile,
+                                   include_null_profile_fallback=True)
     if not models:
         raise RuntimeError("无可用模型，请先训练")
     features, timeline = predict_walk_forward(

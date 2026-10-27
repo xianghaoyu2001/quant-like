@@ -167,16 +167,36 @@ def main(argv: list[str]) -> int:
               "（否则会让生产失去全部模型）")
         return 2
     if a.retire_others and _only and "status" in cols:
+        # 2026-10-27 审计 B6（**生产实证**）：时序集成 ml.auto_ensemble_k=3 需要
+        # "最近 3 个同轨非退役模型"，但本脚本此前把该轨其余模型**全部**退役 →
+        # 集成静默退回单模型（生产日志连续出现"自动集成成员不足（需要≥2 实得 1）"，
+        # 丢失文档记录的 +0.0179 alpha / t=2.05）。现在只退役"超出集成窗口"的模型：
+        # 保留本次部署的版本 + 该轨最近 (auto_ensemble_k-1) 个其余 active 模型。
+        # 同时修正另一处隐患：旧查询未按 profile/regime 过滤，会跨轨误退役。
+        try:
+            from aiq.config import load_config as _lc
+            _k = int((_lc().get("ml") or {}).get("auto_ensemble_k", 3) or 1)
+        except Exception:  # noqa: BLE001
+            _k = 3
         _keep = set(_only)
-        _old = [r["model_version"] for r in store.query(
-            "SELECT model_version FROM model_registry WHERE kind='lgb' "
-            "AND profile IS NOT NULL AND regime IS NULL "
-            "AND (status IS NULL OR status!='retired')")]
-        _ret = [v for v in _old if v not in _keep]
+        # 本次部署模型的 (profile, regime) 组合——只动同轨同桶
+        _scopes = {(r.get("profile"), r.get("regime")) for r in rows}
+        _ret: list[str] = []
+        for _pf, _rg in _scopes:
+            _others = [r["model_version"] for r in store.query(
+                "SELECT model_version FROM model_registry WHERE kind='lgb' "
+                "AND profile IS ? AND regime IS ? "
+                "AND (status IS NULL OR status!='retired') "
+                "ORDER BY trained_at DESC",
+                (_pf, _rg))]
+            _others = [v for v in _others if v not in _keep]
+            _keep_n = max(0, _k - len(_keep))     # 连同本次部署共保留 k 个
+            _ret.extend(_others[_keep_n:])
         for _v in _ret:
             store.execute("UPDATE model_registry SET status='retired' "
                           "WHERE model_version=?", (_v,))
-        print(f"已退役其余 {len(_ret)} 个模型: {','.join(_ret[:10])}")
+        print(f"时序集成保留窗口 k={_k}；已退役超出窗口的 {len(_ret)} 个模型: "
+              f"{','.join(_ret[:10])}")
     print("下一步：确认 paths.data_version 与训练一致后重启调度器。")
     return 0
 

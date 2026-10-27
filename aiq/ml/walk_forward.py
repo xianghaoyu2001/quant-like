@@ -5,13 +5,28 @@
 
 本模块：对每个决策日 T，只允许使用 train_end_date + buffer <= T 的模型
 （即"当时已训练完成"的模型），逐日分段预测，与实盘"模型随时间演进"一致。
+
+## 2026-10-27 修复（审计 B3 / task-12）：标签成熟缓冲
+
+旧实现 _buffer_available 只要求 train_end + embargo(1) 交易日 <= T，
+但模型训练用的前向 h 日标签要到 exit_date = train_end + 1 + h 交易日
+才真正实现——于是回测里每个模型仍会去预测"自身训练标签尚未成熟"的区间
+（h=20 时实测 56/194 个决策日受影响，评价窗口约 19 天落在训练标签跨度内）。
+
+严格口径（默认）：模型从"训练标签真实终点 + 1 交易日"起才可用：
+  - 优先读模型 metrics.label_terminal_date（= 训练样本 max(exit_date)）；
+  - 缺失时用 train_end 推进 h+embargo 交易日（= t+1+h 的终点）；
+  - 再 +1 交易日 = 最早可决策日。
+旧口径（只 embargo 1 日）保留为 backtest.legacy_model_buffer: true，
+仅供复现 2026-10-27 之前的回测数字，**不得**用于新的评估结论。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pandas as pd
@@ -30,29 +45,100 @@ def buffer_days(label_h: int, embargo: int = 1) -> int:
     return int((label_h + embargo) * 7 / 5) + 2
 
 
-def _buffer_available(ted: str, date: str, label_h: int, embargo: int = 1) -> bool:
-    """train_end_date + embargo 个交易日 <= date？
-    P（2026-08-04 审计 B#3）：旧实现推进 label_h+embargo 交易日——模型训练到
-    train_end 收盘即可对 train_end+1 决策（T 信号 T+1 开盘成交，特征 as-of T
-    收盘），无需等 h 日标签实现；多算的 5~6 个交易日让每个窗口末尾约 6 日
-    静默无信号（bt_20260803_230837 实证 timeline=[] 0 信号）。
-    日历不可用时回退自然日近似（embargo 日）。"""
+def advance_trade_days(d: str, n: int, max_days: int = 120) -> str:
+    """从 d 起推进 n 个交易日，返回 YYYY-MM-DD。
+
+    审计 B3：标签终点判定需要"推进 h+1 个交易日"（旧实现只推 1 日）。
+    交易日历不可用时回退自然日近似 n×7/5（与 buffer_days 同族），
+    保证离线/测试环境不因历缺失而崩溃。
+    """
+    d = str(d)[:10]
+    if n <= 0:
+        return d
     try:
         from aiq.common.calendar import next_trade_date
-        avail = next_trade_date(ted, max_days=120)
-        for _ in range(embargo - 1):
-            avail = next_trade_date(avail, max_days=120)
-        return avail.isoformat() <= str(date)[:10]
+        cur = d
+        for _ in range(int(n)):
+            cur = next_trade_date(cur, max_days=max_days).isoformat()
+        return cur
     except Exception:  # noqa: BLE001
-        return pd.Timestamp(ted) + timedelta(days=max(embargo, 1) * 7 / 5) <= pd.Timestamp(date)
+        return (pd.Timestamp(d) + timedelta(
+            days=int(round(int(n) * 7 / 5)))).strftime("%Y-%m-%d")
+
+
+def _model_label_terminal(model: dict) -> str | None:
+    """读模型记录里的 metrics.label_terminal_date（训练标签真实终点）。
+
+    兼容 metrics 为 dict、metrics_json 为 JSON、或历史脏数据 str(dict)。
+    非法/缺失/"unknown" → None（调用方回退 train_end+h 的估算）。
+    """
+    met: Any = model.get("metrics")
+    if not isinstance(met, dict):
+        raw = model.get("metrics_json")
+        met = {}
+        if isinstance(raw, dict):
+            met = raw
+        elif raw:
+            try:
+                met = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                try:
+                    import ast
+                    met = ast.literal_eval(raw)
+                except Exception:  # noqa: BLE001
+                    met = {}
+    val = str((met or {}).get("label_terminal_date") or "")[:10]
+    if len(val) != 10:
+        return None
+    try:
+        pd.Timestamp(val)
+    except Exception:  # noqa: BLE001
+        return None
+    return val
+
+
+def _buffer_available(ted: str, date: str, label_h: int, embargo: int = 1,
+                      legacy: bool = False,
+                      label_terminal: str | None = None) -> bool:
+    """模型训练标签是否已全部成熟、且可用于 date 决策？
+
+    严格口径（legacy=False，默认，审计 B3）：
+      终点 = label_terminal（优先）否则 train_end 推进 h+embargo 交易日；
+      最早可用 = 终点 + 1 交易日。
+    旧口径（legacy=True）：只要求 train_end + embargo 交易日（复现旧回测）。
+    日历不可用时 advance_trade_days 回退自然日近似，行为确定。
+    """
+    today = str(date)[:10]
+    if legacy:
+        avail = advance_trade_days(ted, max(embargo, 1))
+        return avail <= today
+    term = str(label_terminal)[:10] if label_terminal else \
+        advance_trade_days(ted, int(label_h) + int(embargo))
+    avail = advance_trade_days(term, 1)
+    return avail <= today
+
+
+def legacy_buffer_default() -> bool:
+    """读 backtest.legacy_model_buffer（默认 False=严格口径，配置不可用→严格）。
+
+    2026-10-27 审计 B3：旧行为（只等 1 日）复现开关。生产/新评估必须为 False。
+    """
+    try:
+        from aiq.config import load_config
+        bt = load_config().get("backtest") or {}
+        return bool(bt.get("legacy_model_buffer", False))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5,
-                   allow_future_trained: bool = False) -> dict | None:
-    """返回 date 当日可用的最新模型（train_end_date + buffer <= date 且训练时间 <= date）。
+                   allow_future_trained: bool = False,
+                   legacy_buffer: bool = False) -> dict | None:
+    """返回 date 当日可用的最新模型（训练标签已成熟 + 训练时间 <= date）。
 
     models 需按 trained_at 升序。返回 None 表示该日无可用模型（信号缺失）。
-    buffer: 自然日近似（兼容旧调用）；精确判定走 _buffer_available（交易日历）。
+    buffer: 自然日近似（兼容旧调用，仅文档用途）；精确判定走 _buffer_available。
+    legacy_buffer=True：复现 2026-10-27 之前的"只等 embargo 日"口径（审计 B3）。
     allow_future_trained=True（P 2026-08-11）：模型评估回测——刚训好的模型
     trained_at 晚于回测日，但训练数据截止 train_end_date（预测其后无泄漏）；
     实盘模拟语义（tr_at <= date）与 OOS 评估语义冲突，评估模式放开。
@@ -64,26 +150,30 @@ def model_for_date(models: list[dict], date: str, buffer: int, label_h: int = 5,
         tr_at = str(m.get("trained_at") or "")[:10]
         if not ted:
             continue
-        if _buffer_available(ted, date, label_h)                 and (allow_future_trained or tr_at <= date):
+        if _buffer_available(ted, date, label_h, legacy=legacy_buffer,
+                             label_terminal=_model_label_terminal(m)) \
+                and (allow_future_trained or tr_at <= date):
             best = m
     return best
 
 
-
 def model_for_date_regime(models: list[dict], date: str, buffer: int,
                           label_h: int = 5, allow_future_trained: bool = False,
-                          regime: str | None = None) -> dict | None:
+                          regime: str | None = None,
+                          legacy_buffer: bool = False) -> dict | None:
     """按 regime 选择 date 当日可用的最新模型（walk-forward 用）。
 
     - regime in ("bull", "bear")：优先对应 regime 子模型；缺失时回退全量模型（regime IS NULL）。
     - regime is None（或 "full"/"neutral"）：只用全量模型。
     与实盘 MlStage 的选择语义一致：neutral 用全量、bull/bear 用专门模型。
+    legacy_buffer: 见 model_for_date（审计 B3 复现开关）。
     """
     requested = None if regime in (None, "neutral", "full") else regime
 
     def _latest(candidates: list[dict]) -> dict | None:
         return model_for_date(candidates, date, buffer, label_h=label_h,
-                              allow_future_trained=allow_future_trained)
+                              allow_future_trained=allow_future_trained,
+                              legacy_buffer=legacy_buffer)
 
     if requested is not None:
         exact = [m for m in models if str(m.get("regime") or "") == requested]
@@ -108,15 +198,23 @@ def _group_regime(group: pd.DataFrame) -> str | None:
 def predict_walk_forward(models: list[dict], store: SqliteStore,
                          features: pd.DataFrame, label_h: int,
                          data_dir: str,
-                         allow_future_trained: bool = False
+                         allow_future_trained: bool = False,
+                         legacy_model_buffer: bool | None = None
                          ) -> tuple[pd.DataFrame, list[dict]]:
     """逐决策日使用"当时最新模型"预测，返回 (带 score 列的 features, 时间线)。
 
     features 必须含 date（YYYY-MM-DD）与 symbol 列。时间线记录每个日期段
     使用的模型版本，供回测落库追溯。
+    legacy_model_buffer: None → 读 backtest.legacy_model_buffer（默认 False=严格
+    标签缓冲，审计 B3）；显式传入可覆盖（测试/复现用）。
     """
     if not models:
         raise RuntimeError("无已注册模型，无法做 walk-forward 回测")
+    _legacy = (legacy_buffer_default() if legacy_model_buffer is None
+               else bool(legacy_model_buffer))
+    if _legacy:
+        logger.warning("walk-forward：legacy_model_buffer=True——只等 embargo 1 日，"
+                       "训练标签可能未成熟（仅用于复现旧回测，不得作为新结论依据）")
     buffer = buffer_days(label_h)
     from aiq.ml.lgb_model import predict as lgb_predict
     out = features.copy()
@@ -135,14 +233,15 @@ def predict_walk_forward(models: list[dict], store: SqliteStore,
             regime = "neutral"
         if regime is None:
             m = model_for_date(models, dstr, buffer, label_h=label_h,
-                               allow_future_trained=allow_future_trained)
+                               allow_future_trained=allow_future_trained,
+                               legacy_buffer=_legacy)
         else:
             m = model_for_date_regime(models, dstr, buffer, label_h=label_h,
-                                      # allow_future passed on next line
                                       regime=regime,
-                          allow_future_trained=allow_future_trained)
+                                      allow_future_trained=allow_future_trained,
+                                      legacy_buffer=_legacy)
         if m is None:
-            logger.info("walk-forward: %s 无可用模型（首个模型之前），该日无信号", dstr)
+            logger.info("walk-forward: %s 无可用模型（首个模型之前/标签未成熟），该日无信号", dstr)
             continue
         if m["model_version"] != cur_ver:
             if cur_ver is not None and prev_dstr is not None:

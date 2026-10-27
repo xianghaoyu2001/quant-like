@@ -348,9 +348,14 @@ def cmd_orders(args) -> int:
 
 
 def cmd_replay(args) -> int:
-    """全链路回放回测（P0-2）：决策路径=实盘（ML+新闻+智能体+风险规则）。"""
+    """全链路回放回测（P0-2）：决策路径=实盘（ML+新闻+智能体+风险规则）。
+
+    C7（2026-10-27 审计）：新增 --profile。旧实现不透传 profile → 双轨下模型时间线
+    混合两轨模型、仓位/风控用基础段（而非该轨覆盖），回放结果不代表任何一轨。
+    """
     from aiq.pipeline.replay import run_replay_backtest
-    result = run_replay_backtest(start=args.start, end=args.end, top_k=args.top_k)
+    result = run_replay_backtest(start=args.start, end=args.end, top_k=args.top_k,
+                                 profile=args.profile)
     # P（2026-08-16）：任务锁占用时返回 skipped_busy_* 字符串——原直接取
     # .metrics 抛 AttributeError（CLI 崩溃而非友好提示）
     if isinstance(result, str):
@@ -398,6 +403,9 @@ def main(argv: list[str] | None = None) -> int:
     p_replay.add_argument("--start", default=None)
     p_replay.add_argument("--end", default=None)
     p_replay.add_argument("--top-k", type=int, default=5)
+    # C7（2026-10-27 审计）：按轨回放。不传 --profile 时沿用基础段（旧行为）。
+    p_replay.add_argument("--profile", default=None,
+                          help="按轨回放（star/main）；空=基础段单轨（旧行为）")
     p_orders = sub.add_parser("orders", help="导出当日推荐为委托单 CSV")
     p_orders.add_argument("--date", default=None, help="YYYY-MM-DD（默认今日）")
     p_events = sub.add_parser("events", help="手动更新事件数据（预告/解禁/减持）")

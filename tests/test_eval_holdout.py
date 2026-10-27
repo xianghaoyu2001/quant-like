@@ -804,3 +804,88 @@ def test_compare_variants_reports_hac_and_naive():
     assert v["verdict"] == "VAR_BETTER"
     # 反向对比必须给出相反的方向
     assert compare_variants(a, b)["verdict"] == "VAR_WORSE"
+
+
+# ===========================================================================
+# 2026-10-27 审计修复（task-12）：HAC 统一 / check_oos h purge / fail-closed
+# ===========================================================================
+
+def _biz_next(d, max_days: int = 120):
+    """确定性交易日历桩（工作日）。"""
+    from datetime import date as _date, timedelta as _td
+    ds = _date.fromisoformat(d) if isinstance(d, str) else d
+    for _ in range(max_days):
+        ds += _td(days=1)
+        if ds.weekday() < 5:
+            return ds
+    raise RuntimeError("no next trade date")
+
+
+def _biz_advance(d: str, n: int) -> str:
+    cur = str(d)[:10]
+    for _ in range(n):
+        cur = _biz_next(cur).isoformat()
+    return cur
+
+
+def test_hac_se_single_source(monkeypatch):
+    """D11（审计 A10）：_hac_se 必须与 newey_west_t 完全同源（旧实现两套口径）。"""
+    from aiq.ml.eval_holdout import _hac_se, newey_west_t
+    import aiq.common.calendar as cal
+    monkeypatch.setattr(cal, "next_trade_date", _biz_next)
+    rng = np.random.default_rng(5)
+    x = np.zeros(24)
+    for i in range(1, 24):                    # 正自相关（重叠持有期形态）
+        x[i] = 0.85 * x[i - 1] + rng.normal(0, 0.2)
+    x = 0.01 + x
+    assert _hac_se(x, 20) == pytest.approx(newey_west_t(x, 20)["se_nw"], rel=1e-12)
+
+
+def test_check_oos_purge_h(monkeypatch):
+    """D12（审计 A11）：传入 label_h 后，train_end+1 不再算样本外（标签未 purge）。"""
+    import aiq.common.calendar as cal
+    monkeypatch.setattr(cal, "next_trade_date", _biz_next)
+    te = "2026-01-05"
+    h = 20
+    terminal = _biz_advance(te, h + 1)        # 标签真实终点 = t+1+h 交易日
+    min_start = _biz_advance(terminal, 1)     # 终点 + 1 交易日
+    # 旧口径：train_end+1 天就判 OOS（这是被修的 bug）
+    assert check_oos({"m": te}, "2026-01-06")["oos_ok"] is True
+    # 新口径：h purge 后仍是 IN_SAMPLE
+    r = check_oos({"m": te}, "2026-01-06", label_h=h)
+    assert r["oos_ok"] is False and r["worst_status"] == "IN_SAMPLE"
+    assert r["per_model"]["m"]["min_oos_start"] == min_start
+    assert r["per_model"]["m"]["purge_days"] == h + 1
+    # 到达 purge 边界起才 OOS
+    assert check_oos({"m": te}, min_start, label_h=h)["oos_ok"] is True
+    # label_h=None 保持旧行为（向后兼容）
+    assert check_oos({"m": te}, min_start)["oos_ok"] is True
+
+
+def test_check_oos_purge_unknown_model(monkeypatch):
+    import aiq.common.calendar as cal
+    monkeypatch.setattr(cal, "next_trade_date", _biz_next)
+    r = check_oos({"m": None}, "2026-04-24", label_h=20)
+    assert r["worst_status"] == "UNKNOWN" and r["oos_ok"] is False
+
+
+def test_compare_reports_fail_closed_on_unreadable_cols():
+    """D7（审计 A7）：列集不可读（lower_bound=True / n_missing=None）必须 INVALID。"""
+    def _rep(missing):
+        return {"topk": {"alpha_series": [["2026-05-01", 0.01],
+                                          ["2026-05-02", 0.02],
+                                          ["2026-05-03", 0.03]],
+                         "alpha_mean_net": 0.02, "k": 5},
+                "ic": {"icir": 1.0, "ic_mean": 0.1},
+                "missing_cols": missing}
+
+    bad = {"n_model_cols": None, "n_missing": None, "missing": [],
+           "lower_bound": True, "message": "unreadable"}
+    v = compare_reports(_rep({"n_missing": 0, "missing": [], "lower_bound": False}),
+                        _rep(bad))
+    assert v["verdict"] == "INVALID"
+    assert any("fail-closed" in r for r in v["reasons"])
+    # 旧行为对照：n_missing=0 + lower_bound=False 不拦
+    ok = compare_reports(_rep({"n_missing": 0, "missing": [], "lower_bound": False}),
+                         _rep({"n_missing": 0, "missing": [], "lower_bound": False}))
+    assert ok["verdict"] != "INVALID"

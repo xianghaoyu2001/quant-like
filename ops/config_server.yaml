@@ -33,13 +33,15 @@ ml:
   # 等 h=20 的新模型上线、并确认标签/特征修复有效后，再单独验证 [5,10] 的增量。
   horizons: [20]
   residual_neutral_size: false         # 市值中性不可行：fundamental.market_cap 全 NULL——数据源无历史市值；硬断言防假中性化
+  # 2026-10-27 审计 B7：全 A 训练时 20cm/10cm 混在同一 (日,行业) 组去均值 → 污染主板标签。
+  # true 时分组键加 board（默认 false 保持旧口径，需重训 + A/B）
+  label_board_neutral: false
   label_industry_neutral: true         # 两层架构 P1（2026-08-25 用户拍板）：标签按(日,行业)去均值，只学行业内 alpha；
                                        # 根治 f_industry_code 行业贝塔外推（电子滞涨霸榜实证）。行业暴露交给配额层+偏离监控。
   label_threshold: 0.03
   fit_labels: binary_median         # M6b：二分类拟合+概率打分             
   train_min_bars: 1200
   train_years: 5
-  retrain_weekly: true
   use_ranker: false                 # 回归目标（qlib 式 mse + 标签 winsorize——搜索/训练/回测目标统一；排序语义在 combine 池内 rank）
   ic_retrain_threshold: 0.02        # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
   min_auc: 0.50                     # P0（2026-10-23）：质量门改用 **auc_fit**（模型真正拟合
@@ -47,13 +49,16 @@ ml:
                                     # （0.4651/0.4955），而同一批模型逐日 rank_ic 是 0.08~0.15
                                     # ——因为 y_buy/y_buy_q 都是**绝对收益**标签，而模型被训练成
                                     # 只学行业相对 alpha（不看 beta），该 AUC 恒在 0.5 附近。
-  min_ic: 0.02                      # 质量门主门：IC 下限（优先 ic_test 诚实 held-out，
-                                    # 缺失回退 ic_valid），与 ic_retrain_threshold 同量级
+  # 2026-10-27 审计 B9：0.02 门只在"完全崩坏"时拦、5 天 IC 也能上线 → 提到 0.05
+  min_ic: 0.05
+  min_test_days: 60                 # 2026-10-27 审计 B9：IC 评估天数下限
+  # 2026-10-27 审计 A2：关键列覆盖率硬门（生产库 10-27 daily_valuation 仅 12 行、
+  # f_turnover/f_market_cap_log 覆盖 4.8% 仍照常出信号）
+  min_critical_coverage: 0.5
+  critical_coverage_fatal: false
   regime_models: false              # 牛熊分桶模型：bear 桶 IC 仅 13 天、bull 37 天（ICIR 2.24
                                     # 不可信），且三件套共用混池树数 → 关闭，只训全量单模型
   min_best_iteration: 1            # 树数门槛只拦完全退化——退化看 n_distinct_pred/std；best_iteration=1 的 IC 0.037 模型有效（20260810_233655 实证）
-  min_bars: 100                     # 特征计算最少日线数
-  history_min_bars: 800             # 长历史门槛（RL 池/回放/评估统一）
   feature_workers: 16                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
   cv_folds: 2                       # walk-forward 折数
   # P1-12：服务器配置此前缺这两个键（repo 独有）
@@ -65,10 +70,16 @@ ml:
                                     # tree_count_selection=walk_forward_median 的稳健
                                     # 树数中位数；2 折仍能过滤单折噪声，训练时间近半。
                                     # 周日的自动重训可改回 4 做全质量版本。
-  drop_features_extra: [f_is_688, f_is_300, f_gap_1, f_vol_skew, f_limit_streak]
+  # 2026-10-27 审计 B8：追加主 seed gain=0 的死特征（f_lhb_* 覆盖 1.5%）
+  drop_features_extra: [f_is_688, f_is_300, f_gap_1, f_vol_skew, f_limit_streak,
+                        f_lhb_net, f_lhb_buy, f_cu_mom_20, f_long_lower_shadow, f_breakout_20]
   extra_factors: []
   n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
   sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
+  # 2026-10-27 审计 B2：在役模型 train_end=2025-11-20 而库内到 2026-10-26 →
+  # 223 个交易日（decay 权重最高段）从未进部署模型。true 时评估产物保留诚实 OOS、
+  # 部署产物用全量（含 test）重训。
+  deploy_refit_all: false
   refit_full: true                  # M1（2026-08-16）：验证集选定树数后在 train+valid 全窗口
                                     # 回灌重训最终模型——旧流程注册的 80% 模型从未见过最近一年数据
                                     # （lgb_20260815 三件套 train_end=2025-08-06 实证）
@@ -147,7 +158,7 @@ signals:
   max_drop: 2                       # 单次替换上限（1~2）。满仓死锁修复后 max_drop=0（不限）
                                     # 可能一个周期卖光全部低分持仓，换手失控
   position_frac: 0.05               # 单只基础建议仓位（分轨时由 profiles.*.signals 覆盖）
-  max_frac: 0.15                    # RL 增持后单只预算上限
+  max_frac: 0.08                    # 2026-10-27 审计 C3：与 K=10×5% 配套
   
   # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
   regime:
@@ -169,7 +180,8 @@ signals:
   momentum_blend_weight: 0.0            # A/B 证实冗余（模型已含动量族）——2026-08-11 关闭
   bear_momentum_blend_weight: 0.0
   bear_empty_gate: false             # 择时硬门（检测 D4 否决：阴跌空仓错过反弹 -8.8 点）
-  top_k_recommend: 5                 # 集中（实证：40 只分散摊薄弱信号 -8.83% vs 5 只 +10.58%）
+  # 2026-10-27 审计 C9：K=5 是集中度最差角落（三方独立证据，见 repo config 注释）
+  top_k_recommend: 10
   neutral_momentum_blend_weight: 0.0
   # max_star_frac 已上移到 signals 段首（=0，分轨后语义消失）——此处不再重复定义：
   # PyYAML 重复键会被 _UniqueKeyLoader 直接报错（历史两次"配置段静默丢失"的教训）
@@ -183,6 +195,9 @@ signals:
 
 backtest:
   walk_forward: true                # 回测用当时最新模型（防样本内偏差），false=用当前模型
+  # 2026-10-27 审计 C1（P0）：引擎把 max_drop 也用在新开仓上 → 每 20 交易日最多开 2 只
+  cap_new_opens: false
+  live_universe_parity: true
   initial_capital: 1000000.0
   commission_rate: 0.00025          # 佣金（双边）
   min_commission: 5.0
@@ -206,7 +221,6 @@ push:
   close_summary_time: "15:05"
   max_daily_pushes: 5               # 每日推送上限（防打扰）
   min_new_signals_to_push: 1        # 至少出现 N 个新信号才推送
-  include_reasons: true
   alert_drop_pct: 3.0               # 持仓盘中跌幅 ≥ 此值（%）即时告警
   # 2026-10-25：服务器不推送，但配置需与 repo 同构（契约测试）
   weixin_enabled: false
@@ -246,8 +260,8 @@ risk_rules:
   trailing_stop_pct: 0.2           # 峰值回撤 ≥10% → 卖出建议
   ma_stop_period: 0                # 收盘跌破 MA20 → 卖出建议
   event_sell_threshold: -0.4        # 新闻情绪 ≤ -0.4 → 立即卖出
-  max_industry_frac: 0.25           # 单行业持仓上限（按市值占比，0=不限制）
-  max_positions: 8                  # 持仓数上限
+  max_industry_frac: 0.30           # 2026-10-27 审计 C3
+  max_positions: 10                 # 2026-10-27 审计 C2
   circuit_breaker_drawdown: 0.0      # 已关闭（08-08 用户决定：08-06 恢复 artifact 污染峰值基准）；恢复设 0.10
   # ---- 高位抛售（进攻型退出，P 2026-08-15；默认关，需回测验证后开启）----
   # 只在浮盈时触发（避开"亏损割肉后追高"反向暴露）；当日买入冷却。
@@ -342,11 +356,11 @@ profiles:
     account_name: 模拟盘-主板
     initial_capital: 700000.0     # 70% 资金：样本多、波动小
     signals:
-      # 资金效率：本轨 70 万 / 8 只 → 单只 12.5%
-      position_frac: 0.12
-      max_frac: 0.15
-      top_k_recommend: 5
-      max_buys_low_breadth: 3
+      # 2026-10-27 审计 C2/C9：本轨 70 万，K=10 × 5% = 50% 名义敞口（目标平均 45-60%）
+      position_frac: 0.05
+      max_frac: 0.08
+      top_k_recommend: 10
+      max_buys_low_breadth: 5
       # 同科创轨：行业配额提前到选股阶段（见上一条说明）
       industry_selection:
         enabled: false
@@ -355,11 +369,11 @@ profiles:
       max_star_frac: 0
       max_drop: 2
       regime:
-        neutral: {position_frac: 0.12}
-        bull: {position_frac: 0.15, max_positions: 6}
-        bear: {position_frac: 0.07, max_positions: 5}
+        neutral: {position_frac: 0.05}
+        bull: {position_frac: 0.06, max_positions: 10}
+        bear: {position_frac: 0.03, max_positions: 8}
     risk_rules:
-      max_positions: 8             # 8 × 12% = 满仓本轨 70 万
+      max_positions: 10            # 2026-10-27 审计 C2：10 × 5% = 50% 名义敞口
       stop_loss_pct: 0.08
       # 同科创轨：均线止损关闭（占本轨退出 44%，配对 −2.72pp，t=−3.58）
       ma_stop_period: 0
@@ -368,6 +382,10 @@ profiles:
       time_stop_days: 20
     ml:
       label_min_group: 5
+
+# 2026-10-27 审计 A3：复权混装回补窗口
+data:
+  qfq_backfill_days: 90
 
 logging:
   level: INFO

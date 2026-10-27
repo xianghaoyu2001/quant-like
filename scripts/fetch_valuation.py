@@ -203,7 +203,13 @@ def main() -> int:
             return fetch_turnover_sina(sym, dates[0], dates[-1])
         if args.source == "baostock":
             from aiq.data.baostock_client import fetch_valuation as bs_val
-            return bs_val(sym, dates[0], dates[-1])
+            from aiq.data.valuation import to_db_turnover_units
+            # A1（2026-10-27 t1 数据审计 P0-1）：baostock 的 turn 是**百分数**
+            # （0.79 = 0.79%），而 daily_valuation.turnover_rate 是**小数**
+            # （0.0079）。旧实现把 turn 原样写库 → 实盘 f_turnover 与训练差
+            # 100 倍（被 scaler+clip 压成常数，top-2 特征失效，藏了 70 天）。
+            # 统一在 aiq.data.valuation.to_db_turnover_units 换算（唯一实现点）。
+            return to_db_turnover_units(bs_val(sym, dates[0], dates[-1]), "baostock")
         return fetch_valuation_akshare(sym, dates[0], dates[-1])
 
     done = failed = 0

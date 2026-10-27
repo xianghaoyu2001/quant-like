@@ -97,7 +97,10 @@ def _cfg(tmp_path, **ml_over) -> dict:
         "label_industry_neutral": False,
         # 关闭质量门：本测试验的是**接线**，不是信号强弱（合成数据 ic_test 可能
         # 落在门槛边缘 → 偶发不注册会让测试不稳定）
+        # B9（2026-10-27 t2 审计）：schema 默认 min_test_days=60；本文件合成数据
+        # test 窗仅 ~27 天，显式关闭样本量门（只验接线）。
         "min_auc": 0.0, "min_ic": -1.0, "min_best_iteration": 1,
+        "min_test_days": 0,
         "tune": {"enabled": False},
         "lgb_params": {
             "n_estimators": 40, "learning_rate": 0.1, "num_leaves": 15,

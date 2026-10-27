@@ -92,12 +92,41 @@ def forward_returns(bars_by_symbol: dict[str, pd.DataFrame], h: int,
 
 MEDIAN_GROUP_MIN_SIZE = 5
 
+# ---------------------------------------------------------------------------
+# 板块分组（2026-10-27 t2 审计 B7）
+# ---------------------------------------------------------------------------
+# 背景：2026-10-26 起训练池改为**全 A 股**（train_boards=[]），同一个
+# f_industry_code 组里混着 20cm（688/689 科创、300/301/302 创业）与 10cm
+# 主板股票。label_industry_neutral 的 (date, industry) 去均值/二值化会把两类
+# 波动制度混在同一个均值里：主板样本的标签被同组 20cm 股票的行业均值污染。
+# 修法（默认关闭，逐字节保持旧行为）：label_board_neutral=true 时把分组键升级为
+# (date, board, industry)，board 由 symbol 前缀静态映射 main/star/gem
+# （无未来信息，与 make_labels 的 board 列分区一致）。
+_BOARD_LABELS = ("main", "star", "gem")
+
+
+def board_values(symbols) -> np.ndarray:
+    """symbol 序列 → 板块标签（"main"/"star"/"gem"）；静态前缀映射，无未来信息。
+
+    688/689→star（科创板，20cm）；300/301/302→gem（创业板，20cm）；其余→main
+    （主板，10cm）。非法/空值归 main（与 make_labels 的 board 列 main 兜底一致）。
+    """
+    s = pd.Series(np.asarray(symbols, dtype=object)).astype(str)
+    out = np.full(len(s), "main", dtype=object)
+    try:
+        out[s.str.startswith(("688", "689")).to_numpy()] = "star"
+        out[s.str.startswith(("300", "301", "302")).to_numpy()] = "gem"
+    except Exception as _e:  # noqa: BLE001
+        logger.warning("板块分组计算失败（全部归 main）: %s", _e)
+    return out
+
 
 def binary_median_label(
     df: pd.DataFrame,
     target_col: str = "ret_fwd_ind_neutral",
     industry_col: str = "f_industry_code",
     min_group_size: int = MEDIAN_GROUP_MIN_SIZE,
+    board_neutral: bool = False,
 ) -> tuple[np.ndarray, pd.Series, dict]:
     """把连续目标按 **(日期, 行业) 组内中位数** 二值化（P0-1 修复的唯一实现点）。
 
@@ -126,6 +155,11 @@ def binary_median_label(
     实测 100 万行 0.15s）；NaN 行业码/NaN 目标按"未知组"处理，最终落入日度中位数
     回退（NaN 目标 → 标签 0，与旧实现 `NaN > median == False` 一致）。
 
+    board_neutral: bool = False
+        2026-10-27（t2 审计 B7）：true 时分组键升级为 (date, board, industry)
+        —— 拆开 20cm（star/gem）与 10cm（main）的波动制度，避免行业均值跨板块
+        污染。需要 symbol 列；缺列时告警并回退旧口径（默认 false = 旧行为）。
+
     返回 (labels:int8 数组, 阈值 Series, 口径元信息 dict——写入模型 metrics 的
     `median_group` 字段，使 DB 层可追溯"这个模型的标签是怎么二值化的")。
     """
@@ -133,6 +167,7 @@ def binary_median_label(
         raise ValueError(f"二值化目标列 {target_col} 不存在（需 make_labels 生成）")
     tgt = pd.to_numeric(df[target_col], errors="coerce")
     keys = ["date"]
+    group_cols: list = [df["date"]]
     ind = None
     if industry_col in df.columns:
         keys.append(industry_col)
@@ -141,9 +176,19 @@ def binary_median_label(
         ind = df[industry_col]
         if ind.isna().any():
             ind = ind.fillna(-1)
+        group_cols.append(ind)
+    brd = None
+    if board_neutral:
+        if "symbol" in df.columns:
+            keys.append("board")
+            brd = pd.Series(board_values(df["symbol"].to_numpy()), index=df.index)
+            group_cols.append(brd)
+        else:
+            logger.warning("label_board_neutral=true 但数据缺 symbol 列 —— "
+                           "板块感知二值化回退旧口径（仅 %s）", "+".join(keys))
 
-    if len(keys) == 2:
-        grp = tgt.groupby([df["date"], ind], sort=False)
+    if len(group_cols) > 1:
+        grp = tgt.groupby(group_cols, sort=False)
         med_group = grp.transform("median")
         n_group = grp.transform("size")
     else:
@@ -181,7 +226,8 @@ def binary_median_label(
     meta = {
         "keys": keys,
         "min_group_size": int(min_group_size),
-        "fallback": "date" if len(keys) == 2 else None,
+        "board_neutral": bool(brd is not None),
+        "fallback": "date" if len(keys) > 1 else None,
         "n_rows": int(len(df)),
         "n_fallback_rows": int(fallback.sum()),
         "fallback_share": float(fallback.mean()) if len(df) else 0.0,

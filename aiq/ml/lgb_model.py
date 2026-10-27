@@ -344,7 +344,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           test_df: pd.DataFrame | None = None,
           median_group_min_size: int = 5,
           label_h: int | None = None,
-          label_industry_neutral: bool | None = None) -> ModelArtifact:
+          label_industry_neutral: bool | None = None,
+          label_board_neutral: bool = False) -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -366,6 +367,9 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     median_group_min_size: binary_median 二值化的组内最小样本数，见 labels.binary_median_label。
     label_h / label_industry_neutral: 标签定义参数（注册 metrics 用，DB 层可追溯
       08-26 标签口径切换）——本函数不据此改变训练行为，只记录。
+    label_board_neutral: 2026-10-27（t2 审计 B7）：板块感知行业中性化。true 时
+      二值化分组键变为 (date, board, industry)（真行为改变，默认 false 保持旧口径）；
+      仅在 label_industry_neutral=True 时生效（否则无行业组可加 board）。
     """
     if target_col not in train_df.columns:
         raise ValueError(f"训练目标列 {target_col} 不存在（需 make_labels 生成）")
@@ -523,13 +527,19 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
         # 现在：行业中性标签 → (日,行业) 分组；市场中性标签 → 只按日分组。
         _ind_col = ("f_industry_code" if label_industry_neutral
                     else "__no_industry_group__")
+        # B7（2026-10-27）：板块感知分组只在行业中性标签下有意义——目标已按
+        # (date,industry) 去均值时才需要再把 board 拆开；否则 (date) 分组没有行业
+        # 组可加 board。
+        _board_neutral = bool(label_board_neutral and label_industry_neutral)
         y_train, _thr_tr, median_group_meta = binary_median_label(
             train_df, target_col, industry_col=_ind_col,
-            min_group_size=median_group_min_size)
+            min_group_size=median_group_min_size,
+            board_neutral=_board_neutral)
         y_valid_cont_for_feval = y_valid.copy()   # 连续版仅供早停/评估
         y_valid, _thr_va, _meta_va = binary_median_label(
             valid_df, target_col, industry_col=_ind_col,
-            min_group_size=median_group_min_size)
+            min_group_size=median_group_min_size,
+            board_neutral=_board_neutral)
         median_group_meta = {**median_group_meta,
                              "valid_fallback_share": _meta_va["fallback_share"]}
 
@@ -782,6 +792,11 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                        ic_valid if ic_valid is not None else float("nan"))
     metrics: dict = {"mae": mae, "n_features": len(cols),
                      "train_end_date": str(train_df["date"].max()),
+                     # 2026-10-27（审计 P0）：兼容门（stages/ml.model_compat）读的是
+                     # **DB metrics**，而该字段此前只写进 artifact → 新训练模型被判
+                     # "缺 feature_contract_version" → fail-closed → MlStage CycleFatal。
+                     # 现在训练即写入 metrics，不再依赖事后 stamp 脚本。
+                     "feature_contract_version": _contract_ver(),
                      "objective": ("lambdarank" if use_ranker
                                    else "binary" if fit_labels == "binary_median"
                                    else "regression"),
@@ -791,6 +806,12 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      # P0-2：诚实样本外（test 段只在训练后预测一次）
                      "ic_test": ic_test, "icir_test": icir_test,
                      "test_days": test_days,
+                     # 2026-10-27（t2 审计 B4/B5）：**ic_test 的语义是"选择模型
+                     # （早停树数）的 test 成绩"**，不是部署文件（refit 全窗/固定
+                     # 树数）的。新增显式别名 ic_test_selection 供质量门/报告引用；
+                     # 保留 ic_test 键以兼容 DB 历史记录与既有面板/脚本。
+                     "ic_test_selection": ic_test,
+                     "icir_test_selection": icir_test,
                      # 2026-10-23：逐日 IC 序列（多实验配对检验的唯一依据）。
                      # 只保留日期与 IC 两列，约 162 天 ≈ 3~5KB，可接受。
                      "ic_test_series": [[d, round(float(v), 6)]
@@ -805,7 +826,10 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
                      "label_col": label_col,
                      "label_h": label_h,
                      "label_industry_neutral": label_industry_neutral,
-                     # 二值化分组口径（P0-1 新增：date+industry, min_size 回退）
+                     # B7（2026-10-27）：板块感知中性化的显式口径标记（默认 false）
+                     "label_board_neutral": bool(label_board_neutral),
+                     # 二值化分组口径（P0-1 新增：date+industry, min_size 回退；
+                     # B7 后 board_neutral=true 时 keys 含 board）
                      "median_group": median_group_meta,
                      "n_seeds": n_seeds,
                      "engine": "blend" if xgb_model is not None else (
@@ -858,7 +882,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
             # 这样"模型能不能把它被要求排序的样本排对"在各标签模式下可比。
             from aiq.ml.labels import binary_median_label
             _b, _thr, _meta = binary_median_label(
-                valid_df, target_col, min_group_size=median_group_min_size)
+                valid_df, target_col, min_group_size=median_group_min_size,
+                board_neutral=bool(label_board_neutral and label_industry_neutral))
             _yv = np.asarray(_b, dtype=float)
             _lbl = (f"{fit_labels}→逐日截面中位数二值化"
                     f"（分组={'+'.join((_meta or {}).get('keys') or ['?'])}）")
@@ -1259,6 +1284,15 @@ def predict_ensemble(model_paths: list[str], features: pd.DataFrame,
     """
     if not model_paths:
         return pd.Series(dtype=float)
+    # 2026-10-27 审计 D10：rank-normalize 是**全局**的（跨全部行），只有"单决策日"
+    # 的输入才等于横截面排名。任何评估脚本把多日帧喂进来，秩会被跨日混池污染、
+    # 结果作废（历史上埋着的雷）。这里显式挡住，避免静默出错。
+    _dates = features["date"].unique() if "date" in features.columns else []
+    if len(_dates) > 1:
+        raise ValueError(
+            f"predict_ensemble 只接受单决策日特征（收到 {len(_dates)} 个日期，"
+            f"{_dates[0]}..{_dates[-1]}）：rank-normalize 会跨日混池，结果无效。"
+            "请按日期分组逐日调用。")
     if len(model_paths) == 1:
         return predict(model_paths[0], features)
     score_list = [predict(_p, features) for _p in model_paths]

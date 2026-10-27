@@ -49,6 +49,29 @@ def _label_min_group(cfg: dict) -> int:
     return int(ml.get("label_min_group", ml.get("median_group_min_size", 5)) or 5)
 
 
+def _feature_drop_list(cfg: dict, columns) -> list[str]:
+    """训练前要剔除的特征列（ml.drop_features + ml.drop_features_extra）。
+
+    2026-10-27（t2 审计 B8）：把"配置读取 + 列存在性过滤"抽成纯函数，便于
+    单测锁住 **profile 覆盖后仍然生效** 的行为：
+
+      - `ml.drop_features`：轨级配置**整体覆盖**基础值（profiles.main.ml 里
+        写了就以 profile 为准，不做合并）；
+      - `ml.drop_features_extra`：在轨配置之上再裁（独立键，profile 也可覆盖）。
+      - 只返回**真实存在于当前样本表**的列（避免配置里写了已下线列导致 KeyError）。
+
+    调用点：`_run_training_impl` 在 make_labels 之后、切分之前执行。
+    """
+    ml = (cfg or {}).get("ml", {}) or {}
+    # 注意：columns 可能是 pandas Index（真实调用传 labeled.columns）——
+    # 不能用 `columns or []` 判断真值（Index.__bool__ 会抛 ValueError）。
+    cols = set(columns) if columns is not None else set()
+    drop = [c for c in (ml.get("drop_features") or []) if c in cols]
+    extra = [c for c in (ml.get("drop_features_extra") or [])
+             if c in cols and c not in drop]
+    return drop + extra
+
+
 def _split_valid_test(dates, h: int, valid_frac: float = 0.45) -> tuple[set, set]:
     """把一段连续交易日切成 valid（早停/选树数）与 test（只报告）两段。
 
@@ -81,7 +104,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           engine: str = "lightgbm",
                           industry_map: dict[str, str] | None = None,
                           label_col: str = "y_buy",
-                          label_industry_neutral: bool | None = None) -> dict | None:
+                          label_industry_neutral: bool | None = None,
+                          label_board_neutral: bool = False) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
 
     不落盘模型文件（save_artifact=False）；结果供注册模型的 metrics 附加。
@@ -115,7 +139,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                               fit_labels=fit_labels,
                               n_seeds=1, engine=engine, industry_map=industry_map,
                               test_df=tst, label_col=label_col, label_h=h,
-                              label_industry_neutral=label_industry_neutral)
+                              label_industry_neutral=label_industry_neutral,
+                              label_board_neutral=label_board_neutral)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
         # P（2026-08-07）：逐折释放该折切片（~840k 行 ≈ 0.8GB）——cv 阶段
@@ -166,55 +191,70 @@ def _quality_gate(metrics: dict, cfg: dict) -> str | None:
     决定——主要由市场/行业 beta 驱动，而模型恰恰被训练成不看 beta。所以这个
     AUC 恒在 0.5 附近，**与模型好坏无关**，门等于在随机拒绝。
 
-    ## 现在的判据（三条，全部与训练目标同源）
+    ## 2026-10-27 修复（t2 审计 B4/B5/B9）：IC 口径 + 样本量下限 + 阈值
 
-    1. `min_ic`（默认 0.02，等于 `ic_retrain_threshold`）：用 `ic_test`
-       （诚实 held-out）优先，缺失时回退 `ic_valid`。**IC 才是真正的优化目标**，
-       这是主门。
+    ① **IC 优先看部署口径**：`ic_test_refit`（回灌/部署文件在 held-out test 上
+       的真实预测）→ `ic_test_selection`（选择模型口径，等价旧 `ic_test`）
+       → `ic_test`（旧键兼容）→ `ic_valid`（选择集，最后兜底）。
+       旧实现直接看 `ic_test`：那是**选择模型**（早停 19~50 棵）的成绩，而部署
+       的是固定 200 棵全窗模型，实测两者差 +0.027（部署更好）——用选择模型 IC
+       当门槛会误拒/误放。
+    ② 新增 `min_test_days`（默认 60）：IC 只用几天算出来同样不可信；天数按
+       **所用指标**对应的天数取（refit→ic_test_refit_days，其余→test_days /
+       valid_days）。
+    ③ `min_ic` 默认 0.02 → 0.05（0.02 比生产实测 IC 0.10~0.14 低一个量级）。
+
+    ## 原判据（三条，全部与训练目标同源）
+
+    1. `min_ic`：IC 才是真正的优化目标，这是主门。
     2. `min_auc`（默认 0.50）：用 `auc_fit`——模型真正拟合的那个二值标签
        （binary_median 的 0/1）算出的 AUC。同源，有区分度；`auc_y_buy` 只作
        诊断字段保留，不再参与判定。
     3. `min_best_iteration`（默认 1）：早停树数，只拦完全退化。
 
-    任一指标算不出来时**不拦**（无法判定，不能拿"缺数据"当拒绝理由）。
+    任一指标算不出来时**不拦**（无法判定）；但"所有质量指标全缺"→ fail-closed。
     """
     ml = (cfg or {}).get("ml", {}) or {}
     min_auc = float(ml.get("min_auc", 0.50))
-    min_ic = float(ml.get("min_ic", 0.02))
+    min_ic = float(ml.get("min_ic", 0.05))
+    min_test_days = int(ml.get("min_test_days", 60) or 0)
     min_best = int(ml.get("min_best_iteration", 1))
     reasons = []
 
-    # ① IC 门（主门，与 eval/早停同定义）
     def _usable(v):
         try:
             return v is not None and not math.isnan(float(v))
         except (TypeError, ValueError):
             return False
 
-    ic = metrics.get("ic_test")
-    ic_src = "ic_test"
-    if not _usable(ic):
-        ic = metrics.get("ic_valid")
-        ic_src = "ic_valid"
-    if not _usable(ic):
+    # ① IC 门（主门，与 eval/早停同定义）
+    # B4/B5（2026-10-27）：按"部署文件 → 选择模型 → 选择集"优先级取第一个可用 IC；
+    # 天数与所用指标配套（否则会出现"用 refit 的 IC 配选择模型的 test_days"）。
+    ic = ic_src = ic_days = None
+    for _key, _days_key in (("ic_test_refit", "ic_test_refit_days"),
+                            ("ic_test_selection", "test_days"),
+                            ("ic_test", "test_days"),
+                            ("ic_valid", "valid_days")):
+        if _usable(metrics.get(_key)):
+            ic, ic_src = metrics.get(_key), _key
+            ic_days = metrics.get(_days_key)
+            break
+    if ic is None:
         # 2026-10-26 复核 P1-8：**任何有效质量指标都没有** → 拒绝上线（fail-closed）。
-        # 旧实现是 fail-open（"无法判定就不拦"），于是一个指标全空的模型也能
-        # 通过质量门进入生产——审计指出的"空指标放行"正是这一条。
+        # 旧实现是 fail-open（"无法判定就不拦"）→ 空指标模型能进生产。
         # 但保留"IC 缺失、同源 AUC 可用"的旧路径（秩/回归目标可能不产出 IC），
         # 否则会误拒健康模型（历史上已踩过一次）。
         if not _usable(metrics.get("auc_fit")):
-            reasons.append("ic_test/ic_valid/auc_fit 均不可用"
-                           "（无任何有效质量指标，拒绝上线）")
+            reasons.append("ic_test_refit/ic_test_selection/ic_test/ic_valid/"
+                           "auc_fit 均不可用（无任何有效质量指标，拒绝上线）")
     elif float(ic) < min_ic:
         reasons.append(f"{ic_src}={float(ic):.4f} < min_ic={min_ic:.2f}")
-    # 样本量下限：IC 只用极少数几天算出来同样不可信。
-    # 默认 0 = 关闭（小样本/合成数据测试/短窗口实验不受影响）；
-    # 生产配置显式设 ml.min_test_days=30 才生效。
-    _min_days = int(ml.get("min_test_days", 0) or 0)
-    _tdays = metrics.get("test_days") if metrics.get("test_days") is not None \
-        else metrics.get("valid_days")
-    if _min_days > 0 and _usable(_tdays) and int(_tdays) < _min_days:
-        reasons.append(f"评估天数={int(_tdays)} < min_test_days={_min_days}")
+    # B9（2026-10-27）：默认 0 → 60。IC 只用极少数几天算出来同样不可信；
+    # 合成数据/短窗口单测可显式设 ml.min_test_days=0 关闭。
+    if min_test_days > 0 and ic is not None and _usable(ic_days):
+        if int(ic_days) < min_test_days:
+            reasons.append(f"{ic_src} 评估天数={int(ic_days)} "
+                           f"< min_test_days={min_test_days}")
 
     # ② 匹配标签 AUC（同源；auc_y_buy 不再参与判定）
     auc = metrics.get("auc_fit")
@@ -655,17 +695,14 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # 背景：f_industry_code 以 17% gain 排第一，学到的是"训练窗口行业贝塔的
     # 过去式"（不可外推，主线切换期系统性看反）。cat_cols/scaler_cols 均按
     # "列存在才生效"自适应，推理 predict 按模型 cols 容错——无需配套改动。
-    _drop = [c for c in (cfg.get("ml", {}).get("drop_features") or [])
-             if c in labeled.columns]
-    # 2026-10-23：额外裁剪（轨配置之外再裁）。与 drop_features 分开是因为
-    # **轨级配置会覆盖 ml.drop_features**（科创轨已配 cu_mom 两列），而这里要的是
-    # "在轨配置之上再裁几列"。作用于缓存之后 → 不改缓存指纹，可同缓存 A/B。
-    _extra_drop = [c for c in (cfg.get("ml", {}).get("drop_features_extra") or [])
-                   if c in labeled.columns and c not in _drop]
-    if _extra_drop:
-        _drop = _drop + _extra_drop
-        logger.info("drop_features_extra 生效，额外剔除 %d 列: %s",
-                    len(_extra_drop), ",".join(_extra_drop))
+    # 2026-10-27（t2 审计 B8）：读取逻辑抽到 _feature_drop_list（纯函数，可单测
+    # profile 覆盖）；这里只负责日志与真实删列。drop_features_extra 的语义：
+    # 在轨级 drop_features 之上再裁（作用于缓存之后 → 不改缓存指纹，可同缓存 A/B）。
+    _drop = _feature_drop_list(cfg, labeled.columns)
+    _extra_n = len([c for c in (cfg.get("ml", {}).get("drop_features_extra") or [])
+                    if c in labeled.columns])
+    if _extra_n:
+        logger.info("drop_features_extra 生效（%d 列，profile 覆盖后）", _extra_n)
     if _drop:
         labeled = labeled.drop(columns=_drop)
         logger.info("drop_features 生效，剔除 %d 列: %s", len(_drop), ",".join(_drop))
@@ -716,10 +753,19 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # task-13：TB 模式的中性化已在 `labels.triple_barrier_target` 内完成（同一个
     # `label_industry_neutral` 开关、同一套 (date, 行业) 去均值口径），此处**必须
     # 跳过**——否则会用 ret_fwd_excess 覆盖掉 TB 的目标（变成"TB 却没学 TB"）。
+    # B7（2026-10-27 t2 审计）：板块感知行业中性化开关（默认 false = 旧口径）。
+    # 全 A 股训练下同一 f_industry_code 组混着 20cm(star/gem) 与 10cm(main)；
+    # true 时分组键升级为 (date, board, industry)，board 由 symbol 前缀静态映射。
+    _board_neutral = bool((cfg.get("ml") or {}).get("label_board_neutral", False))
     if _label_mode == "forward" \
             and bool(cfg.get("ml", {}).get("label_industry_neutral", False)) \
             and "f_industry_code" in labeled.columns:
         _ind_grp = ["date", "f_industry_code"]
+        if _board_neutral and "symbol" in labeled.columns:
+            from aiq.ml.labels import board_values as _board_values
+            labeled["_board_grp"] = _board_values(labeled["symbol"].to_numpy())
+            _ind_grp = ["date", "_board_grp", "f_industry_code"]
+            logger.info("板块感知行业中性化：分组键 = %s", "+".join(_ind_grp))
         labeled["ret_fwd_ind_neutral"] = (
             labeled["ret_fwd_excess"]
             - labeled.groupby(_ind_grp)["ret_fwd_excess"].transform("mean"))
@@ -810,6 +856,11 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         _ind_neutral_now = bool(cfg.get("ml", {}).get("label_industry_neutral", False))
         _grp = (["date", "f_industry_code"]
                 if (_ind_neutral_now and "f_industry_code" in labeled.columns) else ["date"])
+        # B7（2026-10-27 t2 审计）：板块感知中性化时秩变换也要用同一分组键，
+        # 否则"行业中性标签 + 全市场秩"会把板块/行业尺度混回去（口径不一致）。
+        if (_board_neutral and _ind_neutral_now
+                and "_board_grp" in labeled.columns):
+            _grp = ["date", "_board_grp", "f_industry_code"]
         _src = pd.to_numeric(labeled[_target_col], errors="coerce")
         # 组内最小样本：**必须复用 ml.label_min_group**（主板 5 / 科创 3），
         # 不能硬编码。原因：科创轨按 (日期, 行业) 分组时行业内中位仅 **4 只**，
@@ -831,6 +882,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                            "检查 label_min_group 是否设得过高", _drop_share * 100, _min_grp)
         _target_col = "ret_rank_pct"
         del _src, _rank, _cnt
+    # B7：临时板块列用完即丢（lgb_model 的二值化会按 symbol 前缀自行推导 board，
+    # 不需要它进特征/样本表；避免 object 列在 500 万行样本表上白占内存）。
+    if "_board_grp" in labeled.columns:
+        labeled = labeled.drop(columns=["_board_grp"])
     # P（2026-08-09 参照 qlib instruments）：训练剔除 ST——实盘 universe
     # exclude_st=true，训练含 ST 造成训练-推理分布不匹配（ST 涨跌停 5%、
     # 不可交易）；instrument.is_st 为历史静态标记（近似）。
@@ -997,7 +1052,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         engine=str(cfg["ml"].get("engine", "auto")),
         industry_map=industry_map,
         label_col=_auc_label_col,
-        label_industry_neutral=_label_ind_neutral)
+        label_industry_neutral=_label_ind_neutral,
+        label_board_neutral=_board_neutral)
     if cv_report:
         logger.info("Walk-forward %d 折: IC=%.3f ICIR=%.2f AUC=%s",
                     cv_report["folds"], cv_report["ic_mean"],
@@ -1135,6 +1191,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         # P0-5：标签定义参数（写进 metrics，DB 层可追溯）
         "label_h": h,
         "label_industry_neutral": bool(_label_ind_neutral),
+        # B7（2026-10-27 t2 审计）：训练/推理共用同一口径标记；默认 false。
+        "label_board_neutral": bool(_board_neutral),
         "n_seeds": int(cfg["ml"].get("n_seeds", 1)),
         "sample_halflife_days": int(cfg["ml"].get("sample_decay_halflife_days", 0)),
         "calibrate": bool(cfg["ml"].get("calibrate_prob", False)),
@@ -1146,6 +1204,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     def _train_register(tr: pd.DataFrame, va: pd.DataFrame,
                         tst: pd.DataFrame | None, version: str,
                         regime: str | None) -> None:
+        # 2026-10-27（t2 审计 R13 附带）：显式初始化。这三个变量只在 refit 分支
+        # 内赋值，而 deploy_refit_all 分支在没有 best_iteration 时会读到未绑定
+        # 的名字（UnboundLocalError 只在 _deploy_all=True 时触发——启用即崩）。
+        _best_it = 0
+        _tree_src = "unavailable"
+        _use_test = False
         groups_tr = tr.sort_values(group_cols).groupby(group_cols).size().tolist()
         groups_va = va.sort_values(group_cols).groupby(group_cols).size().tolist()
         # 选择模型：早停/树数/校准只看 va；tst 只在训练后预测一次（P0-2）
@@ -1257,7 +1321,17 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "trained_on_test": bool(_use_test),
                                "deploy_has_independent_oos": (not _use_test)}
                 # 回灌文件在 held-out test 上的真实表现（一次性，不参与任何选择）
-                if tst is not None and not tst.empty:
+                # 2026-10-27（t2 审计 R12）：**train_on_all 时 test 已并入训练**，
+                # 此时对 tst 再算 ic_test_refit 是**样本内**成绩——绝不能写进
+                # ic_test_refit 并标 ic_test_is_for_deployed_file=True（历史上
+                # 这种"假 OOS"会让 A/B 直接把部署产物的过拟合当能力）。改为：
+                # 不计算，写显式字段说明，并把 flag 置 False。
+                if _use_test:
+                    art.metrics["ic_test_is_for_deployed_file"] = False
+                    art.metrics["ic_test_refit_skipped"] = (
+                        "train_on_all=True：test 段已并入回灌训练，无独立 OOS 可算")
+                    art.metrics["ic_test_insample"] = None
+                elif tst is not None and not tst.empty:
                     try:
                         _rc = _target_col if _target_col in tst.columns else None
                         if _rc:
@@ -1348,9 +1422,32 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                 _dp = dict(params)
                 _dp["n_estimators"] = _best_it
                 _dp["early_stopping_rounds"] = None
+                # 2026-10-27（t2 审计 R13）：deploy_refit_all 的 valid_df=va 已经在
+                # 训练集里（_all_df = tr + va + tst）。因此三件事必须处理：
+                #   ① 早停已关（固定树数）→ 无树数选择污染；
+                #   ② calibrate_prob=true 时 isotonic 会在 **训练内** 的 va 上拟合
+                #      （样本内校准 → 过拟合并随部署 artifact 保存）→ 强制关闭；
+                #   ③ 特征列集由 dropna_cols(_all_df) 决定，可能因 test 行加入而与
+                #      评估产物（tr+va）不同 → 训练后断言/记录（见下）。
+                _fit_kw_dep = {**_fit_kw, "calibrate": False}
+                if _fit_kw.get("calibrate"):
+                    logger.warning("deploy_refit_all：va 已在训练集内 → 部署产物"
+                                   "强制关闭 isotonic 校准（避免样本内校准）")
                 _art_dep = lgb_model.train(_all_df, va, _dp, version, model_dir,
                                            groups_train=_groups_all,
-                                           groups_valid=groups_va, **_fit_kw)
+                                           groups_valid=groups_va,
+                                           **_fit_kw_dep)
+                # R13②：列集一致性检查（评估产物 metrics 的 n_features 是它训练
+                # 时 dropna_cols 的列数；部署产物用含 test 的更大帧可能多/少列）。
+                _dep_nf = int((_art_dep.metrics or {}).get("n_features") or 0)
+                _eval_nf = int((art_sel.metrics or {}).get("n_features") or 0)
+                _cols_match = (_dep_nf == _eval_nf)
+                if not _cols_match:
+                    logger.error(
+                        "deploy_refit_all：部署产物特征列数 %d ≠ 评估产物 %d"
+                        "（dropna_cols 用了含 test 的更大训练帧）——注册指标与部署"
+                        "文件特征空间不一致，A/B 与质量门结论不可直接引用",
+                        _dep_nf, _eval_nf)
                 _art_dep.metrics = {
                     **(art_sel.metrics or {}),
                     "refit": True,
@@ -1361,6 +1458,13 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                     "metrics_source": "selection_model_terminal_holdout",
                     "metrics_note": ("指标来自评估产物（test 段完全不可见）；"
                                      "本产物训练**含** test 段，指标不可作 OOS 引用"),
+                    # R13②（2026-10-27 t2 审计）：部署产物列集 vs 评估产物列集
+                    # 必须一致——不一致说明"注册指标（来自评估产物）"与"部署文件
+                    # 实际输入"不是同一个特征空间，DB 的 n_features/ic 对部署文件
+                    # 不可直接引用。这里记录并 ERROR，不静默放过。
+                    "deployed_n_features": _dep_nf,
+                    "eval_n_features": _eval_nf,
+                    "deployed_columns_match_eval": bool(_cols_match),
                     "train_end_date": str(_all_df["date"].max()),
                 }
                 logger.info("模型 %s 部署产物：含 test 全量重训（树数=%d，train_end=%s）；"

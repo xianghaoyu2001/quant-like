@@ -253,7 +253,8 @@ def rebalance_due(store, now, every: int, profile: str | None = None) -> bool:
 
 def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
                             holdings: set[str], top_k: int = 5,
-                            max_drop: int = 0) -> list[dict]:
+                            max_drop: int = 0,
+                            bought_today: set[str] | None = None) -> list[dict]:
     """持仓替换（与回测引擎 TopkDropout 同构——2026-08-11 实盘补缺）。
 
     回测引擎（backtest.engine）：持仓不在 target(top5) 且分数低于新买最低分
@@ -318,6 +319,12 @@ def holdings_rebalance_sell(recs: list[dict], ml_scores: dict[str, float],
     for r in out:
         sym = str(r["symbol"]).zfill(6)
         if sym not in _hold or r["action"] == "sell":
+            continue
+        # 2026-10-27（审计 P1）：**当日买入的持仓不得在同日生成"替换卖出"**。
+        # A 股 T+1 使该卖出必然无法成交（生产实证 2026-10-27 09:35 买入 601952、
+        # 12:14 生成持仓替换卖出、paper_trade 无对应成交、收盘仍持仓），
+        # 只会污染推荐流并触发无效推送/告警。
+        if bought_today and sym in bought_today:
             continue
         if sym in target_syms:
             continue  # 持仓恰在目标集——保留

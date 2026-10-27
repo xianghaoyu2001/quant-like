@@ -71,6 +71,234 @@ def _prev_trade_date(d: str) -> str:
     return str(d)
 
 
+# ---------------------------------------------------------------------------
+# 轮转工具的纯函数（A3/A5，2026-10-27 t1 数据审计）
+# ---------------------------------------------------------------------------
+def _rotation_batches(symbols: list[str], parts: int) -> list[list[str]]:
+    """A5：把股票均分成 parts 批，且**跨板块交错**（按排序下标取模）。
+
+    旧实现 `supported[lo:hi]` 是排序后的**连续区块**——一次轮转只覆盖相邻代码段，
+    于是 000/300/688 等板块成块缺失、成块恢复。生产实证（2026-10-26 daily_bar）：
+    amount 覆盖率按板块分裂为 100% / 30% / 0%，导致 amount 系特征在实盘带板块偏置。
+    改为 round-robin：每个板块内部都均匀分到各批，任一天的各批在板块维度的分布
+    与全市场一致（稳定、确定性、无需随机哈希）。
+    """
+    parts = max(1, int(parts))
+    out: list[list[str]] = [[] for _ in range(parts)]
+    for i, sym in enumerate(sorted(str(s) for s in symbols)):
+        out[i % parts].append(sym)
+    return out
+
+
+def _rotation_window(today: str, last_qfq: str | None, first_raw: str | None,
+                     *, lookback_days: int = 12, qfq_backfill_days: int = 90,
+                     max_days: int = 400) -> tuple[str, int]:
+    """A3：按**该股票自己的复权状态**决定回补窗口（返回 (起始日, 自然日数)）。
+
+    问题（审计 P1-1）：旧实现固定回补最近 `lookback_days`（12）个自然日。
+    2026-08-07 东财断供后日更主体变成 `sina_raw`（不复权），轮转每天只改写
+    "最近 12 天"，于是 **08-10..10-11 的未复权行永久残留**（05 天一轮转后再也
+    覆盖不到），v1 与单源 qfq 的 v2 对照：2026 年 |日收益|>21% 274 行 vs 10 行。
+
+    新规则（逐股票，非固定窗口）：
+      * 既找到"最早未复权行"又找到"最后前复权行" → 从两者**较早者**开始
+        （把整段混装一次转干净）；
+      * 只有未复权行（从未轮转过） → 从最早未复权行开始；
+      * 只有前复权行（已收敛） → 至少回补 `qfq_backfill_days`（默认 90）天，
+        用于除权后 baostock 会重写整段前复权价的再调整；
+      * 两者都没有（新库/无数据） → `qfq_backfill_days` 天兜底。
+      窗口再与 `lookback_days`（至少 12 天的新鲜窗口）取更早者，并用
+      `max_days`（400 天）封顶，避免一次拖太久/打爆配额。
+    """
+    t = pd.Timestamp(str(today)[:10])
+    try:
+        lb = max(1, int(lookback_days))
+    except (TypeError, ValueError):
+        lb = 12
+    try:
+        qb = max(1, int(qfq_backfill_days))
+    except (TypeError, ValueError):
+        qb = 90
+    try:
+        cap = max(1, int(max_days))
+    except (TypeError, ValueError):
+        cap = 400
+
+    def _ts(v):
+        if not v:
+            return None
+        try:
+            return pd.Timestamp(str(v)[:10])
+        except (TypeError, ValueError):
+            return None
+
+    _lq, _fr = _ts(last_qfq), _ts(first_raw)
+    if _lq is not None and _fr is not None:
+        anchor = min(_lq, _fr)      # 混装：从最早未复权行开始，一次转干净
+    elif _fr is not None:
+        anchor = _fr                # 从未轮转过：从最早未复权行开始
+    elif _lq is not None:
+        # 已收敛（只有 qfq）：至少回补 qfq_backfill_days 天，覆盖除权后
+        # baostock 会整段重写前复权价的再调整窗口。
+        anchor = min(_lq, t - pd.Timedelta(days=qb))
+    else:
+        anchor = t - pd.Timedelta(days=qb)   # 无数据：配置兜底
+    # 近期再调整：至少覆盖最近 lb 天（旧行为下限，防除权后整段 qfq 价漂移）
+    start = min(anchor, t - pd.Timedelta(days=lb))
+    # 上限 max_days
+    start = max(start, t - pd.Timedelta(days=cap))
+    days = int((t - start).days)
+    return start.strftime("%Y-%m-%d"), days
+
+
+def _rotation_anchors(store: SqliteStore, data_version: str,
+                      symbols: list[str], start_floor: str,
+                      chunk: int = 800) -> dict[str, tuple[str | None, str | None]]:
+    """A3：批量查每只股票窗口内的 (last_qfq, first_raw)。
+
+    一条 SQL 覆盖整批（分批防 SQLite 变量上限 999）。返回
+    {symbol: (最后前复权日, 最早未复权日)}，缺失为 None。
+    """
+    from aiq.data.sqlite_store import ADJUSTED_SOURCES, RAW_SOURCES
+    if not symbols:
+        return {}
+    adj = ",".join(f"'{s}'" for s in sorted(ADJUSTED_SOURCES))
+    raw = ",".join(f"'{s}'" for s in sorted(RAW_SOURCES))
+    out: dict[str, tuple[str | None, str | None]] = {}
+    syms = [str(s) for s in symbols]
+    for i in range(0, len(syms), chunk):
+        cs = syms[i:i + chunk]
+        ph = ",".join("?" * len(cs))
+        sql = (
+            "SELECT symbol, "
+            f"MAX(CASE WHEN source IN ({adj}) THEN trade_date END) AS last_qfq, "
+            f"MIN(CASE WHEN source IN ({raw}) THEN trade_date END) AS first_raw "
+            "FROM daily_bar WHERE data_version=? AND trade_date>=? "
+            f"AND symbol IN ({ph}) GROUP BY symbol")
+        try:
+            rows = store.query(sql, [data_version, str(start_floor)[:10], *cs])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("轮转窗口锚点查询失败（退回固定窗口）: %s", e)
+            return {}
+        for r in rows:
+            out[str(r["symbol"])] = (
+                (str(r["last_qfq"])[:10] if r.get("last_qfq") else None),
+                (str(r["first_raw"])[:10] if r.get("first_raw") else None))
+    return out
+
+
+def backfill_valuation_baostock(store, data_version, date=None, symbols=None):
+    """用 baostock 补当日估值（**东财快照失败时的兜底通道**，2026-10-27）。
+
+    ## 为什么需要
+
+    `update_valuation_snapshot` 的唯一数据源是 `EmQuoteProvider().spot_snapshot()`
+    （东财）。东财在本机长期不通 → `daily_valuation` 自 10-23 起断供、10-26/10-27
+    整日 0 行 → `f_turnover`/`f_market_cap_log`（主 seed gain 21.83%）只能用旧值填充。
+    baostock 已恢复且**当日盘后就有数据**，作为兜底源完全够用。
+
+    ## 口径（关键，踩过坑）
+
+    * baostock 的 `turn` 是**百分数**（0.79 = 0.79%）。`daily_valuation.turnover_rate`
+      历史是**小数**（0.0079）。**必须 /100** —— 2026-10-27 就是因为混用这两种口径，
+      实盘 turnover 与训练差 100 倍，压低 8-9 月 IC 约 0.077。
+    * `market_cap` = `close × 流通股本`；股本取**最近一个 volume+turnover 齐全的
+      历史日**反推（`volume / (turn/100)`），比用当日低换手率反推稳。
+    * `pe/pb/ps` 用 baostock 值；baostock 用 0 表示"不适用" → 转 None。
+    * 亏损股 peTTM 为负是**有效信息**，保留。
+
+    网络访问全部走 `aiq.data.baostock_client._query_df`（单锁 + 登录预算 + 黑名单硬停）。
+    """
+    from aiq.common.timezone import now as tz_now
+    today = date or tz_now().strftime("%Y-%m-%d")
+    try:
+        from aiq.data import baostock_client as bc
+        from aiq.data.rate_guard import DataProviderBanned
+    except Exception as e:  # noqa: BLE001
+        logger.warning("baostock 兜底不可用（导入失败）: %s", e)
+        return 0
+
+    if symbols is None:
+        symbols = [str(r["symbol"]).zfill(6) for r in store.query(
+            "SELECT DISTINCT symbol FROM daily_bar WHERE data_version=? "
+            "AND trade_date=?", (data_version, today))]
+    symbols = [s for s in symbols if bc.supports_symbol(s)]
+    if not symbols:
+        logger.warning("baostock 估值兜底：%s 无标的（daily_bar 未就绪？）", today)
+        return 0
+
+    # 流通股本：取最近一个有 volume+turnover 的历史日反推
+    base = store.query_one(
+        "SELECT MAX(v.trade_date) d FROM daily_valuation v WHERE v.data_version=? "
+        "AND v.market_cap IS NOT NULL AND v.turnover_rate > 0 AND v.trade_date < ?",
+        (data_version, today))
+    base_day = (base or {}).get("d")
+    shares = {}
+    if base_day:
+        for r in store.query(
+                "SELECT b.symbol, b.volume, v.turnover_rate FROM daily_bar b "
+                "JOIN daily_valuation v ON v.symbol=b.symbol "
+                "AND v.trade_date=b.trade_date AND v.data_version=b.data_version "
+                "WHERE b.data_version=? AND b.trade_date=? AND b.volume>0 "
+                "AND v.turnover_rate>0", (data_version, base_day)):
+            try:
+                shares[str(r["symbol"])] = float(r["volume"]) / float(r["turnover_rate"])
+            except Exception:  # noqa: BLE001
+                pass
+    logger.info("baostock 估值兜底：股本基准日 %s，覆盖 %d 只", base_day, len(shares))
+
+    import baostock as bs
+    rows = []
+    n_err = 0
+    for i, sym in enumerate(symbols, 1):
+        try:
+            df = bc._query_df(bs.query_history_k_data_plus,
+                              code=bc._bs_code(sym),
+                              fields="date,close,peTTM,pbMRQ,psTTM,turn",
+                              start_date=today, end_date=today,
+                              frequency="d", adjustflag="3")
+        except DataProviderBanned as e:
+            logger.error("baostock 估值兜底被拉黑，立即停止：%s", e)
+            break
+        except Exception as e:  # noqa: BLE001
+            n_err += 1
+            if n_err <= 3:
+                logger.warning("baostock 估值 %s 失败: %s", sym, str(e)[:80])
+            continue
+        if df is None or df.empty:
+            continue
+        row = df.iloc[0]
+
+        def _f(x):
+            try:
+                v = float(x)
+                return v if v == v else None
+            except (TypeError, ValueError):
+                return None
+
+        close = _f(row.get("close"))
+        turn_pct = _f(row.get("turn"))
+        turn_dec = (turn_pct / 100.0) if turn_pct is not None else None
+        mc = (float(shares[sym]) * close) if (close and sym in shares) else None
+        pe, pb, ps_ = _f(row.get("peTTM")), _f(row.get("pbMRQ")), _f(row.get("psTTM"))
+        if pe == 0.0:
+            pe = None
+        if pb == 0.0:
+            pb = None
+        if ps_ == 0.0:
+            ps_ = None
+        rows.append({"symbol": sym, "trade_date": today,
+                     "pe_ttm": pe, "pb_mrq": pb, "ps_ttm": ps_,
+                     "turnover_rate": turn_dec, "market_cap": mc})
+        if i % 500 == 0:
+            logger.info("baostock 估值兜底进度 %d/%d", i, len(symbols))
+    if rows:
+        store.upsert_valuation(rows, data_version)
+        logger.info("baostock 估值兜底写入 %d 行（%s）", len(rows), today)
+    return len(rows)
+
+
+
 def update_valuation_snapshot(store: SqliteStore, data_version: str,
                               date: str | None = None,
                               snapshot: pd.DataFrame | None = None) -> int:
@@ -103,6 +331,14 @@ def update_valuation_snapshot(store: SqliteStore, data_version: str,
                      f"{tz_now().isoformat()}|{type(e).__name__}:{str(e)[:180]}"))
             except Exception:  # noqa: BLE001
                 pass
+            logger.warning("东财快照失败 → 尝试 baostock 兜底")
+            try:
+                _n = backfill_valuation_baostock(store, data_version, today)
+                if _n:
+                    logger.info("baostock 兜底成功：写入 %d 行估值", _n)
+                    return _n
+            except Exception as _be:  # noqa: BLE001
+                logger.error("baostock 兜底也失败: %s", str(_be)[:150])
             return 0
     if snapshot is None or snapshot.empty:
         logger.error("估值快照为空（当日 daily_valuation 不会写入）")
@@ -351,6 +587,7 @@ def _drop_polluted(df: pd.DataFrame) -> pd.DataFrame:
 
 def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
                           parts: int = 5, lookback_days: int = 12,
+                          qfq_backfill_days: int | None = None,
                           delay_s: float = 0.0, symbols: list[str] | None = None,
                           data_version: str | None = None,
                           source: str = "baostock_qfq") -> dict:
@@ -375,7 +612,19 @@ def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
     只能继续留 `sina_raw`。这些代码显式跳过并计数，不静默。北交所不在 `universe.boards`，
     属休眠数据。
 
-    返回统计 dict（part/symbols/rows/failed/skipped_unsupported）。
+    A3（2026-10-27 t1 数据审计 P1-1）：回补窗口**逐股票**决定，不再固定 12 天。
+    旧实现每天只改写"最近 12 个自然日"，而 08-07 东财断供后未复权行覆盖了
+    08-10..10-11 一长段——轮转一旦错过就**永远不会再覆盖**（v1 与单源 qfq 的
+    v2 对照：2026 年 |日收益|>21% 274 行 vs 10 行）。现在按每只股票
+    "最后一条前复权行 / 最早一条未复权行" 取较早者作为窗口起点（见
+    _rotation_window），把整段混装一次转干净；窗口用 data.qfq_backfill_days
+    （默认 90）兜底、400 天封顶。
+
+    A5（2026-10-27 t1 数据审计 P1-3）：批次**跨板块交错**（见 _rotation_batches）。
+    旧实现是排序后的连续区块 → 000/300/688 等整块板块同时缺 amount（生产实证
+    2026-10-26 amount 覆盖率按板块 0%/30%/100% 分裂），amount 系特征带板块偏置。
+
+    返回统计 dict（part/symbols/rows/failed/skipped_unsupported/window_min 等）。
     """
     from aiq.common.timezone import now as tz_now
     from aiq.data.baostock_client import fetch_daily as _bs_daily
@@ -399,12 +648,40 @@ def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
         idx = int(cur.get("v") or 0) % parts
     except (TypeError, ValueError):
         idx = 0
-    base, rem = divmod(len(supported), parts)
-    lo = idx * base + min(idx, rem)
-    hi = lo + base + (1 if idx < rem else 0)
-    batch = supported[lo:hi]
+    # A5：跨板块交错分批（旧实现 supported[lo:hi] 是连续区块 → 板块成块缺失）
+    batches = _rotation_batches(supported, parts)
+    idx = idx % len(batches)
+    batch = batches[idx]
     stats["part"], stats["symbols"] = idx, len(batch)
-    start = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    # A3：逐股票回补窗口。配置 data.qfq_backfill_days（默认 90）由 lead 写入 YAML；
+    # 这里做防御式读取（未配置/非法 → 90），不依赖 schema 是否已加。
+    if qfq_backfill_days is None:
+        try:
+            from aiq.config import load_config
+            _raw_days = ((load_config().get("data") or {})
+                         .get("qfq_backfill_days", 90))
+            qfq_backfill_days = int(_raw_days)
+        except Exception:  # noqa: BLE001
+            qfq_backfill_days = 90
+    try:
+        qfq_backfill_days = max(1, int(qfq_backfill_days))
+    except (TypeError, ValueError):
+        qfq_backfill_days = 90
+    _MAX_WINDOW_DAYS = 400
+    _floor = (pd.Timestamp(today)
+              - pd.Timedelta(days=_MAX_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    _anchors = _rotation_anchors(store, dv, batch, _floor)
+    _windows: dict[str, tuple[str, int]] = {}
+    for _s in batch:
+        _lq, _fr = _anchors.get(str(_s), (None, None))
+        _windows[str(_s)] = _rotation_window(
+            today, _lq, _fr, lookback_days=lookback_days,
+            qfq_backfill_days=int(qfq_backfill_days), max_days=_MAX_WINDOW_DAYS)
+    _starts = [w[0] for w in _windows.values()] or [str(today)[:10]]
+    _ends = [str(today)[:10]]
+    start = min(_starts)                     # 最早窗口（写缓存失效起点用）
+    stats.update({"window_min": min(_starts), "window_max": max(_starts),
+                  "qfq_backfill_days": int(qfq_backfill_days)})
     try:
         st_symbols = {str(r["symbol"]) for r in store.query(
             "SELECT symbol FROM instrument WHERE is_st=1")}
@@ -413,7 +690,8 @@ def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
 
     for i, sym in enumerate(batch):
         try:
-            df = _bs_daily(sym, start, today)
+            _win_start = _windows.get(str(sym), (start, 0))[0]
+            df = _bs_daily(sym, _win_start, today)
             if df is None or df.empty:
                 stats["failed"] += 1
                 continue
@@ -452,9 +730,12 @@ def rotate_daily_bars_qfq(store: SqliteStore, today: str, *,
         "INSERT OR REPLACE INTO app_state(k, v) "
         "VALUES('bars_rotate_window_start', ?)", (str(start)[:10],))
     logger.info("日线前复权轮转完成：第 %d/%d 批 %d 只（跳过北交所 %d 只），写入 %d 行，"
-                "失败 %d 只（窗口 %s~%s，source=%s）",
+                "失败 %d 只（窗口 %s~%s，source=%s；逐股票窗口 %s~%s，"
+                "qfq_backfill_days=%d）",
                 idx + 1, parts, len(batch), stats["skipped_unsupported"],
-                stats["rows"], stats["failed"], start, today, source)
+                stats["rows"], stats["failed"], start, today, source,
+                stats.get("window_min"), stats.get("window_max"),
+                int(qfq_backfill_days))
     return stats
 
 
@@ -686,11 +967,11 @@ def rotate_fund_flow_sina(store: SqliteStore, today: str, *, parts: int = 5,
         idx = int(cur.get("v") or 0) % parts
     except (TypeError, ValueError):
         idx = 0
-    # 均分（余数分给前 rem 批）—— 不能用 n//parts+1：那样最后几批会空转。
-    base, rem = divmod(len(symbols), parts)
-    lo = idx * base + min(idx, rem)
-    hi = lo + base + (1 if idx < rem else 0)
-    batch = symbols[lo:hi]
+    # A5（2026-10-27 t1 数据审计 P1-3）：跨板块交错分批——旧实现是排序后的
+    # 连续区块，整块板块在同一天缺失/修正，口径收敛在板块维度不同步。
+    batches = _rotation_batches(symbols, parts)
+    idx = idx % len(batches)
+    batch = batches[idx]
     stats["part"], stats["symbols"] = idx, len(batch)
     start = (pd.Timestamp(today) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 

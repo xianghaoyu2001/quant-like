@@ -10,6 +10,7 @@ regime 检测 → 动量加成 → combine → 24h 冷却 → 弱市超跌过滤
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,58 @@ from aiq.signals.aggregator import combine
 from aiq.signals.regime import detect_regime, regime_params, save_regime
 
 logger = logging.getLogger(__name__)
+
+# C11（2026-10-27 审计）：信号层**死配置**清单——否决制重构后这些键不再被任何
+# 决策代码消费（见 aggregator.combine 的"死参数清理"）。load_config() 会用
+# pydantic 默认值把键填满，无法从 cfg 区分"用户显式写了"还是默认值，因此这里
+# 直接读原始 config.yaml（含 profiles.<track>.signals）逐个告警，避免"改了
+# buy_threshold/sell_threshold 却毫无效果"的误判。**不删键**（向后兼容）。
+_DEPRECATED_SIGNAL_KEYS = (
+    "buy_threshold", "sell_threshold", "sell_ml_threshold", "sell_ml_raw_threshold",
+    "raw_threshold_quantile", "dynamic_threshold", "buy_top_quantile",
+    "sell_bottom_quantile", "rl_mode", "news_clamp",
+)
+_deprecation_checked = False
+
+
+def warn_deprecated_signal_keys(config_path=None) -> list[str]:
+    """扫描原始 YAML 的 signals 段，对**显式出现**的死键逐个 WARNING（每进程一次）。
+
+    config_path: 测试/诊断可指定其它 yaml；None 用 aiq.config.CONFIG_PATH。
+    返回命中列表（形如 "signals.buy_threshold"），便于单测断言。
+    """
+    global _deprecation_checked
+    if _deprecation_checked and config_path is None:
+        return []
+    hits: list[str] = []
+    try:
+        import yaml
+
+        from aiq.config import CONFIG_PATH
+        path = Path(config_path) if config_path is not None else Path(CONFIG_PATH)
+        if not path.is_file():
+            return hits
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        sections: list[tuple[str, dict]] = [
+            ("signals", raw.get("signals") or {})]
+        for name, spec in (raw.get("profiles") or {}).items():
+            if isinstance(spec, dict):
+                sections.append((f"profiles.{name}.signals",
+                                 spec.get("signals") or {}))
+        for where, sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            for key in _DEPRECATED_SIGNAL_KEYS:
+                if key in sec:
+                    hits.append(f"{where}.{key}")
+                    logger.warning(
+                        "配置：%s.%s 是**已废弃的死配置**（否决制后没有任何消费点，"
+                        "改它不会影响买卖）——见 audit C11；如确认无用请从 yaml 删除",
+                        where, key)
+        _deprecation_checked = True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("死配置检查失败（跳过）: %s", e)
+    return hits
 
 
 def _board(sym: str) -> str:
@@ -276,6 +329,11 @@ def build_decision_chain(cfg: dict,
         sleeve 的资金上限表达。参数与逻辑保留供兼容/回滚。
     """
     sig = cfg.get("signals", {})
+    # C11（2026-10-27 审计）：死配置显式告警（每进程一次；不影响决策）
+    try:
+        warn_deprecated_signal_keys()
+    except Exception:  # noqa: BLE001
+        pass
     # P（2026-08-13 清理）：buy_threshold/sell_threshold 在否决制下从未被消费——
     # combine 已删除这两个死参数；此处不再读取，避免误导"改阈值能影响买卖"。
     if board_map is None:

@@ -112,6 +112,25 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
         rebalance_threshold（占总资产比例）才调仓。
     """
     _bt = cfg.get("backtest", cfg)  # P（审查修复）：兼容完整 cfg 或 backtest 段
+    # =====================================================================
+    # D16（t3 审计 §0-15 / §5.6，2026-10-27）：**backtest.fill_on 配置从未被消费**。
+    # config_schema.BacktestConfig 早已声明 fill_on ∈ {next_open, same_close}，但引擎
+    # 恒按 "T 收盘信号 → T+1 开盘成交" 撮合（执行日映射 i+1、成交价取 open），
+    # 该键是死配置——用户设置 same_close 后回测结果**完全不变**，实验被静默抹平。
+    # 现接线：
+    #   next_open（默认）→ 保持旧行为逐字节不变；T 收盘信号，T+1 开盘成交。
+    #   same_close       → 信号当日**收盘价**成交（研究/敏感度口径：假设能在收盘
+    #                      那一刻按收盘价成交；实盘需盘中预判，仅用于一致性对照）。
+    # 未知值告警并回退 next_open（口径不得静默改变）。
+    # =====================================================================
+    _bt_d = _bt if isinstance(_bt, dict) else {}
+    _fill_on = str(_bt_d.get("fill_on", "next_open") or "next_open").strip().lower()
+    if _fill_on not in ("next_open", "same_close"):
+        logger.warning("未知 backtest.fill_on=%r（回退 next_open）", _fill_on)
+        _fill_on = "next_open"
+    logger.info("回测成交时序：fill_on=%s（%s）", _fill_on,
+                "T 收盘信号 → T+1 开盘成交"
+                if _fill_on == "next_open" else "信号当日收盘成交（研究口径）")
     broker = BrokerAccount(BrokerConfig(**{k: _bt[k] for k in
                                            ("initial_capital", "commission_rate", "min_commission",
                                             "stamp_tax_rate", "transfer_fee_rate", "slippage")}))
@@ -140,6 +159,29 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                        limit_down=float(b["limit_down"]) if pd.notna(b.get("limit_down")) else None,
                        suspended=bool(b.get("suspended", False)))
 
+    def _fill_bar(symbol: str, date: str) -> BarInfo:
+        """D16：信号腿的成交 bar——next_open 取开盘价，same_close 取收盘价。
+
+        为什么单独抽一个而不改 _bar()：_bar() 还服务两处**必须**按 T+1 开盘处理的
+        路径——①上一交易日收盘触发的风控卖出（pending_sells，T+1 开盘成交）；
+        ②收盘风控扫描的停牌判定。若把 _bar() 直接切到收盘价，风控卖出时序会被
+        一起改掉（引入当日成交前视）。因此只把**信号驱动的买卖腿**换成 _fill_bar。
+
+        已知近似：same_close 下涨跌停判定沿用"成交价（收盘价）是否贴板"——收盘价
+        贴涨停视为买不进（保守），贴跌停视为卖不出。日线无法还原盘中能否成交。
+        """
+        b = bar_frames.get(symbol, {}).get(date)
+        if not b:
+            return BarInfo(open=np.nan, suspended=True)
+        _px = b.get("close") if _fill_on == "same_close" else b.get("open")
+        if _px is None or pd.isna(_px):
+            # 缺字段兜底：同日另一价格字段（旧数据只有 close/open 之一时仍可撮合）
+            _px = b.get("open") if _fill_on == "same_close" else b.get("close")
+        return BarInfo(open=float(_px),
+                       limit_up=float(b["limit_up"]) if pd.notna(b.get("limit_up")) else None,
+                       limit_down=float(b["limit_down"]) if pd.notna(b.get("limit_down")) else None,
+                       suspended=bool(b.get("suspended", False)))
+
     equity_curve: list[float] = []
     dates_out: list[str] = []
     all_trades: list[dict] = []
@@ -157,6 +199,10 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
     peaks: dict[str, float] = {}
     buy_dates: dict[str, str] = {}
     days_held: dict[str, int] = {}
+    # D19（t3 审计 §0-15 / §4.4）：**最后已知收盘价**。每日收盘把当日有效 close
+    # 并入；停牌/缺 bar 的持仓按它估值，而不是退回 avg_cost（旧行为把停牌期浮亏
+    # 冻结在成本价，净值曲线失真，且"开盘决策的仓位基数"跟着失真）。
+    last_close: dict[str, float] = {}
     pending_sells: dict[str, str] = {}  # P（审查修复）：风控触发→次日开盘成交
     pending_next_sells: dict[str, str] = {}  # 当日收盘新触发，下一交易日开盘由循环开头处理
 
@@ -247,8 +293,18 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                 _rebal, _rebal_src, _max_drop, _max_drop_src)
     _sig_days = [d for d in trade_dates[:-1] if d in signals]
     _sig_pos = {d: k for k, d in enumerate(_sig_days)}
-    signal_of_exec = {i + 1: d for i, d in enumerate(trade_dates[:-1])
-                      if d in signals and _sig_pos[d] % _rebal == 0}
+    # D16：执行日映射随成交时序切换——
+    #   next_open：信号日 d 在**下一交易日**（i+1）开盘成交（旧行为）；
+    #   same_close：就在信号日 d **当日**（i）收盘成交。
+    # 两种口径用**同一批信号日**（trade_dates[:-1] + 每 _rebal 个），保证只有
+    # "成交价/成交日"一个变量不同，A/B 可归因。末日信号两种口径都不成交：
+    # next_open 没有下一交易日；same_close 刻意保留同一节拍（换仓日期集合一致）。
+    if _fill_on == "same_close":
+        signal_of_exec = {i: d for i, d in enumerate(trade_dates[:-1])
+                          if d in signals and _sig_pos[d] % _rebal == 0}
+    else:
+        signal_of_exec = {i + 1: d for i, d in enumerate(trade_dates[:-1])
+                          if d in signals and _sig_pos[d] % _rebal == 0}
     for i, date in enumerate(trade_dates):
         T = signal_of_exec.get(i)  # 当日要执行的信号日（None=纯估值日）
         # P（2026-08-15 时序修复）：上一交易日收盘触发的风控卖出在今日开盘成交。
@@ -330,7 +386,13 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                     and s not in _sell_recs]
             _new.sort(key=lambda s: _score_of.get(s, 0.0), reverse=True)
             # 换手上限：每期最多新开 max_drop 只（qlib method_buy=top）
-            if _max_drop > 0:
+            # 2026-10-27（审计 P0）：实盘 signals.max_drop 只约束"替换卖出"
+            # （risk_rules.holdings_rebalance_sell），买入名额由 slots 决定；
+            # 引擎此前把它也用在**新开仓**上 → 每个调仓日（默认 20 交易日）
+            # 最多开 2 只新仓，空仓→5 只需约 60 个交易日，期间现金闲置。
+            # 现在由 backtest.cap_new_opens 控制（默认 True 保留历史口径；
+            # 做仓位/集中度 A/B 与 live-parity 时必须设 False）。
+            if _max_drop > 0 and bool(_bt.get("cap_new_opens", True)):
                 _new = _new[:_max_drop]
             _sell_set: set[str] = {s for s in _sell_recs if s in broker.positions}
             _hold_as_is: set[str] = set()
@@ -382,13 +444,16 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             # 且"当日先卖后买"的现金约束被高估。
             _basis_date = trade_dates[i - 1] if i > 0 else None
             if _basis_date is not None:
-                closes = _closes_by_date(broker.positions, bars_lookup, _basis_date)
-                total = broker.total_asset(closes)
+                # D19：仓位基数同样用**最后已知收盘价**估值（last_close 截至 T-1）。
+                # 旧实现只取 T-1 当日 close，停牌/缺 bar 的持仓退回 avg_cost →
+                # 开盘决策的仓位基数被低估/高估（停牌股浮亏被抹平）。
+                total = broker.total_asset(last_close)
             else:
                 total = broker.cash  # 首个交易日无 T-1 → 以现金为基期（空仓）
             threshold_v = rebalance_threshold * total
             for sym in _sell_candidates:
-                bar = _bar(sym, exec_date)
+                # D16：信号驱动卖出用成交 bar（same_close 下为当日收盘价）
+                bar = _fill_bar(sym, exec_date)
                 if bar.suspended or np.isnan(bar.open):
                     continue
                 # P（2026-08-09 参照 qlib exchange）：一字跌停卖不出（open=跌停价）
@@ -407,7 +472,8 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             for sym, w in target.items():
                 if sym in _hold_as_is:
                     continue
-                bar = _bar(sym, exec_date)
+                # D16：信号驱动买入用成交 bar（same_close 下为当日收盘价）
+                bar = _fill_bar(sym, exec_date)
                 if bar.suspended or np.isnan(bar.open):
                     continue
                 price = bar.open
@@ -446,8 +512,16 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                 if t:
                     all_trades.append(t.__dict__)
                 # T+1 结算统一移到每日收盘估值与风控扫描之后
+        # D20（t3 审计 §0-12 / §4.3）：**买入当日 days_held 必须为 0**。
+        # 实盘 risk_rules.compute_hold_days = count_trade_days-1（买入当日 0、
+        # 第 20 个交易日 20）；旧引擎在买入当日先写 0、收盘前又无条件 +1 →
+        # 买入当日=1，时间止损（time_stop_days=20）**比实盘早 1 个交易日**触发，
+        # "20 日持有期"口径整体偏移。现：当日买入的重置为 0（不再 +1），其余 +1。
         for _sym in list(broker.positions.keys()):
-            days_held[_sym] = days_held.get(_sym, 0) + 1
+            if buy_dates.get(_sym) == date:
+                days_held[_sym] = 0
+            else:
+                days_held[_sym] = days_held.get(_sym, 0) + 1
         for _sym in list(peaks.keys()):
             if _sym not in broker.positions:
                 peaks.pop(_sym, None)
@@ -455,7 +529,10 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
                 days_held.pop(_sym, None)
         # 每日收盘估值（含非执行日——空仓也标记，0 信号路径可对照）
         closes = _closes_by_date(broker.positions, bars_lookup, date)
-        equity_curve.append(broker.total_asset(closes))
+        # D19：把当日有效收盘并入"最后已知收盘价"，停牌/缺 bar 的持仓按最近一次
+        # 有效收盘估值（旧实现退回 avg_cost → 长期停牌期间净值冻结在成本）。
+        last_close.update(closes)
+        equity_curve.append(broker.total_asset(last_close))
         dates_out.append(date)
         # ---- P（2026-08-09 风控钩子）：每日独立风控扫描（低频再平衡 + 每日止损）----
         if rr_enabled and broker.positions:

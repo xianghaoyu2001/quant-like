@@ -29,7 +29,15 @@ def execute_recommendations(account: PaperAccount, recommendations: list[dict],
                  if pd.notna(r.get("price"))}
     executed: list[dict] = []
     default_value = account.broker.cfg.initial_capital * 0.05  # 无目标数量时默认 5% 仓位
-    for rec in recommendations:
+    # 2026-10-27（审计 P1）：成交顺序改为 **先卖后买**。
+    # 旧实现按调用方列表顺序撮合（buys 在前，AggregateStage 按 final_score 降序），
+    # 满仓换仓时新买入先抢剩余现金（往往只剩 ~5%）→ broker.buy 按现金缩量 →
+    # 新仓只建成一小部分；随后卖出释放现金，但**本周期不会二次买入** →
+    # 组合长期偏空（生产实测 main 轨平均资金利用率仅 21.3%）。
+    # A 股卖出所得当日可用于买入，因此"先卖后买"才与券商会话一致。
+    _ordered = ([r for r in recommendations if r.get("action") == "sell"]
+                + [r for r in recommendations if r.get("action") != "sell"])
+    for rec in _ordered:
         sym = str(rec["symbol"]).zfill(6)
         price = price_map.get(sym)
         if not price:

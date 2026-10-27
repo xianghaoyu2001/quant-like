@@ -17,6 +17,107 @@ from aiq.pipeline.backtest import _load_bars
 
 log = logging.getLogger(__name__)
 
+# C8（2026-10-27 审计）：回测/回放的实盘股票池口径常量——必须与
+# aiq/data/universe.py::build_universe 保持一致（那才是实盘真正用的过滤器）。
+_LIVE_UNIVERSE_PRICE_MIN = 5.0
+_LIVE_UNIVERSE_PRICE_MAX = 500.0
+_LIVE_UNIVERSE_MKTCAP_MIN = 2e9
+
+
+def _resolve_benchmark(cfg: dict, store) -> str:
+    """A7（2026-10-27 审计）：回测基准必须是**指数**，不能是撞码个股。
+
+    历史事故：`backtest.benchmark=000688` 实为国城矿业个股，超额收益一直拿
+    个股价格曲线算。本函数统一走 fix-data 新建的 `aiq/data/index_guard.py`
+    （`resolve_benchmark(store, wanted, fallback="000300") -> (sym, reason)`）；
+    模块尚不存在时**回退配置值并告警**（保证旧环境可运行），解析结果写回 cfg，
+    使同一 cfg 的调用方（回测/回放的 benchmark 曲线取数）拿到同一基准。
+    """
+    wanted = str((cfg.get("backtest") or {}).get("benchmark") or "000300")
+    try:
+        from aiq.data.index_guard import resolve_benchmark  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        log.warning("index_guard 不可用（基准校验跳过，沿用 %s）: %s", wanted, exc)
+        return wanted
+    try:
+        sym, reason = resolve_benchmark(store, wanted, fallback="000300")
+        sym = str(sym or wanted)
+        if sym != wanted:
+            log.warning("基准校验：%s 不是指数 → 改用 %s（%s）", wanted, sym, reason)
+            cfg.setdefault("backtest", {})["benchmark"] = sym
+        elif reason:
+            log.info("基准校验通过：%s（%s）", sym, reason)
+        return sym
+    except Exception as exc:  # noqa: BLE001
+        log.warning("基准解析失败（沿用 %s）: %s", wanted, exc)
+        return wanted
+
+
+def _live_universe_mask(features, bars_by_symbol,
+                        instrument_df=None, valuation_df=None):
+    """C8（2026-10-27 审计）：回测/回放股票池与实盘同源过滤（返回 bool Series）。
+
+    实盘 `build_universe` 过滤：ST/退、5<=price<=500、market_cap>=2e9、无报价。
+    回测此前只用 `instrument.status='active'` → 会交易实盘根本不买的标的。实测
+    窗口（2025-11-21~2026-10-26 主板 3192 只 / 709,996 行）：ST/退 4.6% 行、
+    close<5 16.7% 行、market_cap<2e9 4.5% 行；ST 组 20 日前向截面超额 −2.11%
+    （非 ST +0.10%）——不修则回测→实盘不可迁移。
+
+    口径近似（已注明，避免误当精确复刻）：
+      - ST 用 instrument **当前名称**近似（历史 ST 状态未入库）；
+      - price 用当日**收盘价**近似实盘快照价；
+      - market_cap 来自 daily_valuation；缺失视为通过（实盘快照缺市值列时也跳过该过滤）。
+    """
+    import pandas as _pd
+
+    if features is None or len(features) == 0:
+        return _pd.Series([], dtype=bool)
+    _f = _pd.DataFrame({
+        "symbol": features["symbol"].astype(str).str.zfill(6).to_numpy(),
+        "trade_date": _pd.to_datetime(features["date"]).dt.strftime("%Y-%m-%d").to_numpy(),
+    })
+    # ① ST/退（当前名称近似）
+    _bad: set[str] = set()
+    if instrument_df is not None and len(instrument_df):
+        _i = instrument_df.copy()
+        _i["symbol"] = _i["symbol"].astype(str).str.zfill(6)
+        _bad = set(_i.loc[_i["name"].fillna("").astype(str)
+                          .str.contains("ST|退", na=False), "symbol"])
+    # ② 当日收盘价（与实盘"无报价/价格区间"同源）
+    _parts = []
+    for _s, _b in (bars_by_symbol or {}).items():
+        if _b is None or len(_b) == 0 or str(_s) in ("000300",):
+            continue
+        _d = _b[["trade_date", "close"]].copy()
+        _d["symbol"] = str(_s).zfill(6)
+        _parts.append(_d)
+    if _parts:
+        _px = _pd.concat(_parts, ignore_index=True)
+        _px["trade_date"] = _pd.to_datetime(_px["trade_date"]).dt.strftime("%Y-%m-%d")
+        _px["close"] = _pd.to_numeric(_px["close"], errors="coerce")
+        # 防御：同一 (symbol, date) 只保留一行（脏数据/重复 bar 不应把 features 放大）
+        _px = _px.drop_duplicates(subset=["symbol", "trade_date"], keep="last")
+        _f = _f.merge(_px, on=["symbol", "trade_date"], how="left")
+    else:
+        _f["close"] = float("nan")
+    # ③ 流通市值
+    if valuation_df is not None and len(valuation_df):
+        _v = valuation_df.copy()
+        _v["symbol"] = _v["symbol"].astype(str).str.zfill(6)
+        _v["trade_date"] = _v["trade_date"].astype(str).str.slice(0, 10)
+        _f = _f.merge(_v[["symbol", "trade_date", "market_cap"]],
+                      on=["symbol", "trade_date"], how="left")
+    else:
+        _f["market_cap"] = float("nan")
+    _close = _pd.to_numeric(_f["close"], errors="coerce")
+    _cap = _pd.to_numeric(_f["market_cap"], errors="coerce")
+    _ok = ((~_f["symbol"].isin(_bad))
+           & _close.notna()
+           & (_close >= _LIVE_UNIVERSE_PRICE_MIN)
+           & (_close <= _LIVE_UNIVERSE_PRICE_MAX)
+           & (_cap.isna() | (_cap >= _LIVE_UNIVERSE_MKTCAP_MIN)))
+    return _pd.Series(_ok.to_numpy(), index=features.index)
+
 
 def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
                     tag: str, prog=None, include_benchmark: bool = True,
@@ -27,8 +128,15 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     白名单——指数不在 instrument 表，不注入则 f_rel_ret_5/20/60 列缺失，
     训练带指数列的模型在预测时 KeyError（audit HIGH bug，原 replay 路径残留）。
 
+    A7（2026-10-27 审计）：基准取数统一走 `_resolve_benchmark` → index_guard，
+    防止 `benchmark` 配成撞码个股（000688）把超额收益算成个股曲线。
+
+    C8（2026-10-27 审计）：`backtest.live_universe_parity=true` 时特征表按实盘
+    股票池口径过滤（ST/退、5<=price<=500、market_cap>=2e9、无报价）；默认 False
+    保持历史回测口径可比。
+
     返回 dict: bars_by_symbol / fund_by_symbol / index_bars / features /
-    sentiment_by_date / market_state。
+    sentiment_by_date / market_state / benchmark。
     """
     warmup_start = (pd.Timestamp(start) - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
     symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
@@ -39,8 +147,10 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
         symbols = [x for x in symbols if str(x)[:3] in _pref]
         if not symbols:
             raise RuntimeError(f"板块过滤后无标的（boards={list(boards)}）")
+    bench: str | None = None
     if include_benchmark:
-        bench = str(cfg.get("backtest", {}).get("benchmark", "000300"))
+        # A7：基准必须是真指数（index_guard 校验；模块缺失时回退配置值并告警）
+        bench = _resolve_benchmark(cfg, store)
         # 000300 固定加入：回测基准与 regime 分段依赖（原基准 000688 是撞码个股）
         symbols = list(dict.fromkeys([*symbols, bench, "000300"]))
     bars_by_symbol = _load_bars(store, symbols, dv, warmup_start, end, min_bars=65)
@@ -129,9 +239,32 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")
     features = features[features["date"].astype(str) >= start]
+    # ---- C8（2026-10-27 审计）：实盘股票池同源过滤（默认关闭=旧口径） ----
+    if bool((cfg.get("backtest") or {}).get("live_universe_parity", False)):
+        try:
+            _fmin = str(features["date"].min())[:10] if len(features) else start
+            _inst = pd.DataFrame(store.query("SELECT symbol, name FROM instrument"))
+            _vals = pd.DataFrame(store.query(
+                "SELECT symbol, trade_date, market_cap FROM daily_valuation "
+                "WHERE data_version=? AND trade_date>=? AND trade_date<=?",
+                (dv, _fmin, end)))
+            _mask = _live_universe_mask(features, bars_by_symbol, _inst, _vals)
+            _n0 = len(features)
+            features = features[_mask.to_numpy()].copy()
+            log.info("C8 实盘池同源过滤：%d → %d 行（剔除 %.1f%%：ST/退、"
+                     "价格<%.0f 或>%.0f、市值<%.1f 亿、无报价）",
+                     _n0, len(features), 100.0 * (1 - len(features) / max(1, _n0)),
+                     _LIVE_UNIVERSE_PRICE_MIN, _LIVE_UNIVERSE_PRICE_MAX,
+                     _LIVE_UNIVERSE_MKTCAP_MIN / 1e8)
+            if len(features) == 0:
+                raise RuntimeError("C8 实盘池过滤后特征表为空（检查数据/口径）")
+        except Exception as _e_c8:  # noqa: BLE001
+            log.warning("C8 实盘池过滤失败（保留原口径继续）: %s", _e_c8)
     if prog:
         prog("特征", 30, f"特征表 {len(features)} 行（预热段已剔除）")
     return {"bars_by_symbol": bars_by_symbol, "fund_by_symbol": fund_by_symbol,
             "index_bars": index_bars, "features": features,
             "sentiment_by_date": sentiment_by_date, "market_state": market_state,
-              "valuation_by_symbol": valuation_by_symbol}
+              "valuation_by_symbol": valuation_by_symbol,
+              # A7：实际生效的基准代码（可能被 index_guard 从撞码个股纠正）
+              "benchmark": bench}

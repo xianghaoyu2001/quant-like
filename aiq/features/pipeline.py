@@ -41,6 +41,20 @@ _INDUSTRY_NEUTRAL_COLS = ["f_pe", "f_pb", "f_roe", "f_net_profit_yoy",
 FEATURE_CONTRACT_VERSION = "2026-10-26"
 
 
+# ---------------------------------------------------------------------------
+# 关键输入列名单（A2，2026-10-27 t1 数据审计 P0-2：实盘"整列 NaN→训练均值填充"）
+# ---------------------------------------------------------------------------
+# 这 4 列在役模型里 gain 高、且都真实发生过"当日整列为空"的静默失效：
+#   f_turnover / f_market_cap_log：依赖 daily_valuation 当日行（2026-10-27 生产
+#     仅 12/5,524 行 → 覆盖率 4.8%；两列 main gain 合计 21.83%）；
+#   f_amt_z60 / f_amt_z20：依赖 daily_bar.amount，而 sina_raw 行无 amount
+#     （2026-10-27 全市场 amount 全 NULL → 覆盖率 0%）。
+# 由 aiq/pipeline/stages/features.py 的 FeatureStage 在装配后检查覆盖率并落
+# app_state（ml.min_critical_coverage / ml.critical_coverage_fatal 控制行为）。
+CRITICAL_COVERAGE_COLS: tuple[str, ...] = (
+    "f_turnover", "f_market_cap_log", "f_amt_z60", "f_amt_z20")
+
+
 def feature_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c.startswith(FEATURE_PREFIX) and c != "f_date"]
 
@@ -711,6 +725,12 @@ _VALUATION_COLS: tuple[str, ...] = ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm",
 _VALUATION_OPTIONAL_COLS: tuple[str, ...] = ("f_ps_ttm",)
 # 需要 ffill 的列（半月频源）；market_cap/turnover 本身日频
 _VALUATION_FFILL_COLS: tuple[str, ...] = ("f_pe_ttm", "f_pb_mrq", "f_ps_ttm")
+# A2（2026-10-27 t1 数据审计 P0-2）：日频估值列的 **as-of 回退上限**。
+# 旧实现 exact-date merge：当日 daily_valuation 断供（10-27 仅 12 行）→ 整列 NaN
+# → 推理用训练均值填充，两列最高 gain 特征变常数。改为 backward as-of，
+# tolerance=7 自然日 ≈ 最多回退 5 个交易日（跨周末/节假日仍只取 <= 当日的值）。
+_VALUATION_ASOF_TOLERANCE_DAYS: int = 7
+_VALUATION_ASOF_TOLERANCE_COLS: tuple[str, ...] = ("f_turnover", "f_market_cap_log")
 
 
 def _source_has_values(valuation_by_symbol: dict[str, pd.DataFrame] | None,
@@ -821,6 +841,38 @@ def _add_valuation(df: pd.DataFrame,
                 logger.warning("估值 as-of 对齐失败（退回逐 symbol ffill）: %s", _e)
                 for _c in _ff:
                     out[_c] = out.groupby("symbol")[_c].ffill()
+    # A2（2026-10-27 t1 数据审计 P0-2）：日频估值列（f_turnover / f_market_cap_log）
+    # 的 **as-of 回退**。旧实现 exact-date merge：daily_valuation 当日断供
+    # （生产 2026-10-27 仅 12/5,524 行）→ 这两列对 99.8% 的行是 NaN → 推理被
+    # 训练均值填充（两列 main gain 合计 21.83%）。改为 backward as-of + 最多回退
+    # 5 个交易日：仍然只用 <= 当日的记录（无前视），不新增列、不改列名/列集契约。
+    _tol = [c for c in _VALUATION_ASOF_TOLERANCE_COLS
+            if c in out.columns and c in val.columns]
+    if _tol:
+        _r2 = val[["symbol", "date"] + _tol].copy().dropna(subset=_tol, how="all")
+        if not _r2.empty:
+            _r2["date"] = pd.to_datetime(_r2["date"])
+            _l2 = out[["symbol", "date"]].copy()
+            _l2["date"] = pd.to_datetime(_l2["date"])
+            _l2["_ord"] = np.arange(len(_l2))
+            _l2 = _l2.sort_values(["date", "symbol"], kind="mergesort")
+            _r2 = _r2.sort_values(["date", "symbol"], kind="mergesort")
+            try:
+                _m2 = pd.merge_asof(
+                    _l2, _r2, on="date", by="symbol", direction="backward",
+                    tolerance=pd.Timedelta(days=_VALUATION_ASOF_TOLERANCE_DAYS))
+                _m2 = _m2.sort_values("_ord")
+                for _c in _tol:
+                    if _c not in _m2.columns:
+                        continue
+                    _asof2 = pd.to_numeric(_m2[_c], errors="coerce") \
+                        .to_numpy(dtype="float64")
+                    _cur2 = pd.to_numeric(out[_c], errors="coerce") \
+                        .to_numpy(dtype="float64")
+                    out[_c] = np.where(np.isnan(_cur2), _asof2, _cur2)
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("日频估值 as-of 回退失败（保留 exact merge 结果）: %s",
+                               _e)
     return out
 
 

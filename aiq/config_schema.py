@@ -23,6 +23,18 @@ class PathsConfig(BaseModel):
     data_version: str | None = None
 
 
+class DataConfig(BaseModel):
+    """数据层配置（2026-10-27 t2 审计/config 组：新键集中进 schema 才受校验）。
+
+    旧行为：这些旋钮只写在脚本/环境变量里，拼错键名会被静默忽略；
+    进 schema 后由 `validate_config` 对未知键告警、对类型错误启动即报错。
+    """
+
+    # 前复权价格「回补窗口」（自然日）：增量写库时对最近 N 天的 qfq 价格做
+    # 整段重算，修正除权/源切换造成的价格跳变。90 天覆盖大多数分红送转窗口。
+    qfq_backfill_days: int = 90
+
+
 class UniverseConfig(BaseModel):
     boards: list[str] = ["688", "689", "300", "301", "600", "601", "603", "605",
                          "000", "001", "002", "003"]
@@ -156,8 +168,15 @@ class MlConfig(BaseModel):
     ensemble: list[str] = []  # 实盘周期多模型 rank-平均（版本号列表；空=单模型）
     min_auc: float = 0.50     # 质量门 AUC 下限——P0（2026-10-23）改用 auc_fit（模型真正
                               # 拟合的那个二值标签），不再用绝对收益标签的 auc_y_buy
-    min_ic: float = 0.02      # 质量门 IC 下限（主门，与 ic_retrain_threshold 同量级）：
-                              # 优先 ic_test（诚实 held-out），缺失回退 ic_valid
+    # 2026-10-27（t2 审计 B9）：默认 0.02 → 0.05。实测生产模型 ic_test 0.10~0.14、
+    # 回灌部署文件 ic_test_refit 更高；0.02 的门等于没有门（只有完全崩坏才拦）。
+    # 注意：YAML 显式写 min_ic 时以 YAML 为准（LIVE/SERVER 配置由 Lead 同步）。
+    min_ic: float = 0.05      # 质量门 IC 下限（主门）：
+                              # 优先级 ic_test_refit → ic_test_selection → ic_test → ic_valid
+    # 2026-10-27（t2 审计 B4/B5）：评估样本量下限（交易日）。
+    # 旧默认 0 = 关闭，一个只用 5 天算出的 IC=0.3 也能过门；60 日 ≈ 生产
+    # test 段（162 日）的 37%，合成数据/短窗口单测可显式设 0 关闭。
+    min_test_days: int = 60
     recent_ic_60d_tolerance: float = -0.005  # 近60日IC容忍下限（持续下跌市允许微负）
     # 2026-10-26：对**任意特征列**做逐日截面残差化（泛化自 residual_neutral_size）。
     # 用于剥离风格暴露（如 [f_ret_60] 剥动量、[f_market_cap,f_ret_60] 剥市值+动量），
@@ -195,6 +214,13 @@ class MlConfig(BaseModel):
                                              # 模型只学"个股相对行业的 alpha"——行业间方差(~22%)不再进目标，
                                              # 根治静态 f_industry_code 的行业贝塔外推（电子滞涨霸榜实证）。
                                              # 行业轮动暴露交给配额层+偏离监控；f_industry_code 保留作行业内交互钥匙。
+    # 2026-10-27（t2 审计 B7）：板块感知的行业中性化。默认 false = 逐字节保持
+    # 旧行为（(date, industry) 去均值 / 二值化分组）。
+    # true 时分组键变为 (date, board, industry)，board = symbol 前缀映射
+    # main/star/gem——避免 20cm（科创/创业）与 10cm（主板）混在同一行业均值里，
+    # 使主板样本的标签被 20cm 股票的行业均值污染。仅在 label_industry_neutral
+    # 为 true 时生效（否则没有行业组可加 board）。
+    label_board_neutral: bool = False
     drop_features: list[str] = []    # P（2026-08-24 行业编码实验）：训练前剔除的
                                      # 特征列（如 f_industry_code——静态行业身份
                                      # 17% gain 不可外推，对照实验验证）。推理侧
@@ -214,6 +240,11 @@ class MlConfig(BaseModel):
     min_bars: int = 100
     history_min_bars: int = 800             # 长历史门槛（RL 池/回放/评估统一）
     feature_workers: int = 0                # 特征并行进程数（0=串行；远程大内存启用）
+    # 2026-10-27（t2 审计/config 组：特征层关键列覆盖率门）：训练前对"关键特征列"
+    # 的最低非空覆盖率要求；低于该值 → 记 ERROR，critical_coverage_fatal=true 时
+    # 抛 CycleFatal（默认 false 保持旧行为：只告警不中断）。
+    min_critical_coverage: float = 0.5
+    critical_coverage_fatal: bool = False
     # P（2026-10-22 审计 E P0-1）：估值/行业 PB 分位的取数窗口（年）。旧实现
     # 无窗口一次拉 656 万行 ≈2GB，是 9-30 停摆的真因；3 年与全历史的
     # f_ind_pb_pct 实测 max|diff|=0.0（语义无损），内存降 16.9×
@@ -452,6 +483,18 @@ class BacktestConfig(BaseModel):
     # signals.rebalance_every_days 同源语义（单一事实来源）。
     rebalance_every: int = 0    # 每 N 交易日再平衡（0=取 ml.label_h）
     max_drop: int = 0           # 每期最多替换持仓数（0=不限；qlib TopkDropout）
+    # 2026-10-27（审计 P0）：引擎把 max_drop 同时用在新开仓上（engine.py 原
+    # `_new = _new[:_max_drop]`），而实盘 signals.max_drop 只约束"替换卖出"。
+    # 后果：每个调仓日（默认 20 交易日）最多开 2 只新仓，空仓→5 只需 ~60 日，
+    # 期间现金闲置 → 所有 replay 回测的仓位/收益被系统性压低。
+    # 默认 True 保持历史行为可比；做仓位/集中度实验与 live-parity 时必须设 False。
+    cap_new_opens: bool = True
+    # 2026-10-27（t2 审计/config 组）：回测-实盘一致性旋钮。
+    # live_universe_parity=true 时回测股票池与实盘同源过滤（ST/价格/市值/板块）；
+    # legacy_model_buffer=true 时 walk_forward 模型可用性沿用旧"自然日 buffer"
+    # 口径（默认 false = 修正后的标签成熟期口径，见 walk_forward）。
+    live_universe_parity: bool = False
+    legacy_model_buffer: bool = False
     # P（2026-10-22 审计 D §5）：绩效口径修复后新增的两个口径旋钮
     warmup_days: int = 0        # 净值曲线热身期剔除天数（0=自动：以首个成交日为界）
     min_annualize_days: int = 60  # 有效交易日少于此值不出年化/夏普（防小样本外推）
@@ -532,6 +575,7 @@ class ProfileConfig(BaseModel):
 class AppConfig(BaseModel):
     """全部配置的类型化视图。"""
     paths: PathsConfig = Field(default_factory=PathsConfig)
+    data: DataConfig = Field(default_factory=DataConfig)
     universe: UniverseConfig = Field(default_factory=UniverseConfig)
     ml: MlConfig = Field(default_factory=MlConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
@@ -611,6 +655,7 @@ def validate_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 
     try:
         _warn_unknown(PathsConfig, raw.get("paths", {}), "paths.")
+        _warn_unknown(DataConfig, raw.get("data", {}), "data.")
         _warn_unknown(UniverseConfig, raw.get("universe", {}), "universe.")
         _warn_unknown(MlConfig, raw.get("ml", {}), "ml.")
         _warn_unknown(LlmConfig, raw.get("llm", {}), "llm.")

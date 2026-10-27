@@ -116,10 +116,27 @@ class AggregateStage(Stage):
                     _every = int(ctx.cfg.get("ml", {}).get("label_h", 1) or 1)
                 if rebalance_due(ctx.store, ctx.now, _every,
                                  profile=getattr(ctx, "profile", None)):
+                    # 2026-10-27（审计 P1）：当日已买入的持仓当周期不再生成
+                    # "替换卖出"（T+1 无法成交，只会制造无效推荐/推送）。
+                    _bought_today: set[str] = set()
+                    try:
+                        _d0 = pd.Timestamp(ctx.now).strftime("%Y-%m-%d")
+                        _sql_bt = ("SELECT DISTINCT symbol FROM paper_trade "
+                                   "WHERE substr(ts, 1, 10)=? AND side='buy'")
+                        _args_bt: list = [_d0]
+                        _prof_bt = getattr(ctx, "profile", None)
+                        if _prof_bt is not None:
+                            _sql_bt += " AND profile=?"
+                            _args_bt.append(_prof_bt)
+                        _bought_today = {str(r["symbol"]).zfill(6)
+                                         for r in ctx.store.query(_sql_bt, tuple(_args_bt))}
+                    except Exception as _e_bt:  # noqa: BLE001
+                        logger.warning("当日买入查询失败（跳过 T+1 守卫）: %s", _e_bt)
                     recs = holdings_rebalance_sell(
                         recs, ctx.predictions, holdings_set,
                         top_k=int(_sig.get("top_k_recommend", 5)),
-                        max_drop=int(_sig.get("max_drop", 0) or 0))
+                        max_drop=int(_sig.get("max_drop", 0) or 0),
+                        bought_today=_bought_today)
             # 2026-10-26 审计 P1-5：把**真实每笔仓位**（effective_sizing 的
             # position_frac）传给组合约束，替代旧的 max_ind/3 启发式。
             _pf_real = None
@@ -235,6 +252,32 @@ class AggregateStage(Stage):
         _sizing = effective_sizing(ctx.cfg, ctx.regime, breadth)
         position_frac = _sizing["position_frac"]
         max_frac = _sizing["max_frac"]
+        # C10（2026-10-27 审计）：**等风险仓位接线**。此前 portfolio.rules.
+        # sigma_position_fracs / risk_rules.sigma_sizing_fracs 全仓库零调用点，
+        # position_risk_target 虽在 config_schema 里声明（默认 0）却永远不会生效
+        # ——"配置存在≠生效"。现接到 target_qty 计算处：target>0 时单只目标仓位
+        # = target/σ_ann（裁剪到 ±floor/cap 倍 base），σ 由 as-of bars 现算；
+        # σ 不可用/缺数据 → 该只回退 base_frac（风控不静默失效）。
+        # 默认 0 → sigma_sizing_fracs 返回全 base_frac，与旧行为逐字一致。
+        _sigma_fracs: dict[str, float] | None = None
+        _rr_all = dict(ctx.cfg.get("risk_rules", {}) or {})
+        if float(_rr_all.get("position_risk_target", 0.0) or 0.0) > 0:
+            _buy_syms = [r["symbol"] for r in active_recs if r["action"] == "buy"]
+            if _buy_syms:
+                try:
+                    _bars_buy: dict = {}
+                    if ctx.view is not None:
+                        _bars_buy = ctx.view.bars_bulk_map(sorted(_buy_syms))
+                    from aiq.signals.risk_rules import sigma_sizing_fracs
+                    _sigma_fracs = sigma_sizing_fracs(
+                        _bars_buy, _buy_syms, position_frac, _rr_all)
+                    logger.info("等风险仓位接线：%d 只，base=%.3f，实际 %.3f~%.3f",
+                                len(_sigma_fracs), position_frac,
+                                min(_sigma_fracs.values()),
+                                max(_sigma_fracs.values()))
+                except Exception as _e_sig:  # noqa: BLE001
+                    logger.warning("等风险仓位计算失败（回退固定仓位）: %s", _e_sig)
+                    _sigma_fracs = None
         snap = ctx.snapshot
         for r in active_recs:
             price = None
@@ -245,7 +288,13 @@ class AggregateStage(Stage):
                     price = float(snap.loc[m, "price"].iloc[0])
             if r["action"] == "buy" and price:
                 # P（2026-08-12）：RL 已删除——目标数量按 regime 基础仓位
-                frac = min(max(position_frac, 0.01), max_frac)
+                # C10：等风险模式（position_risk_target>0）按该只 σ 调整后的
+                # position_frac；否则 _pf_i == position_frac（旧行为不变）。
+                _pf_i = position_frac
+                if _sigma_fracs:
+                    _pf_i = float(_sigma_fracs.get(
+                        str(r["symbol"]).zfill(6), position_frac))
+                frac = min(max(_pf_i, 0.01), max_frac)
                 tq = round_buy_qty(r["symbol"], paper_capital * frac / price)
             elif r["action"] == "sell":
                 tq = 0

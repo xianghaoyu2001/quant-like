@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 数据源「价格基」分类（日线覆盖闸门用；**显式集合，不做字符串启发式**）
@@ -601,6 +604,48 @@ class SqliteStore:
         return out
 
     # ---------- 逐日估值 ----------
+    @staticmethod
+    def _normalize_turnover_units(rows: list[dict]) -> list[dict]:
+        """A1 单位守卫（2026-10-27 t1 数据审计 P0-1）：把百分数批次归一到小数。
+
+        DB 口径是小数（0.0079 = 0.79%）；历史上 baostock 回填/东财快照路径曾整批
+        写百分数（0.79），导致 f_turnover 实盘与训练差 100 倍且静默两个月。
+        判据：整批 turnover_rate 的**中位数 > 0.5**（正常 A 股日换手率小数中位
+        约 0.01~0.05，百分数中位约 1~5）→ 全批 /100 并 WARNING；有效值 <3 个时
+        不猜（避免把单只高换手股 60% 的合法值误判）。
+        """
+        vals: list[float] = []
+        for r in rows:
+            v = r.get("turnover_rate")
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if fv == fv and abs(fv) != float("inf"):
+                vals.append(fv)
+        if len(vals) < 3:
+            return rows
+        vals.sort()
+        med = vals[len(vals) // 2]
+        if med <= 0.5:
+            return rows
+        logger.warning(
+            "估值单位守卫：本批 turnover_rate 中位数 %.3f（百分数口径）→ "
+            "全批 /100 归一到小数口径（A1；共 %d 行）。请检查写入源是否未登记换算",
+            med, len(rows))
+        out: list[dict] = []
+        for r in rows:
+            r2 = dict(r)
+            v = r2.get("turnover_rate")
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                fv = None
+            if fv is not None and fv == fv and abs(fv) != float("inf"):
+                r2["turnover_rate"] = fv / 100.0
+            out.append(r2)
+        return out
+
     def upsert_valuation(self, rows: list[dict], data_version: str) -> None:
         """写入逐日估值（pe/pb/ps/换手率/流通市值），冲突时 COALESCE 保留非空值。
 
@@ -608,9 +653,14 @@ class SqliteStore:
         旧实现 ON CONFLICT 用 excluded 全覆盖，换手率行（pe/pb=None）会覆盖掉
         已抓的估值数据——后写入的批次把先写入批次的列清成 NULL。改 COALESCE
         （excluded 非空才覆盖），两批次互补合并，不会互相擦除。
+
+        A1（2026-10-27 t1 数据审计 P0-1）：写库前过**单位守卫**（见
+        `_normalize_turnover_units`）。这是最后一道防线——即使某个抓取路径忘了
+        换算，也不会把百分数写进小数口径表。
         """
         if not rows:
             return
+        rows = self._normalize_turnover_units(rows)
         sql = ("INSERT INTO daily_valuation(symbol, trade_date, pe_ttm, pb_mrq, "
                "ps_ttm, turnover_rate, market_cap, data_version) "
                "VALUES(?,?,?,?,?,?,?,?) "
@@ -890,7 +940,8 @@ class SqliteStore:
 
     def models_timeline(self, kind: str = "lgb", regime: str | None = None,
                         profile: str | None = None,
-                        include_retired: bool = False) -> list[dict]:
+                        include_retired: bool = False,
+                        include_null_profile_fallback: bool = False) -> list[dict]:
         """全部模型按训练时间升序（walk-forward 回测用）；regime 可选过滤。
 
         P0-5（2026-10-22）：默认**过滤 retired**——退役模型不再作为"当前代模型"
@@ -898,6 +949,14 @@ class SqliteStore:
         `include_retired=True` 时保留退役模型：walk-forward/回测回放需要**历史各代
         模型**（否则回放会退化成"用最新一代模型回放全历史"，引入前视偏差）。
         `profile` 可选过滤（不传=全轨道，向后兼容）。
+
+        C7（2026-10-27 审计，已复核·证实）：**profile 标记 2026-10-23 才开始写入**，
+        更早的历史各代模型 profile 全为 NULL。按轨回放若严格 `WHERE profile=?`，
+        近 1 年窗口只剩 2 个交易日有模型（生产库实测 signal_days=2/223）→
+        "按轨回放"实际上无法回测历史。`include_null_profile_fallback=True`
+        （回放专用）时：该轨模型 + profile IS NULL 的旧代模型取并集（trained_at 升序），
+        并在"该轨无模型"（WARNING）/"用 NULL 旧代补齐历史段"（INFO）时打日志，
+        避免静默退化成空回测。
         """
         where = ["kind=?"]
         params: list[Any] = [kind]
@@ -906,14 +965,37 @@ class SqliteStore:
         if regime is not None:
             where.append("regime=?")
             params.append(regime)
-        if profile is not None:
-            if "profile" not in self.columns("model_registry"):
-                return []
-            where.append("profile=?")
-            params.append(profile)
-        sql = ("SELECT * FROM model_registry WHERE " + " AND ".join(where)
-               + " ORDER BY trained_at ASC")
-        return self.query(sql, params)
+        _base = ("SELECT * FROM model_registry WHERE " + " AND ".join(where))
+        if profile is None:
+            return self.query(_base + " ORDER BY trained_at ASC", params)
+        if "profile" not in self.columns("model_registry"):
+            return []
+        rows = self.query(_base + " AND profile=? ORDER BY trained_at ASC",
+                          params + [profile])
+        if not include_null_profile_fallback:
+            return rows
+        # ---- C7：profile IS NULL 的旧代模型回退/补齐 ----
+        legacy = self.query(_base + " AND profile IS NULL ORDER BY trained_at ASC",
+                            params)
+        if not rows:
+            logger.warning(
+                "模型时间线：profile=%s 无任何模型（profile 标记 2026-10-23 才启用）"
+                "→ 回退 profile IS NULL 旧代模型 %d 个；该回放结果须标注口径",
+                profile, len(legacy))
+            return legacy
+        if legacy:
+            _first_at = str(rows[0].get("trained_at") or "")[:10]
+            _n_fill = sum(1 for m in legacy
+                          if str(m.get("trained_at") or "")[:10] < _first_at)
+            if _n_fill:
+                logger.info(
+                    "模型时间线：profile=%s 首个模型 %s；用 %d 个 profile IS NULL "
+                    "旧代模型补齐更早历史段（C7 回放回退）", profile, _first_at, _n_fill)
+        _merged = {str(m.get("model_version")): m for m in legacy}
+        for m in rows:
+            _merged[str(m.get("model_version"))] = m
+        return sorted(_merged.values(),
+                      key=lambda m: str(m.get("trained_at") or ""))
 
     # ---------- 回测 ----------
     def insert_backtest_run(self, run: dict) -> None:

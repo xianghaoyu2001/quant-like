@@ -85,7 +85,12 @@ def _cfg(tmp_path) -> dict:
             "ensemble": [], "auto_ensemble_k": 1,
             "refit_full": True,
             # P1-1：质量门真实消费（此前是死配置）
+            # B9（2026-10-27 t2 审计）：schema 默认升到 min_ic=0.05 /
+            # min_test_days=60；合成数据的 test 窗只有 ~39 天、IC 符号不稳定，
+            # 所以本 fixture 显式关闭这两道门（门本身的行为由
+            # test_quality_gate_* 与 tests/test_audit_model_label_fixes.py 覆盖）。
             "min_auc": 0.50, "min_best_iteration": 1,
+            "min_ic": -1.0, "min_test_days": 0,
             "tune": {"enabled": False},
             "lgb_params": {
                 "n_estimators": 200, "learning_rate": 0.1, "num_leaves": 15,
@@ -552,3 +557,77 @@ def test_deploy_refit_all_off_by_default_single_artifact(train_store, tmp_path):
     vers = {r["model_version"] for r in rows}
     assert ver in vers
     assert not any(v.endswith("_eval") for v in vers), f"默认不应产评估产物: {vers}"
+
+
+# ---------------- 2026-10-27 t2 审计 R12 / R13：标注分支的口径缺陷 ----------------
+
+def test_train_on_all_does_not_emit_fake_oos(train_store, tmp_path):
+    """R12（2026-10-27 t2 审计）：train_on_all=true 时 test 已并入回灌训练。
+
+    旧缺陷：`_train_register` 在回灌后仍对 tst 算 `_cross_label_ic`，把**样本内**
+    成绩写进 `ic_test_refit` 并标 `ic_test_is_for_deployed_file=True`——两个字段
+    语义都是"部署文件的独立 OOS"，会让人/脚本把过拟合当能力。修复后必须：
+      trained_on_test=True、deploy_has_independent_oos=False、
+      ic_test_is_for_deployed_file=False、不写 ic_test_refit、写跳过原因。
+    """
+    import json
+
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["train_on_all"] = True
+    cfg["ml"]["min_ic"] = -1.0
+
+    ver = run_training(cfg)
+    assert ver and not str(ver).startswith("skipped"), f"训练未产出模型: {ver}"
+    row = train_store.query_one(
+        "SELECT metrics_json FROM model_registry WHERE model_version=?", (ver,))
+    m = json.loads(row["metrics_json"])
+
+    assert m.get("trained_on_test") is True
+    assert m.get("deploy_has_independent_oos") is False
+    assert m.get("ic_test_is_for_deployed_file") is False, (
+        "train_on_all 下 test 已进训练，不能标成部署文件的独立 OOS")
+    assert m.get("ic_test_refit") is None, (
+        f"train_on_all 下不得写样本内 ic_test_refit: {m.get('ic_test_refit')}")
+    assert m.get("ic_test_refit_skipped"), "必须写明跳过原因（可审计）"
+
+
+def test_deploy_refit_all_forces_calibration_off_and_records_columns(
+        train_store, tmp_path):
+    """R13（2026-10-27 t2 审计）：deploy_refit_all 的两个启用前必修项。
+
+    ① 部署重训的 valid_df=va 已在 `_all_df=tr+va+tst` 内 → 若 `calibrate_prob=true`，
+       isotonic 会在**训练内**数据上拟合（样本内校准）并随部署 artifact 保存。
+       修复：部署重训强制 calibrate=False（部署 artifact 的 calibrator 必须为 None）。
+    ② 部署帧比评估帧大（含 test）→ `dropna_cols` 的列集可能不同，
+       "注册指标（评估产物）"与"部署文件输入"可能不是同一特征空间。
+       修复：记录 deployed_n_features / eval_n_features /
+       deployed_columns_match_eval（不一致时 ERROR，不静默）。
+    """
+    import json
+
+    import joblib
+
+    from aiq.pipeline.train import run_training
+
+    cfg = _cfg(tmp_path)
+    cfg["ml"]["deploy_refit_all"] = True
+    cfg["ml"]["calibrate_prob"] = True     # 故意打开：部署侧必须被强制关闭
+    cfg["ml"]["min_ic"] = -1.0
+
+    ver = run_training(cfg)
+    assert ver and not str(ver).startswith("skipped"), f"训练未产出模型: {ver}"
+    row = train_store.query_one(
+        "SELECT path, metrics_json FROM model_registry WHERE model_version=?", (ver,))
+    md = json.loads(row["metrics_json"])
+
+    # ② 列集口径字段
+    assert int(md.get("deployed_n_features") or 0) > 0
+    assert int(md.get("eval_n_features") or 0) > 0
+    assert md.get("deployed_columns_match_eval") is True, (
+        "合成数据下评估/部署列集应一致；不一致时该字段必须为 False 且打 ERROR")
+    # ① 部署 artifact 的校准器必须为空（calibrate 被强制 False）
+    art = joblib.load(row["path"])
+    assert art.get("calibrator") is None, (
+        "deploy_refit_all 的 va 在训练集内，部署产物不得带 isotonic 校准器")

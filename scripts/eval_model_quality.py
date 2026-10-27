@@ -12,7 +12,8 @@
   C. 分层收益：每日 top20% 组合 vs 全市场（选股是否转化为收益）
   D. 生产一致性：模型文件/seed 文件齐全、特征列齐全
 
-运行：python scripts/eval_model_quality.py [--days 180] [--max-symbols 400]
+运行：python scripts/eval_model_quality.py [--days 180] [--max-symbols 0]
+（horizon H 取 cfg.ml.label_h；--max-symbols 0=全量，默认）
 退出码：0=全部通过，1=有警告，2=有严重问题（建议拒用该模型）
 """
 from __future__ import annotations
@@ -35,7 +36,10 @@ from aiq.features.pipeline import compute_features_bulk  # noqa: E402
 from aiq.ml import lgb_model, registry  # noqa: E402
 from aiq.ml.labels import make_labels  # noqa: E402
 
-H = 5
+# 2026-10-27 修复（审计 A1 / task-12 D1）：H 曾硬编码 =5，而生产 ml.label_h=20 —
+# 用 5 日标签评 20 日模型会把 IC/ICIR 系统性报低约 50%（实测 0.077 vs 0.150），
+# 且"过拟合"判定变成 train_IC(h=20) − OOS_IC(h=5) 的跨周期相减（健康模型被误判）。
+# 现在 H 一律从 cfg['ml']['label_h'] 读取（下方 main 里赋值）。
 WARN_STD = 5e-4        # std_pred 低于此 → 退化风险
 WARN_DISTINCT = 0.005  # 不同分占比低于此 → 退化风险
 WARN_IC = 0.02         # OOS IC 低于此 → 弱信号警告
@@ -82,9 +86,13 @@ def daily_ic(df, pred_col, tgt_col, min_n=30):
 
 
 def layer_returns(df, pred_col, n_top=0.2):
-    """每日 top 20% 组合 vs 全市场（未来 5 日收益）。"""
-    mkt = float(df["ret_fwd"].mean())
-    tops, hits = [], []
+    """每日 top 20% 组合 vs 全市场（horizon = cfg ml.label_h）。
+
+    2026-10-27 修复（审计 A14 / task-12 D14）：旧实现 mkt_ret 用**全样本 pooled 均值**
+    （被样本多的日期与极端收益主导），top_ret 用**逐日均值再平均** → spread 两个口径
+    混用。现两边都逐日算再跨日平均（与 topk_alpha/实战"每个交易日选 top 组合"一致）。
+    """
+    tops, hits, mkts = [], [], []
     for _, g in df.groupby("date"):
         if len(g) < 30:
             continue
@@ -92,14 +100,20 @@ def layer_returns(df, pred_col, n_top=0.2):
         top = g.nlargest(k, pred_col)
         tops.append(float(top["ret_fwd"].mean()))
         hits.append(float((top["ret_fwd"] > 0).mean()))
+        mkts.append(float(g["ret_fwd"].mean()))
     if not tops:
         return None
+    mkt = float(np.mean(mkts))
     return {"top_ret": float(np.mean(tops)), "mkt_ret": mkt,
             "spread": float(np.mean(tops)) - mkt, "hit": float(np.mean(hits))}
 
 
-def evaluate_model(model, labeled, days: int):
-    """单模型质量评估。返回 (report_dict, warnings_list)。"""
+def evaluate_model(model, labeled, days: int, label_h: int):
+    """单模型质量评估。返回 (report_dict, warnings_list)。
+
+    label_h: 评估 horizon（=cfg ml.label_h，审计 A1/D1）——必须与模型训练标签
+    周期一致，否则 IC 被系统性报低且过拟合判定跨周期相减。
+    """
     warns: list[str] = []
     model_path, train_end, mv = model["path"], model["train_end"], model["model_version"]
     if not model_path or not pathlib.Path(model_path).exists():
@@ -172,7 +186,7 @@ def evaluate_model(model, labeled, days: int):
         warns.append(f"{mv}: 近60日 IC {ic_recent['mean']:.4f} 显著为负（近期失效）")
     report = {
         "model": mv, "regime": model.get("regime"),
-        "train_end": train_end, "oos_start": oos_start,
+        "train_end": train_end, "oos_start": oos_start, "label_h": int(label_h),
         "n_oos": int(len(sub)), "std_pred": round(std_pred, 6),
         "n_distinct": n_distinct, "pct_pos_pos": round(pct_pos, 3),
         "ic_mean": round(ic["mean"], 4) if ic else None,
@@ -195,13 +209,20 @@ def evaluate_model(model, labeled, days: int):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=180, help="OOS 评估窗口天数（模型训练截止后）")
-    ap.add_argument("--max-symbols", type=int, default=400, help="子样本（16GB 内存控制）")
+    # 2026-10-27 修复（审计 A2 / task-12 D2）：原默认 400 只（GROUP BY 任意序前 400）
+    # → 截面分布与生产不一致（当日均值/行业分位/市场状态全变形）。
+    # 0 = 全量（默认）；显式 >0 才子采样，且会打印样本数。
+    ap.add_argument("--max-symbols", type=int, default=0,
+                    help="子样本股票数（0=全量，默认；>0 仅用于内存受限调试）")
     args = ap.parse_args()
 
     cfg = load_config()
+    # D1（审计 A1）：评估 horizon 必须与生产标签周期一致（cfg ml.label_h）
+    H = int(cfg["ml"].get("label_h", 20))
     store = SqliteStore(pathlib.Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = registry.current_data_version()
     t0 = time.time()
+    print(f"评估 horizon H = cfg.ml.label_h = {H}")
 
     models = load_models(store, cfg)
     if not models:
@@ -220,9 +241,15 @@ def main() -> int:
           f"bear={latest_reg.get('bear', {}).get('model_version', '无')} "
           f"neutral={latest_reg.get('neutral', {}).get('model_version', '无')}")
 
-    symbols = [r["symbol"] for r in store.query(
+    _syms_all = [r["symbol"] for r in store.query(
         "SELECT symbol FROM daily_bar WHERE data_version=? GROUP BY symbol "
-        "HAVING COUNT(*)>900", (dv,))][:args.max_symbols]
+        "HAVING COUNT(*)>900", (dv,))]
+    # D2（审计 A2）：0=全量；>0 才截断（旧实现恒取前 400 → 截面失真）
+    if args.max_symbols and args.max_symbols > 0:
+        _syms_all = _syms_all[:args.max_symbols]
+        print(f"⚠ 子采样模式：只评估 {len(_syms_all)} 只（max_symbols={args.max_symbols}）"
+              f"——截面统计与生产不同口径，结论仅限本子样本")
+    symbols = _syms_all
     bars_by_symbol: dict[str, pd.DataFrame] = {}
     for sym in symbols:
         df = pd.DataFrame(store.load_bars(sym, dv))
@@ -253,7 +280,7 @@ def main() -> int:
     except Exception as _e:  # noqa: BLE001
         print(f"估值加载失败（估值特征全 NaN）: {_e}")
 
-    print(f"构建特征表（{args.max_symbols} 只）...")
+    print(f"构建特征表（{len(bars_by_symbol)} 只，全量模式={'是' if not args.max_symbols else '否'}）...")
     # P（2026-08-14 修复）：必须构造市场状态表（f_mkt_regime 列来源）——
     # 否则 labeled 无 f_mkt_regime，regime 筛选（bull/bear OOS 只算各自 regime 日）
     # 拿到 0 样本。与训练管线同口径（build_market_state 用指数+全市场宽度）。
@@ -283,7 +310,7 @@ def main() -> int:
     for m in ([latest_full] if latest_full else []) + [latest_reg.get(r) for r in ("bull", "neutral", "bear") if r in latest_reg]:
         if m is None:
             continue
-        rep, warns = evaluate_model(m, labeled, args.days)
+        rep, warns = evaluate_model(m, labeled, args.days, H)
         reports.append(rep)
         all_warns.extend(warns)
 

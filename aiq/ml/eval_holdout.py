@@ -100,19 +100,13 @@ def _hac_se(x: Sequence[float], lag: int = HAC_LAG) -> float | None:
     日度 alpha 序列一阶自相关实测约 0.95。旧实现 `std/sqrt(n)`（独立样本假设）
     把 t 值放大约 1.8~3.8 倍（实证：配对 t=3.040 → HAC 1.648；IC t=9.754 → 2.537）。
     按 Bartlett 权重估计长期方差，返回 sqrt(long_run_var/n)；样本<3 或方差非正→None。
+
+    2026-10-27 修复（审计 A10 / task-12 D11）：本模块此前有**两套 HAC**
+    （本函数 L=min(lag,n-1)+1/n，newey_west_t 的 L=min(lags,n//2)+1/(n-1)），
+    n<40 时两者结论不一致。现统一委派 newey_west_t（唯一实现，含 n//2 截断），
+    本函数只保留薄封装以兼容既有调用点。
     """
-    arr = np.asarray([v for v in x if v is not None and np.isfinite(v)], dtype=float)
-    n = len(arr)
-    if n < 3:
-        return None
-    xc = arr - arr.mean()
-    var = float(np.dot(xc, xc) / n)
-    L = int(min(max(1, lag), n - 1))
-    for h in range(1, L + 1):
-        w = 1.0 - h / (L + 1)              # Bartlett 权
-        var += 2.0 * w * float(np.dot(xc[h:], xc[:-h]) / n)
-    var = max(var, 0.0)
-    return float(math.sqrt(var / n))
+    return newey_west_t(x, lag).get("se_nw")
 
 
 def _mean_std(x: Sequence[float]) -> tuple[float | None, float | None]:
@@ -357,12 +351,18 @@ def pred_correlation(pred_a: Sequence[float], pred_b: Sequence[float],
 # ---------------------------------------------------------------------------
 
 def check_oos(train_end_by_model: dict[str, str | None], eval_start: str,
-              oos_from: str | None = None) -> dict:
+              oos_from: str | None = None, label_h: int | None = None) -> dict:
     """样本外检查：模型训练截止日必须**早于**评估窗口起点。
 
     这是整套评估的第一道闸门——生产两轨模型 `train_end_date` 都等于数据末日
     （全窗回灌 `refit_full: true`），因此任何历史窗口对它们都是**样本内**，
     数字只能用于"相对比较"不能用于"绝对能力"判断。
+
+    2026-10-27 修复（审计 A11 / task-12 D12）：传入 label_h 时增加 **h 日 purge**——
+    标签是前向 h 日收益，模型训练标签的真实终点是 train_end+1+h 交易日；旧实现
+    只要求 train_end < eval_start，窗口起点取 train_end+1 时仍有约 95% 的标签跨度
+    落在训练内。现在要求 eval_start >= 标签终点 + 1 交易日（日历不可用回退自然日）。
+    label_h=None 保持旧行为（向后兼容）。
     """
     es = str(eval_start)[:10]
     per: dict[str, dict] = {}
@@ -370,6 +370,20 @@ def check_oos(train_end_by_model: dict[str, str | None], eval_start: str,
         te_s = str(te)[:10] if te else ""
         if not te_s:
             per[m] = {"train_end": None, "status": "UNKNOWN"}
+            continue
+        min_start = None
+        if label_h is not None:
+            try:
+                from aiq.ml.walk_forward import advance_trade_days
+                terminal = advance_trade_days(te_s, int(label_h) + 1)
+                min_start = advance_trade_days(terminal, 1)
+            except Exception:  # noqa: BLE001
+                min_start = None
+        if min_start is not None:
+            per[m] = {"train_end": te_s,
+                      "status": ("OOS" if es >= min_start else "IN_SAMPLE"),
+                      "min_oos_start": min_start,
+                      "purge_days": int(label_h) + 1}
         elif te_s < es:
             per[m] = {"train_end": te_s, "status": "OOS"}
         elif te_s == es:
@@ -385,13 +399,17 @@ def check_oos(train_end_by_model: dict[str, str | None], eval_start: str,
     if oos_from:
         oos_ok = oos_ok and (es >= str(oos_from)[:10])
     return {"eval_start": es, "oos_from": (str(oos_from)[:10] if oos_from else None),
+            "label_h": label_h,
             "per_model": per, "worst_status": worst,
             "oos_ok": bool(oos_ok),
             "message": {
-                "OOS": "两模型训练截止日均早于评估窗口 → 样本外",
+                "OOS": "两模型训练标签终点均早于评估窗口 → 样本外（含 h 日 purge）",
                 "BOUNDARY": "有模型训练截止日等于窗口起点 → 边界污染",
-                "IN_SAMPLE": "⚠ 有模型训练截止日晚于/等于窗口起点 → **样本内**，"
-                             "数字只可用于相对比较",
+                "IN_SAMPLE": ("⚠ 有模型训练标签与评估窗口重叠（train_end + h 日 purge "
+                              "后仍样本内）→ 数字只可用于相对比较"
+                              if label_h is not None else
+                              "⚠ 有模型训练截止日晚于/等于窗口起点 → **样本内**，"
+                              "数字只可用于相对比较"),
                 "UNKNOWN": "⚠ 缺少 train_end_date → 无法证明样本外",
             }[worst]}
 
@@ -483,9 +501,15 @@ def compare_reports(rep_a: dict, rep_b: dict, *,
     if panel is not None and not panel.get("same", True):
         return {"verdict": "INVALID", "winner": None, "reasons": [panel["message"]],
                 "gate": gate, "paired": None, "in_sample": None}
-    if (rep_a.get("missing_cols") or {}).get("n_missing", 0) or \
-            (rep_b.get("missing_cols") or {}).get("n_missing", 0):
-        reasons.append("有模型缺列 → 指标是下界，胜负判定无效")
+    # 2026-10-27 修复（审计 A7 / task-12 D7）：缺列护栏 fail-closed——
+    # 列集不可读（n_missing=None + lower_bound=True）同样禁止判胜负。
+    # 旧实现只查 n_missing 真值：None/0 都放行 → "读不到列集"被当成"0 缺列"。
+    _mc_a = rep_a.get("missing_cols") or {}
+    _mc_b = rep_b.get("missing_cols") or {}
+    if (_mc_a.get("lower_bound") or _mc_b.get("lower_bound")
+            or (_mc_a.get("n_missing") or 0) > 0
+            or (_mc_b.get("n_missing") or 0) > 0):
+        reasons.append("有模型缺列/列集不可读（fail-closed）→ 指标是下界，胜负判定无效")
         return {"verdict": "INVALID", "winner": None, "reasons": reasons,
                 "gate": gate, "paired": None, "in_sample": None}
 

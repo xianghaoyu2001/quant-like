@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, time
 from typing import Sequence
 
@@ -14,7 +15,22 @@ import pandas as pd
 from aiq.common.timezone import to_tz
 from aiq.data.sqlite_store import SqliteStore
 
+logger = logging.getLogger(__name__)
+
 MARKET_CLOSE = time(15, 0)
+
+# A7（2026-10-27 t1 数据审计）：指数/个股代码撞车防护的唯一实现在
+# aiq/data/index_guard.py（判定：instrument 在册 + 有成交量 = 个股）。
+# 这里 re-export 一个薄壳，保留 `from aiq.data.point_in_time import is_index_symbol`
+# 的历史调用方式；真正的判定/回退逻辑不重复实现（单一来源）。
+from aiq.data.index_guard import (DEFAULT_BENCHMARK,  # noqa: E402
+                                  is_index_symbol as _guard_is_index_symbol,
+                                  resolve_benchmark)
+
+
+def is_index_symbol(store, symbol, data_version: str | None = None) -> bool:
+    """A7：委托 aiq.data.index_guard（data_version 参数保留以兼容旧调用）。"""
+    return bool(_guard_is_index_symbol(store, symbol))
 
 
 class PointInTimeView:
@@ -135,4 +151,18 @@ class PointInTimeView:
         return self._intraday_snapshot
 
     def market_index(self, symbol: str) -> pd.DataFrame:
-        return self.bars(symbol)
+        """指数日线（A7：benchmark 撞码防护——命中个股则 ERROR 并回退 000300）。"""
+    def market_index(self, symbol: str) -> pd.DataFrame:
+        """指数日线（A7：benchmark 撞码防护——个股/无行情 → ERROR + 回退 000300）。"""
+        sym = str(symbol or DEFAULT_BENCHMARK)
+        try:
+            resolved, reason = resolve_benchmark(self.store, sym)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("基准校验失败（退回 %s）: %s", DEFAULT_BENCHMARK, _e)
+            resolved = DEFAULT_BENCHMARK
+        else:
+            if reason:
+                logger.error(
+                    "基准代码 %s 不可用（%s）→ 回退 %s（A7 指数撞码防护；"
+                    "检查 backtest.benchmark 配置）", sym, reason, resolved)
+        return self.bars(resolved)

@@ -256,6 +256,46 @@ def audit_labels(store, dv: str, h: int = 20) -> dict:
     return {"forward_return": q, "exit_samples": chk}
 
 
+def _advance_trade_days(start: str, n: int) -> str | None:
+    """start 之后的第 n 个交易日（ISO 日期）；交易日历不可用时返回 None。"""
+    try:
+        from aiq.common.calendar import next_trade_date
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        d = str(start)[:10]
+        for _ in range(max(int(n), 0)):
+            d = next_trade_date(d, max_days=120).isoformat()
+        return d
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _label_terminal_check(train_end: str | None, h: int,
+                          reported: str | None) -> dict:
+    """B10（2026-10-27 t2 审计）：校验 metrics.label_terminal_date 是否物理可能。
+
+    物理约束：`train_end_date` 是训练样本的**最后一个决策日**（特征日），该样本
+    的 h 日前向标签终点 = train_end 之后第 **h+1** 个交易日的收盘（T+1 开盘入场、
+    T+1+h 收盘出场）。旧实现用某个 CV 子集算 max(exit_date)，在役模型登记
+    `label_terminal_date=2025-06-27`，比 train_end(2025-11-20) 还早 5 个月——
+    物理不可能。本函数**不信任 DB 脏值**：
+
+      expected = train_end + (h+1) 个交易日
+      suspect  = reported 缺失 或 reported < expected
+
+    返回 {reported, expected, suspect, source}；审计结论用 expected 重算值。
+    """
+    expected = _advance_trade_days(train_end, int(h) + 1) if train_end else None
+    rep = str(reported)[:10] if reported else None
+    suspect = bool(expected and (rep is None or rep < expected))
+    return {"reported": rep,
+            "expected": expected,
+            "suspect": suspect,
+            "source": (f"expected=train_end+{int(h) + 1} 交易日（本脚本重算）"
+                       if expected else "交易日历不可用，无法重算")}
+
+
 def audit_split(store, dv: str, h: int = 20) -> dict:
     """D. 切分层：训练/测试 gap 与标签泄漏。"""
     sec("D. 切分层（标签泄漏检查）")
@@ -287,10 +327,15 @@ def audit_split(store, dv: str, h: int = 20) -> dict:
             print(f"  🚨 **标签泄漏**：训练样本的 T+{h} 标签会用到测试期的价格")
         else:
             print(f"  ✓ 无标签泄漏（gap {gap} >= h {h}）")
-        # 训练标签终点
-        lt = m.get("label_terminal_date")
-        print(f"  训练标签终点（metrics）= {lt}")
-        res["label_terminal"] = lt
+        # 训练标签终点（B10，2026-10-27 t2 审计）：不直接信任 DB 值——
+        # 旧版用 CV 子集算出的 max(exit_date) 比 train_end 还早 5 个月。
+        _lt = _label_terminal_check(train_end, h, m.get("label_terminal_date"))
+        if _lt["suspect"]:
+            print(f"  🚨 训练标签终点 SUSPECT：metrics={_lt['reported']} "
+                  f"< 应达 {_lt['expected']}（按 train_end+{h + 1} 交易日重算）")
+        else:
+            print(f"  训练标签终点（metrics）= {_lt['reported']}（校验通过）")
+        res["label_terminal"] = _lt
     return res
 
 

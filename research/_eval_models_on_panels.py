@@ -7,8 +7,11 @@
     python research/_eval_models_on_panels.py --models star main union_mkt
 
 判定口径（与矩阵一致）：
-- 主指标 = 逐日 Rank IC（面板的 raw_target 列，即原始 20 日收益）
-- 比较 = **逐日配对** t 检验（日 IC 高度自相关，不能当独立样本）
+- 主指标 = 逐日 Rank IC（**训练目标列** ret_fwd_ind_neutral，与模型训练口径一致；
+  缺失时回退 ret_fwd_excess / 面板 raw_target 并打印警告。2026-10-27 审计 A5：
+  旧实现用 raw_target=ret_fwd（原始收益），与行业中性标签不同口径）
+- 比较 = **逐日配对 + HAC(Newey-West lag=20)** t 检验（日 IC 高度自相关，
+  不能当独立样本；2026-10-27 审计 A5：旧实现用朴素 t 高估显著性）
 - 只有 |t| >= 2.5 且方向稳定才算"更好/更差"
 """
 from __future__ import annotations
@@ -71,16 +74,25 @@ def daily_ic(frame: pd.DataFrame, pred, tgt_col: str) -> dict:
 
 
 def paired(a: dict, b: dict) -> tuple[float, float, int]:
-    """逐日配对 (a - b)：返回 (Δ均值, t, 共同天数)。"""
+    """逐日配对 (a - b)：返回 (Δ均值, HAC t, 共同天数)。
+
+    2026-10-27 修复（审计 A5 / task-12 D5）：日 IC 序列高度自相关（重叠 20 日
+    持有期 + 行业共同因子），朴素 t = mean/(std/√n) 会显著高估——与 eval_holdout
+    的判定口径不一致（那边用 HAC）。现统一 Newey-West lag=20；不可用时回退朴素 t。
+    """
     common = sorted(set(a["series"]) & set(b["series"]))
     if len(common) < 10:
         return float("nan"), float("nan"), len(common)
     da = np.array([a["series"][d] for d in common])
     db = np.array([b["series"][d] for d in common])
     diff = da - db
-    sd = diff.std(ddof=1)
-    t = float(diff.mean() / (sd / np.sqrt(len(diff)))) if sd > 0 else 0.0
-    return float(diff.mean()), t, len(common)
+    from aiq.ml.eval_holdout import newey_west_t
+    nw = newey_west_t(diff, 20)
+    t = nw.get("t_nw")
+    if t is None:
+        sd = diff.std(ddof=1)
+        t = float(diff.mean() / (sd / np.sqrt(len(diff)))) if sd > 0 else 0.0
+    return float(diff.mean()), float(t), len(common)
 
 
 def main() -> int:
@@ -102,17 +114,25 @@ def main() -> int:
     # 各模型 × 各面板
     res: dict[tuple[str, str], dict] = {}
     print()
-    hdr = f"{'面板':6s}{'模型':12s}{'IC(raw)':>10s}{'天数':>6s}"
+    hdr = f"{'面板':6s}{'模型':12s}{'IC(target)':>12s}{'天数':>6s}"
     print(hdr)
     print("-" * len(hdr))
     for ptrack, p in panels.items():
         if p is None:
             continue
         fr = p["frame"]
-        col = p["raw_target"] if isinstance(p.get("raw_target"), str) else None
-        if not col or col not in fr.columns:
-            print(f"  面板 {ptrack} 缺目标列 {col}")
+        # D5（审计 A5）：主指标用**训练目标**（行业中性标签），而不是原始收益。
+        # 面板 target 列由 eval_ab 按本轨 profile 构造；raw_target 仅兜底。
+        _pref = ["ret_fwd_ind_neutral", "ret_fwd_excess",
+                 (p.get("target") if isinstance(p.get("target"), str) else None),
+                 (p.get("raw_target") if isinstance(p.get("raw_target"), str) else None)]
+        col = next((c for c in _pref if c and c in fr.columns), None)
+        if not col:
+            print(f"  面板 {ptrack} 缺目标列（候选 {_pref}）")
             continue
+        if col != "ret_fwd_ind_neutral":
+            print(f"  ⚠ 面板 {ptrack} 无 ret_fwd_ind_neutral，回退目标列 {col}"
+                  f"（与训练目标口径不同，结论仅相对参考）")
         for k, r in models.items():
             try:
                 pred = lgb_predict(resolve_model_path(r["path"], DATA), fr)

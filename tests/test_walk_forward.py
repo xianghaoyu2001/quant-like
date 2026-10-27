@@ -34,23 +34,113 @@ def test_buffer_days():
     assert buffer_days(10) > buffer_days(5)
 
 
-def test_model_for_date():
+def test_model_for_date_legacy_buffer():
+    """旧口径（embargo 1 日）——审计 B3 修复前的行为，仅 legacy_buffer=True 复现用。"""
     models = [
         {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
          "train_end_date": "2025-12-31"},
         {"model_version": "m2", "trained_at": "2026-03-01T00:00:00+08:00",
          "train_end_date": "2026-02-27"},
     ]
-    # 2026-01-15：m1 可用（train_end 下一交易日 <= 决策日，P 语义：T 收盘即可对 T+1 决策）
-    assert model_for_date(models, "2026-01-15", 10)["model_version"] == "m1"
-    # 2026-03-10：m2 更新
-    assert model_for_date(models, "2026-03-10", 10)["model_version"] == "m2"
-    # 2026-01-05：m1 train_end=2025-12-31 的下一交易日（01-02）<= 01-05 → 可用
-    assert model_for_date(models, "2026-01-05", 10)["model_version"] == "m1"
-    # 训练日当天不可用（train_end_date 是最后含标签日，次日才可决策）
-    assert model_for_date(models, "2025-12-31", 10) is None
-    # 空列表
-    assert model_for_date([], "2026-03-10", 10) is None
+    # 旧口径：train_end 下一交易日 <= 决策日
+    assert model_for_date(models, "2026-01-15", 10,
+                          legacy_buffer=True)["model_version"] == "m1"
+    assert model_for_date(models, "2026-03-10", 10,
+                          legacy_buffer=True)["model_version"] == "m2"
+    assert model_for_date(models, "2026-01-05", 10,
+                          legacy_buffer=True)["model_version"] == "m1"
+    assert model_for_date(models, "2025-12-31", 10,
+                          legacy_buffer=True) is None
+    assert model_for_date([], "2026-03-10", 10, legacy_buffer=True) is None
+
+
+# ---------------------------------------------------------------- B3 严格缓冲 ----
+def _biz_next(d, max_days: int = 120):
+    """确定性交易日历桩（工作日）——避免测试依赖真实 trade_calendar 缓存。"""
+    from datetime import date as _date, timedelta as _td
+    ds = _date.fromisoformat(d) if isinstance(d, str) else d
+    for _ in range(max_days):
+        ds += _td(days=1)
+        if ds.weekday() < 5:
+            return ds
+    raise RuntimeError("no next trade date")
+
+
+def _biz_advance(d: str, n: int) -> str:
+    cur = str(d)[:10]
+    for _ in range(n):
+        cur = _biz_next(cur).isoformat()
+    return cur
+
+
+@pytest.fixture
+def biz_calendar(monkeypatch):
+    import aiq.common.calendar as cal
+    monkeypatch.setattr(cal, "next_trade_date", _biz_next)
+    return cal
+
+
+def test_strict_label_buffer_default(biz_calendar):
+    """审计 B3：默认严格口径必须等训练标签 h+1 交易日成熟 + 1 日。"""
+    m = {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2025-12-31"}
+    h = 5
+    terminal = _biz_advance("2025-12-31", h + 1)     # t+1+h 交易日
+    avail = _biz_advance(terminal, 1)                # 终点 + 1 交易日
+    # 严格口径：终点前一交易日不可用；终点+1 起可用
+    assert model_for_date([m], avail, 10, label_h=h)["model_version"] == "m1"
+    assert model_for_date([m], _biz_advance(terminal, 0), 10, label_h=h) is None
+    # 旧口径在中间日期会误放行（这就是被修的 bug）
+    mid = _biz_advance("2025-12-31", 3)
+    assert model_for_date([m], mid, 10, label_h=h) is None
+    assert model_for_date([m], mid, 10, label_h=h,
+                          legacy_buffer=True)["model_version"] == "m1"
+
+
+def test_strict_prefers_label_terminal_date(biz_calendar):
+    """优先用 metrics.label_terminal_date（训练标签真实终点）。"""
+    import json as _json
+    m = {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2026-01-10",
+         "metrics_json": _json.dumps({"label_terminal_date": "2026-01-20"})}
+    assert model_for_date([m], "2026-01-20", 10, label_h=5) is None
+    assert model_for_date([m], "2026-01-21", 10, label_h=5)["model_version"] == "m1"
+
+
+def test_strict_label_terminal_dirty_metrics(biz_calendar):
+    """metrics_json 是历史脏数据 str(dict) 时也要能读出 label_terminal_date。"""
+    m = {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2026-01-10",
+         "metrics_json": "{'label_terminal_date': '2026-01-20'}"}
+    assert model_for_date([m], "2026-01-20", 10, label_h=5) is None
+    assert model_for_date([m], "2026-01-22", 10, label_h=5)["model_version"] == "m1"
+
+
+def test_strict_h20_buffer(biz_calendar):
+    """h=20 时严格缓冲 = 21 个交易日 + 1 日（旧实现只等 1 日 → 19 天前视）。"""
+    m = {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2025-12-31"}
+    avail = _biz_advance(_biz_advance("2025-12-31", 21), 1)
+    assert model_for_date([m], avail, 10, label_h=20)["model_version"] == "m1"
+    assert model_for_date([m], _biz_advance("2025-12-31", 21),
+                          10, label_h=20) is None
+    # 在 2026-01 中旬：严格不可用、旧口径可用
+    assert model_for_date([m], "2026-01-15", 10, label_h=20) is None
+    assert model_for_date([m], "2026-01-15", 10, label_h=20,
+                          legacy_buffer=True)["model_version"] == "m1"
+
+
+def test_strict_falls_back_when_calendar_missing(monkeypatch):
+    """交易日历不可用 → 自然日近似，不崩且仍严格（比旧口径晚）。"""
+    import aiq.common.calendar as cal
+    def _boom(*a, **k):
+        raise RuntimeError("no calendar")
+    monkeypatch.setattr(cal, "next_trade_date", _boom)
+    m = {"model_version": "m1", "trained_at": "2026-01-01T00:00:00+08:00",
+         "train_end_date": "2025-12-31"}
+    assert model_for_date([m], "2026-01-05", 10, label_h=20) is None
+    # h=20 自然日近似 ≈ +21*7/5 + 1 天 → 2026-01 下旬起可用
+    assert model_for_date([m], "2026-02-05", 10, label_h=20)["model_version"] == "m1"
 
 
 def test_model_for_date_regime_does_not_pick_bear_for_all_days():
@@ -63,9 +153,13 @@ def test_model_for_date_regime_does_not_pick_bear_for_all_days():
         {"model_version": "bear1", "regime": "bear", "trained_at": "2026-01-01T00:00:02+08:00",
          "train_end_date": "2025-12-31"},
     ]
-    assert model_for_date_regime(models, "2026-01-05", 10, regime="bull")["model_version"] == "bull1"
-    assert model_for_date_regime(models, "2026-01-05", 10, regime="bear")["model_version"] == "bear1"
-    assert model_for_date_regime(models, "2026-01-05", 10, regime="neutral")["model_version"] == "full1"
+    # 该测试只验证 regime 路由语义（与 B3 标签缓冲无关）→ 显式 legacy 口径
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="bull",
+                                 legacy_buffer=True)["model_version"] == "bull1"
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="bear",
+                                 legacy_buffer=True)["model_version"] == "bear1"
+    assert model_for_date_regime(models, "2026-01-05", 10, regime="neutral",
+                                 legacy_buffer=True)["model_version"] == "full1"
 
 
 def test_predict_walk_forward_segments(tmp_path):
@@ -97,9 +191,11 @@ def test_predict_walk_forward_segments(tmp_path):
     features = pd.DataFrame(rows)
     # P0-5（2026-10-22）：走前回放需含退役模型——m2 注册时 m1 已被置 retired，
     # 回放时间线必须仍能看见 m1（否则只剩最新模型，回放退化=前视偏差）。
+    # 该测试验证"分段/时间线/剔除"机制，与标签缓冲语义无关 → 显式 legacy 口径
     out, timeline = predict_walk_forward(
         store.models_timeline("lgb", include_retired=True), store,
-        features, label_h=5, data_dir=str(tmp_path))
+        features, label_h=5, data_dir=str(tmp_path),
+        legacy_model_buffer=True)
     # 2025-12-01 无可用模型 → 整日剔除
     assert "2025-12-01" not in set(out["date"].astype(str))
     # 2026-01-10/20 用 m1，2026-03-15 用 m2

@@ -36,10 +36,27 @@ from aiq.data.sqlite_store import SqliteStore  # noqa: E402
 from aiq.ml.lgb_model import predict as lgb_predict  # noqa: E402
 from aiq.ml.registry import resolve_model_path  # noqa: E402
 
-COST = 0.0016
+def cost_rate_from_cfg(cfg: dict) -> float:
+    """一次完整买卖往返成本（与 eval_ab / eval_holdout.apply_cost 同源）。
+
+    2026-10-27 修复（审计 A3 / task-12 D3）：旧实现硬编码 COST=0.0016，
+    且按 2*COST 扣（0.0032）；生产口径 cost_rate = 2*commission + stamp_tax
+    + 2*slippage ≈ 0.0030（见 aiq/config_schema.py BacktestConfig 与
+    eval_ab.build_panel）。现在统一从 config.backtest 推导、每期只扣一次。
+    """
+    bt = cfg.get("backtest") or {}
+    return float(2 * float(bt.get("commission_rate", 0.00025))
+                 + float(bt.get("stamp_tax_rate", 0.0005))
+                 + 2 * float(bt.get("slippage", 0.001)))
 
 
-def _daily_alpha(pred: np.ndarray, frame: pd.DataFrame, target: str, k: int) -> pd.Series:
+def _daily_alpha(pred: np.ndarray, frame: pd.DataFrame, target: str, k: int,
+                 cost: float) -> pd.Series:
+    """逐日 top-K vs 当日全截面**中位数**的 alpha（扣一次往返成本）。
+
+    2026-10-27 修复（审计 A3）：基准从"均值"改为"中位数"——均值被少数暴涨股
+    主导，与 eval_holdout.topk_alpha / 生产口径不一致。
+    """
     d = pd.DataFrame({"date": frame["date"].to_numpy(),
                       "p": np.asarray(pred, dtype=float),
                       "y": pd.to_numeric(frame[target], errors="coerce").to_numpy(dtype=float)})
@@ -49,19 +66,29 @@ def _daily_alpha(pred: np.ndarray, frame: pd.DataFrame, target: str, k: int) -> 
         if len(g) < k * 3:
             continue
         top = g.nlargest(k, "p")["y"].mean()
-        out[dt] = float(top) - float(g["y"].mean()) - 2 * COST
+        out[dt] = float(top) - float(np.median(g["y"])) - float(cost)
     return pd.Series(out).sort_index()
 
 
 def _paired(a: pd.Series, b: pd.Series) -> tuple[float, float, int]:
-    """a − b 的配对均值/t/天数（按日期对齐）。"""
+    """a − b 的配对均值/HAC t/天数（按日期对齐）。
+
+    2026-10-27 修复（审计 A4 / task-12 D4）：旧实现用**朴素 t**（std/√n），
+    20 日重叠持有期下高估 1.8~3.8 倍——把噪声判成 ACCEPT。现统一用
+    eval_holdout.newey_west_t（Newey-West lag=20，与 A/B 判定同一实现）；
+    HAC 不可用（样本过少/零方差）时回退朴素 t，语义保持一致。
+    """
     idx = a.index.intersection(b.index)
     if len(idx) < 5:
         return float("nan"), float("nan"), len(idx)
     diff = (a.loc[idx] - b.loc[idx]).to_numpy(dtype=float)
-    sd = diff.std(ddof=1)
-    t = float(diff.mean() / (sd / np.sqrt(len(diff)))) if sd else 0.0
-    return float(diff.mean()), t, int(len(diff))
+    from aiq.ml.eval_holdout import newey_west_t
+    nw = newey_west_t(diff, 20)
+    t = nw.get("t_nw")
+    if t is None:
+        sd = diff.std(ddof=1)
+        t = float(diff.mean() / (sd / np.sqrt(len(diff)))) if sd else 0.0
+    return float(diff.mean()), float(t), int(len(diff))
 
 
 def main() -> int:
@@ -79,6 +106,7 @@ def main() -> int:
     cand, base = [m.strip() for m in a.models.split(",")][:2]
 
     cfg = load_config()
+    cost = cost_rate_from_cfg(cfg)   # D3：从 config.backtest 推导（≈0.0030）
     data_dir = Path(cfg["paths"]["data_dir"])
     store = SqliteStore(data_dir / cfg["paths"]["db_file"])
     panel = Path(a.panel) if a.panel else sorted(
@@ -109,13 +137,14 @@ def main() -> int:
             return 2
         preds[mv] = np.asarray(lgb_predict(resolve_model_path(row["path"], data_dir), frame),
                                dtype=float)
-    alphas = {mv: _daily_alpha(p, frame, target, k) for mv, p in preds.items()}
+    alphas = {mv: _daily_alpha(p, frame, target, k, cost) for mv, p in preds.items()}
 
     dates = alphas[cand].index.union(alphas[base].index)
     n = len(dates)
-    print(f"面板 {panel.name}  目标={target}  top-K={k}  共 {n} 个交易日")
+    print(f"面板 {panel.name}  目标={target}  top-K={k}  成本={cost:.5f}（config.backtest）  "
+          f"基准=当日中位数  共 {n} 个交易日")
     print(f"候选={cand}\n基线={base}\n")
-    print(f"{'区间':28s} {'天数':>5s} {'Δalpha':>10s} {'t':>7s} {'方向':>6s}")
+    print(f"{'区间':28s} {'天数':>5s} {'Δalpha':>10s} {'t(HAC20)':>9s} {'方向':>6s}")
     seg_t: list[float] = []
     for i, chunk in enumerate(np.array_split(np.asarray(dates, dtype=object), a.windows), 1):
         seg = chunk.tolist()

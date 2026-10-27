@@ -16,7 +16,8 @@ import threading
 import pandas as pd
 from aiq.data.industry import load_industry_map
 from aiq.data.point_in_time import PointInTimeView
-from aiq.features.pipeline import load_sentiment_by_date, compute_features
+from aiq.features.pipeline import (CRITICAL_COVERAGE_COLS, compute_features,
+                                   load_sentiment_by_date)
 from aiq.ml import registry
 from aiq.pipeline.stages._shared import CycleContext, CycleFatal, Stage
 
@@ -210,6 +211,34 @@ def _build_ind_state(ctx: CycleContext, asof) -> dict | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# 关键输入覆盖率检查（A2，2026-10-27 t1 数据审计 P0-2）
+# ---------------------------------------------------------------------------
+def _critical_coverage(features: pd.DataFrame | None, cfg: dict | None) -> dict:
+    """检查 CRITICAL_COVERAGE_COLS 的覆盖率（纯函数，便于单测）。
+
+    返回 {"threshold": float, "n_rows": int, "coverage": {col: 0~1},
+          "bad": {col: 覆盖率 < 阈值}}。
+    阈值读 ml.min_critical_coverage（默认 0.5）；是否致命由
+    ml.critical_coverage_fatal 在调用方决定（默认 false = 只 ERROR+落 app_state）。
+    """
+    ml = (cfg or {}).get("ml") or {}
+    try:
+        thr = float(ml.get("min_critical_coverage", 0.5))
+    except (TypeError, ValueError):
+        thr = 0.5
+    n = int(len(features)) if features is not None else 0
+    cov: dict[str, float] = {}
+    for _c in CRITICAL_COVERAGE_COLS:
+        if n == 0 or features is None or _c not in features.columns:
+            cov[_c] = 0.0
+        else:
+            cov[_c] = float(pd.to_numeric(features[_c], errors="coerce")
+                            .notna().mean())
+    return {"threshold": thr, "n_rows": n, "coverage": cov,
+            "bad": {c: v for c, v in cov.items() if v < thr}}
+
+
 class FeatureStage(Stage):
     name = "特征"
     fatal = True
@@ -334,6 +363,31 @@ class FeatureStage(Stage):
             features = add_extra_factors(features, ctx.cfg, ctx.store)
         except Exception as _e:  # noqa: BLE001
             logger.warning("额外因子计算失败（模型若依赖这些列，推理将缺列）: %s", _e)
+        # ---- 关键输入覆盖率门（A2，2026-10-27 t1 数据审计 P0-2）----
+        # 生产实证（2026-10-27）：daily_valuation 当日仅 12/5,524 行 →
+        # f_turnover / f_market_cap_log 覆盖率 4.8%（main gain 合计 21.83%）；
+        # daily_bar.amount 全 NULL → f_amt_z60/f_amt_z20 覆盖率 0%。这些列随后
+        # 被训练均值填充，周期却仍记 ok 并出信号 —— 静默降级。
+        # 现在：覆盖率不足 → ERROR + 明细 + 落 app_state('feature_coverage_degraded')；
+        # ml.critical_coverage_fatal=true 时才中止周期（默认 false，保交易连续性）。
+        _cov = _critical_coverage(features, ctx.cfg)
+        if _cov["bad"]:
+            _detail = "，".join(f"{c}={v:.1%}" for c, v in _cov["bad"].items())
+            logger.error(
+                "关键输入列覆盖率不足（阈值 %.0f%%）：%s（共 %d 行）——"
+                "这些列将被训练均值填充（A2）。检查 daily_valuation / amount 断供",
+                _cov["threshold"] * 100, _detail, _cov["n_rows"])
+            try:
+                _dstr = pd.Timestamp(getattr(ctx, "asof", ctx.now)) \
+                    .strftime("%Y-%m-%d")
+                ctx.store.execute(
+                    "INSERT OR REPLACE INTO app_state(k, v) VALUES(?, ?)",
+                    ("feature_coverage_degraded", f"{_dstr}|{_detail}"))
+            except Exception as _e:  # noqa: BLE001
+                logger.warning("覆盖率降级状态落库失败: %s", _e)
+            if bool(((ctx.cfg or {}).get("ml") or {})
+                    .get("critical_coverage_fatal", False)):
+                raise CycleFatal(f"关键输入列覆盖率不足：{_detail}")
         ctx.features = features
         ctx.prog("特征", 15, f"特征计算完成（{len(features)} 行）")
 

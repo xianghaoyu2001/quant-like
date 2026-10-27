@@ -15,7 +15,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from scipy.stats import spearmanr  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 
 from aiq.config import load_config  # noqa: E402
@@ -130,8 +129,16 @@ def main() -> int:
         train_pred = model.predict(tx)
         oos_pred = model.predict(ox)
         # 排序目标下 MAE 语义弱，改用秩相关 IC（与生产 P1-5 口径一致）
-        train_ic = float(spearmanr(train_pred, tr["ret_fwd_excess"]).statistic)
-        ic = float(spearmanr(oos_pred, oo["ret_fwd_excess"]).statistic)
+        # 2026-10-27 修复（审计 A13 / task-12 D13）：旧实现把全部 (date,symbol) 拍平做
+        # 混池 Spearman —— 分数跨日尺度漂移 + 日期样本不均会把 IC 算成"跨日排序"，
+        # 与生产 ic_valid（逐日截面 IC 再取均值）不可比。现统一逐日 IC 均值（eval_holdout）。
+        from aiq.ml.eval_holdout import daily_cs_ic
+        _tr_ic = daily_cs_ic(train_pred, tr["ret_fwd_excess"].to_numpy(),
+                             tr["date"].to_numpy())
+        _oo_ic = daily_cs_ic(oos_pred, oo["ret_fwd_excess"].to_numpy(),
+                             oo["date"].to_numpy())
+        train_ic = float(_tr_ic["ic_mean"]) if _tr_ic["ic_mean"] is not None else float("nan")
+        ic = float(_oo_ic["ic_mean"]) if _oo_ic["ic_mean"] is not None else float("nan")
         auc = None
         if oo["y_buy"].notna().sum() > 20:
             m = oo["y_buy"].notna()
@@ -147,6 +154,8 @@ def main() -> int:
         report = {"fold": i + 1, "train_until": dates[max(t_end - 1, 0)],
                   "oos_start": dates[min(t_end + h, len(dates) - 1)],
                   "train_ic": round(train_ic, 4), "oos_ic": round(ic, 4),
+                  "train_ic_days": int(_tr_ic["n_days"]),
+                  "oos_ic_days": int(_oo_ic["n_days"]),
                   "oos_auc": round(auc, 4) if auc else None,
                   "top20_ret": top_ret, "mkt_ret": mkt_ret, "spread": spread_ret,
                   "hit_rate": hit_rate, "topk_ret": top_k_ret}

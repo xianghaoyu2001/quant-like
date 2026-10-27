@@ -17,6 +17,35 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# 写入口径归一（A1，2026-10-27 t1 数据审计 P0-1：f_turnover 量纲 100 倍）
+# ---------------------------------------------------------------------------
+# DB 口径：daily_valuation.turnover_rate 是**小数**（0.0079 = 0.79%）。
+# baostock 的 turn 是**百分数**（0.79 = 0.79%）。2026-08-17 起 scripts/fetch_valuation.py
+# 的 --source baostock 分支把 turn 原样写进小数口径表 → 实盘 f_turnover 与训练差
+# 100 倍，被 scaler+clip 压成常数（该列主 seed gain 11.68%，top-2 特征失效）。
+# 这里登记"百分数口径"的源，是写入路径的唯一换算点；新增源必须在此登记。
+_PERCENT_TURNOVER_SOURCES = frozenset({"baostock"})
+
+
+def to_db_turnover_units(df: pd.DataFrame | None, source: str) -> pd.DataFrame | None:
+    """把某源估值数据的换手率归一到 DB 的小数口径（其它列不动，幂等）。
+
+    A1（2026-10-27 t1 数据审计 P0-1）：baostock turn 是百分数 → /100。
+    akshare 新浪 turnover 本身即小数，不在此列表（原样返回）。
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    if str(source) not in _PERCENT_TURNOVER_SOURCES:
+        return df
+    if "turnover_rate" not in getattr(df, "columns", ()):
+        return df
+    out = df.copy()
+    out["turnover_rate"] = pd.to_numeric(
+        out["turnover_rate"], errors="coerce") / 100.0
+    return out
+
+
 def fetch_valuation_akshare(symbol: str, start: str, end: str) -> pd.DataFrame:
     """akshare 百度接口逐日估值 → DataFrame(symbol, trade_date, pe_ttm, pb_mrq)。"""
     import akshare as ak

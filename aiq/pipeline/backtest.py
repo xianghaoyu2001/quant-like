@@ -52,6 +52,17 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
     cfg = cfg or load_config()
     store = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
     dv = registry.current_data_version()
+    # 审计 t1 A7（2026-10-27）：基准**代码撞车防护**——config 里 benchmark 只是一个
+    # 字符串，历史上配过 000688（实为国城矿业个股），当前生产库中 000905（厦门港务）
+    # /000852（石化机械）也是个股，而 000300 是唯一真指数且不在 instrument 表。
+    # 不校验的话回测会静默拿个股 K 线当"指数基准"→ 基准收益/超额/牛熊分段全失真。
+    # resolve_benchmark 命中个股/无行情时 logger.error 并回退 000300（不静默）。
+    from aiq.data.index_guard import resolve_benchmark
+    _bench_cfg = str(cfg.get("backtest", {}).get("benchmark", "000300"))
+    bench_sym, _bench_reason = resolve_benchmark(store, _bench_cfg)
+    if _bench_reason:
+        logger.error("回测基准 %s 校验未通过：%s（本次回测改用 %s）",
+                     _bench_cfg, _bench_reason, bench_sym)
     end = end or now().strftime("%Y-%m-%d")
     start = start or (pd.Timestamp(end) - pd.Timedelta(days=365 * 2 + 30)).strftime("%Y-%m-%d")
 
@@ -101,12 +112,14 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
 
     prog("回测", 70, "回测引擎撮合中（逐日回放）")
     result = bt_engine(cfg=cfg, signals=signals, bars_lookup=bars_by_symbol,
-                       benchmark=bars_by_symbol.get(cfg["backtest"]["benchmark"]),
+                       # 审计 t1 A7：用校验后的 bench_sym（撞码个股已回退 000300）
+                       benchmark=bars_by_symbol.get(bench_sym),
                        top_k=top_k, min_score=min_score, run_id=registry.gen_run_id())
     # P：0 信号路径——引擎提前返回空指标；基准收益/牛熊分段仍要报告
     # （"空仓躲过熊市 X%、踏空牛市 Y%"对照，供用户判断模型覆盖率之外的行情背景）
     if not result.metrics:
-        b0 = bars_by_symbol.get("000300")
+        # 审计 t1 A7：空信号路径同样用校验后的基准（原硬编码 000300 不感知配置）
+        b0 = bars_by_symbol.get(bench_sym)
         if b0 is not None and len(b0) >= 2:
             w = b0.copy()
             w["trade_date"] = w["trade_date"].astype(str)
@@ -126,7 +139,8 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
     # P：牛熊分段评估——按沪深300 vs MA20 把净值曲线分段（牛市段/熊市段各自收益），
     # 避免"熊市段难看、牛市段虚高"混在一起误导（6-7 月高波动熊市背景）
     try:
-        idx = bars_by_symbol.get("000300")
+        # 审计 t1 A7：牛熊分段也以校验后的基准为参照（原硬编码 000300）
+        idx = bars_by_symbol.get(bench_sym)
         if idx is not None and len(idx) >= 21:
             ic = idx.copy()
             ic["trade_date"] = ic["trade_date"].astype(str)
@@ -149,7 +163,8 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
             # P：0 信号路径（空仓）——用基准指数分段报告牛/熊市指数表现
             # （"空仓躲过熊市 X%、踏空牛市 Y%"对照，keys 用 bench_ 前缀区分）
             if not regime_split:
-                b0 = bars_by_symbol.get("000300")
+                # 审计 t1 A7：空仓分支的基准分段同样用校验后的 bench_sym
+                b0 = bars_by_symbol.get(bench_sym)
                 if b0 is not None and len(b0) >= 12:
                     bb = b0.copy()
                     bb["trade_date"] = bb["trade_date"].astype(str)

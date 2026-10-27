@@ -169,10 +169,17 @@ class TencentProvider:
                 if len(k) < 6 or k[0] in seen:
                     continue
                 seen.add(k[0])
+                # A4（2026-10-27 t1 数据审计 P1-2）：腾讯 ifzq 日线的 volume 单位是
+                # **手**（1 手 = 100 股），而库内其它源（东财/新浪/baostock，见
+                # _norm_em_bars 的 ×100）都是**股**。旧实现直接写入手值 → 该行
+                # volume 比真实值小 100 倍（实测 v1/v2 volume 比中位数 0.01，
+                # n=3,121），量比/量价相关/OBV 等 8 个在模特征出现 100 倍尖峰。
+                # 统一 ×100 换成股，与其它源对齐。
                 rows.append({
                     "symbol": symbol, "trade_date": k[0], "open": float(k[1]),
                     "close": float(k[2]), "high": float(k[3]), "low": float(k[4]),
-                    "volume": float(k[5]) if k[5] not in ("", None) else 0.0,
+                    "volume": (float(k[5]) * 100.0
+                               if k[5] not in ("", None) else 0.0),
                     "amount": None,
                 })
             if first <= start:
