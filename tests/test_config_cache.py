@@ -36,6 +36,8 @@ def test_signals_config_defaults():
     from aiq.config import load_config
     cfg = load_config()
     sig = cfg["signals"]
+    # 2026-10-27 审计 C2/C9（K=5 是集中度最差角落 + 资金利用率 21%）：仓位口径
+    # 改为 K=10 × 5% ≈ 50% 名义敞口，单只上限随之下调。断言跟随配置口径。
     assert sig["position_frac"] == 0.05
-    assert sig["max_frac"] == 0.15
-    assert sig["top_k_recommend"] == 5
+    assert sig["max_frac"] == 0.08
+    assert sig["top_k_recommend"] == 10

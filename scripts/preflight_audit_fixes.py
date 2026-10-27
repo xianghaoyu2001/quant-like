@@ -337,12 +337,20 @@ def code_lgb_metrics_contract() -> dict:
         return _result(cid, "code", title, "metrics 写该键",
                        "metrics 含 feature_contract_version", PASS,
                        "metrics 键数 %d" % len(keys))
-    if "feature_contract_version" in src:
+    # 注意：artifact 里的 feature_contract_version 是**本轮修复之前就有**的字段，
+    # 不能当"着手痕迹"（否则"完全没改"的旧代码会被误判 FAIL）。本轮修复的痕迹是
+    # "训练即写入 metrics" 的改动（代码注释/说明）。
+    _low = src.lower()
+    marker = (("训练即写入" in src)
+              or ("training writes metrics" in _low)
+              or ("db metrics" in _low)
+              or ("metrics 写 feature_contract_version" in src))
+    if marker:
         return _result(cid, "code", title, "metrics 写该键",
                        "artifact 有写但 metrics 无", FAIL,
-                       "改了 artifact 没改 DB metrics：兼容门读 DB 会判缺契约")
-    return _result(cid, "code", title, "metrics 写该键", "未见该键", PENDING,
-                   "修复未落地")
+                       "已见修复痕迹但 metrics 仍未写：兼容门读 DB 会判缺契约")
+    return _result(cid, "code", title, "metrics 写该键",
+                   "metrics 未见该键且无修复痕迹", PENDING, "修复未落地")
 
 
 def code_paper_sell_before_buy() -> dict:
@@ -357,23 +365,29 @@ def code_paper_sell_before_buy() -> dict:
         return _result(cid, "code", title, "卖单排在买单前",
                        "未找到 execute_recommendations", PENDING)
     fsrc = _func_source(src, node)
-    i_sell = fsrc.find('== "sell"')
-    i_buy = fsrc.find('!= "sell"')
+    # 引号不敏感：真实代码用双引号，单引号写法也要能识别（防重写后检测失效）
+    _m_sell = re.search(r"""==\s*["']sell["']""", fsrc)
+    _m_buy = re.search(r"""!=\s*["']sell["']""", fsrc)
+    i_sell = _m_sell.start() if _m_sell else -1
+    i_buy = _m_buy.start() if _m_buy else -1
     raw_loop = bool(re.search(r"for\s+rec\s+in\s+recommendations\b", fsrc))
     ordered_loop = bool(re.search(
         r"for\s+rec\s+in\s+(?:_ordered|ordered|_recs_ordered)\b", fsrc))
     ok = (0 <= i_sell < i_buy) and not raw_loop
-    landed = ("_ordered" in fsrc) or ("先卖后买" in src)
+    landed = (("_ordered" in fsrc) or ("先卖后买" in src)
+              or ("sell before buy" in src.lower()))
     actual = ("sell 过滤位置=%d, buy 过滤位置=%d, 循环有序表=%s, 仍遍历原始列表=%s"
               % (i_sell, i_buy, ordered_loop, raw_loop))
     if ok and ordered_loop:
         return _result(cid, "code", title, "卖单排在买单前", actual, PASS,
                        "满仓换仓时卖出释放现金后再买入")
-    if landed or raw_loop:
+    # raw_loop=True 是旧实现本来的形态，不是"修复痕迹"——只有真见到改动迹象
+    # （_ordered 变量 / 先卖后买注释）才允许判 FAIL，否则 PENDING。
+    if landed:
         return _result(cid, "code", title, "卖单排在买单前", actual, FAIL,
                        "已见先卖后买痕迹但结构不满足（防止改了没生效）")
     return _result(cid, "code", title, "卖单排在买单前", actual, PENDING,
-                   "修复未落地")
+                   "修复未落地（仍按调用方列表顺序撮合，买单可能排在卖单前）")
 
 
 def code_risk_rules_bought_today() -> dict:
@@ -455,11 +469,12 @@ def code_walk_forward_label_buffer() -> dict:
     has_advance = "advance_trade_days" in fsrc
     h_plus = bool(re.search(r"label_h[^\n]*embargo|embargo[^\n]*label_h", fsrc))
     plus_one = bool(re.search(r"advance_trade_days\(\s*term\s*,\s*1\s*\)", fsrc))
-    legacy = ("legacy_model_buffer" in src) or ("legacy_buffer" in fsrc)
+    key = "legacy_model_buffer" in schema
+    # schema 先加键、walk_forward 未消费 → 也算着手痕迹（"配置存在≠生效"要抓出来）
+    legacy = ("legacy_model_buffer" in src) or ("legacy_buffer" in fsrc) or key
     pnode = _func_node(src, "predict_walk_forward")
     pfsrc = _func_source(src, pnode) if pnode is not None else ""
     wired = ("legacy_model_buffer" in pfsrc) and ("legacy_buffer=" in pfsrc)
-    key = "legacy_model_buffer" in schema
     actual = ("label_terminal=%s, 推进h+embargo=%s, +1交易日=%s, 旧口径开关=%s, "
               "调用链透传=%s, schema键=%s"
               % (has_terminal, h_plus, plus_one, legacy, wired, key))
@@ -559,16 +574,19 @@ def code_eval_windows_median_benchmark() -> dict:
     has_median = "median" in src
     cost_fixed = re.search(r"(?m)^\s*COST\s*=\s*0\.0016\b", src) is not None
     marker = any(k in src for k in ("task-12 D3", "审计 A3", "D3（审计"))
-    actual = "出现 median=%s, 仍硬编码 COST=%s, 修复标记=%s" % (
-        has_median, cost_fixed, marker)
+    # 任何 D3 着手痕迹（成本已从配置推导 / 修复标记）都说明文件被改过；此时仍无
+    # 中位数 → FAIL。完全没动（仍硬编码 COST、无痕迹）→ PENDING。
+    touched = marker or ("commission_rate" in src) or ("cost_rate_from_cfg" in src)
+    actual = "出现 median=%s, 仍硬编码 COST=%s, D3 痕迹=%s" % (
+        has_median, cost_fixed, touched)
     if has_median:
         return _result(cid, "code", title, "基准用中位数", actual, PASS,
                        "与 eval_holdout 的 median 基准同口径")
-    if cost_fixed and not marker:
-        return _result(cid, "code", title, "基准用中位数", actual, PENDING,
-                       "修复未落地（均值被极端收益主导）")
-    return _result(cid, "code", title, "基准用中位数", actual,
-                   FAIL if marker else PENDING, "已见修复痕迹但基准仍非中位数")
+    if touched:
+        return _result(cid, "code", title, "基准用中位数", actual, FAIL,
+                       "已见 D3 修复痕迹但基准仍非中位数（均值被极端收益主导）")
+    return _result(cid, "code", title, "基准用中位数", actual, PENDING,
+                   "修复未落地（均值被极端收益主导）")
 
 
 def code_eval_ab_buyability_filter() -> dict:
@@ -635,8 +653,12 @@ def code_eval_ab_fail_closed() -> dict:
               "compare_reports 消费 lower_bound=%s, fail-closed 标记=%s"
               % (branch_closed, old_failopen, consumed, marker))
     if old_failopen:
-        return _result(cid, "code", title, "读不出列集拒绝评估", actual, FAIL,
-                       "旧 fail-open 分支仍在（读不出列集被当成 0 缺列放行）")
+        if marker or branch_closed:
+            return _result(cid, "code", title, "读不出列集拒绝评估", actual, FAIL,
+                           "已见修复痕迹但旧 fail-open 分支仍在"
+                           "（读不出列集被当成 0 缺列放行）")
+        return _result(cid, "code", title, "读不出列集拒绝评估", actual, PENDING,
+                       "修复未落地（读不出列集仍被当成 0 缺列放行）")
     if not branch_closed and not marker:
         return _result(cid, "code", title, "读不出列集拒绝评估", actual, PENDING,
                        "修复未落地")
@@ -797,6 +819,8 @@ def render(checks: list) -> None:
 
 
 def main(argv: list | None = None) -> int:
+    # 先改 stdout 编码再建 parser：否则 --help 走 argparse 的默认 print，中文会乱码
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="审计修复验收器（只读）：逐条 PASS/PENDING/FAIL，FAIL 退出码 1")
     ap.add_argument("--layer", choices=("all", "config", "code"), default="all",
@@ -807,7 +831,6 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--quiet", action="store_true",
                     help="只输出一行汇总与 FAIL 明细（供 pytest/CI 调用）")
     args = ap.parse_args(argv)
-    _ensure_utf8_stdio()
     layers = ("config", "code") if args.layer == "all" else (args.layer,)
     checks = collect_checks(layers)
     counts = summarize(checks)

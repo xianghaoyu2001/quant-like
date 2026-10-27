@@ -586,6 +586,8 @@ def test_train_on_all_does_not_emit_fake_oos(train_store, tmp_path):
 
     assert m.get("trained_on_test") is True
     assert m.get("deploy_has_independent_oos") is False
+    # R12 连带：refit_excludes_test 不能恒为 True（消费方按它判断是否见过 test）
+    assert m.get("refit_excludes_test") is False
     assert m.get("ic_test_is_for_deployed_file") is False, (
         "train_on_all 下 test 已进训练，不能标成部署文件的独立 OOS")
     assert m.get("ic_test_refit") is None, (

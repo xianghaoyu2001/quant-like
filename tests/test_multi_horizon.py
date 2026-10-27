@@ -172,6 +172,10 @@ def _cfg(tmp_path, horizons) -> dict:
             # 关闭质量门：本测试验的是多周期管线，不是信号强弱（合成数据
             # 的 ic_test 可能落在门槛边缘，导致偶发不注册 → 测试不稳定）
             "min_auc": 0.0, "min_ic": -1.0, "min_best_iteration": 1,
+            # 2026-10-27 审计 B9：生产新增 min_test_days=60（防小样本偶发高 IC）。
+            # 本测试用合成数据、test 段只有 ~16 天 → 必须显式关闭该门，
+            # 否则模型被拒注册、combo_ic_test 恒 None（测试验的是多周期管线）。
+            "min_test_days": 0,
             "tune": {"enabled": False},
             "lgb_params": {
                 "n_estimators": 60, "learning_rate": 0.1, "num_leaves": 15,

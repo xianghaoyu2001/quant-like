@@ -1303,7 +1303,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                "selection_best_iteration": terminal_it,
                                "cv_best_iteration": cv_it or None,
                                "refit_tree_count_source": tree_count_source,
-                               "refit_excludes_test": True,
+                               # R12（2026-10-27 t2 审计）：train_on_all 时回灌**含**
+                               # test，这个布尔值不能再恒为 True（消费方按它判断
+                               # "部署文件是否见过 test"）。
+                               "refit_excludes_test": (not _use_test),
                                "train_end_date": str(full_df["date"].max()),
                                # ---- P0-3 口径标注 ----
                                "metrics_provenance": "inherited_from_selection_model",

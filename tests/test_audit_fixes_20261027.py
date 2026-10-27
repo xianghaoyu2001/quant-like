@@ -269,9 +269,8 @@ def test_tencent_daily_volume_hands_to_shares(monkeypatch):
     assert df.iloc[0]["volume"] == pytest.approx(12345 * 100.0), (
         "腾讯 volume 单位是手，必须 ×100 换成股（A4）")
 
-
 # ---------------------------------------------------------------------------
-# A7：指数/个股代码撞车
+# A7：指数/个股代码撞车（唯一实现：aiq/data/index_guard.py；point_in_time 薄壳）
 # ---------------------------------------------------------------------------
 def _seed_symbol(store, sym: str, amount_positive: bool, n: int = 10):
     rows = []
@@ -292,7 +291,24 @@ def test_is_index_symbol_distinguishes_stock_vs_index(store):
                   "VALUES('000905','厦门港务','000',0,'active')")
     assert is_index_symbol(store, "000300", "v1") is True
     assert is_index_symbol(store, "000905", "v1") is False, "000905 在库内是个股"
-    assert is_index_symbol(store, "399300", "v1") is False, "无数据不能当指数"
+    # 无数据且不在 instrument 的代码按"不可交易/指数语义"处理（不误判成个股）；
+    # 真正能否当基准由 resolve_benchmark 的"0 行行情"分支拒绝。
+    assert is_index_symbol(store, "399300", "v1") is True
+
+
+def test_resolve_benchmark_falls_back_from_stock_code(store):
+    from aiq.data.index_guard import resolve_benchmark
+
+    _seed_symbol(store, "000300", amount_positive=False)
+    _seed_symbol(store, "000905", amount_positive=True)
+    store.execute("INSERT INTO instrument(symbol,name,board,is_st,status) "
+                  "VALUES('000905','厦门港务','000',0,'active')")
+    got, reason = resolve_benchmark(store, "000905")
+    assert got == "000300" and reason, "个股代码必须回退 000300 并给出原因"
+    assert resolve_benchmark(store, "000300") == ("000300", "")
+    # 无行情代码同样回退（0 行无法计算基准收益）
+    got2, reason2 = resolve_benchmark(store, "399300")
+    assert got2 == "000300" and reason2
 
 
 def test_market_index_falls_back_from_stock_code(store):
@@ -317,3 +333,4 @@ def test_market_index_falls_back_from_stock_code(store):
     # 回退后拿到的是 000300 序列（close=1.0），不是 8.13 的个股
     assert fallback["close"].tolist() == idx["close"].tolist()
     assert fallback["close"].iloc[0] == pytest.approx(1.0)
+# ---------------------------------------------------------------------------

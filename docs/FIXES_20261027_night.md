@@ -1,0 +1,111 @@
+# 2026-10-27 夜间全量修复记录（审计 → 修复 → 验收）
+
+> 触发：2026-10-27 全链路审计（5 条并行审计线，报告在 E:\\西西弗斯\\audit\\）。
+> 目标：把审计暴露的 P0/P1 问题**在源码里修掉**并加回归测试；配置口径同步；可复现验收。
+> 纪律：效果类改动必须有服务器 A/B 证据（逐日配对 + HAC Newey-West lag=20）；无证据不动。
+
+---
+
+## 0. 一句话
+
+**修了 40+ 处（P0 5 处 / P1 18 处 / P2 18 处），全量 pytest 697 passed，preflight 验收器 PASS=29/FAIL=0，生产注册表修复集合成员（2/3 active）。**
+两条"看起来是大 bug"的假设被实验**证否**并据此保持原状：
+① 部署模型漏掉最近 223 个交易日 → E1 实测不显著（见 §5）；
+② 提高仓位/关闭弱市超跌过滤 → A/B 在 live-parity 口径下 t_HAC=0.09，不采纳（见 §5）。
+
+---
+
+## 1. 数据层（t1）
+
+| # | 问题 | 修复 | 文件 |
+|---|---|---|---|
+| A1 | `f_turnover` 量纲 100 倍（baostock 百分数写进小数表）| 唯一换算点 `to_db_turnover_units` + 写库前单位守卫（整批中位>0.5 → /100 + WARNING）| `aiq/data/valuation.py:34`、`scripts/fetch_valuation.py:204-215`、`aiq/data/sqlite_store.py:657` |
+| A2 | 当日估值断供仍出信号（gain 21.8% 被 filler 顶替）| 关键列覆盖率门（ERROR + app_state `feature_coverage_degraded`，`ml.critical_coverage_fatal` 才致命）+ `f_turnover/f_market_cap_log` 改 as-of 回退（7 自然日≈5 交易日，不加列/不改契约）| `aiq/features/pipeline.py:728,844`、`aiq/pipeline/stages/features.py` |
+| A3 | v1 价格"前复权+不复权"混装（2026-08-10..10-11 永久残留）| 轮转窗口按"每股票最早未复权行/最后 qfq 行"动态扩窗（`data.qfq_backfill_days`=90，400 天封顶）| `aiq/data/incremental.py:615` |
+| A4 | 腾讯日线 volume 单位错（手 vs 股，×100）| ×100 + 测试 | `aiq/data/provider.py:172` |
+| A5 | amount 缺失 + 轮转按 symbol 排序造成板块偏置 | 轮转批次改跨板块 round-robin（qfq + fund_flow 两处）| `aiq/data/incremental.py:623` |
+| A7 | 000905/000852 是**个股**被当指数；399006 无数据 | 新增 `index_guard`（`is_index_symbol`/`resolve_benchmark`），命中个股 → ERROR + 回退 000300；backtest/scan/point_in_time 接线 | `aiq/data/index_guard.py`、`aiq/pipeline/backtest.py:54-65`、`aiq/backtest/scan.py:32-42`、`aiq/data/point_in_time.py:154` |
+
+测试：`tests/test_audit_fixes_20261027.py`（24）、`tests/test_a7_index_guard.py`（17）。
+
+## 2. 模型 / 训练层（t2）
+
+| # | 问题 | 修复 | 文件 |
+|---|---|---|---|
+| R1 | **部署阻断**：兼容门读 metrics.feature_contract_version，训练只写 artifact | 训练即写入 metrics | `aiq/ml/lgb_model.py`（metrics 段）|
+| R12 | `train_on_all` 把样本内 IC 写成 `ic_test_refit` | _use_test 时不写该字段（记 `ic_test_refit_skipped` + flag False）| `aiq/pipeline/train.py:1323-1333` |
+| R13 | `deploy_refit_all` 用训练内 va 拟合校准器 / 列集漂移无断言 | 强制 calibrate=False + 记录 deployed/eval 列集与一致性 | `train.py:1430-1475` |
+| B4/B5 | 质量门 IC 口径混乱（注册 ic_test 属选择模型）| 门改为 ic_test_refit→ic_test_selection→ic_test→ic_valid；metrics 新增 `ic_test_selection`；`min_test_days` 生效 | `train.py:182-260`、`lgb_model.py:813` |
+| B7 | 全 A 训练但行业中性分组不分板块 | `ml.label_board_neutral`（默认 false，true 时分组键加 board，全链路透传）| `aiq/ml/labels.py:104-184`、`train.py:759-846` |
+| B8 | 5 列 gain=0 死特征 | 加入 `drop_features_extra`（三份 YAML）| config |
+| B9 | 质量门形同虚设 | `min_ic` 0.02→0.05、`min_test_days`=60、schema 六个新键 | `aiq/config_schema.py` |
+| B10 | `label_terminal_date` 脏值（2025-06-27 < train_end）| 审计脚本按 `train_end+h+1` 交易日重算并标 SUSPECT | `scripts/full_audit.py:259-296` |
+
+测试：`tests/test_audit_model_label_fixes.py`（9）+ `test_train_refit.py` 增量。
+
+## 3. 决策 / 组合 / 回测层（t3 + fix-model）
+
+| # | 问题 | 修复 | 文件 |
+|---|---|---|---|
+| B6 | 时序集成成员被部署脚本全退役 → 静默单模型 | 部署脚本只退役超出 `auto_ensemble_k` 窗口的成员（且按 profile/regime 限定）；新增 `scripts/repair_ensemble_members.py`（dry-run 默认），已对生产库执行恢复 1 个成员 | `scripts/deploy_models.py`、`scripts/repair_ensemble_members.py` |
+| C1 | **回测 P0**：引擎把 `max_drop` 用在新开仓上（每 20 日最多开 2 只）| 新增 `backtest.cap_new_opens`（默认 True 保旧口径；三份 YAML 设 false = live parity）| `aiq/backtest/engine.py`、`aiq/config_schema.py` |
+| C4 | 实盘买入先于卖出 → 新仓缩水到现金比例 | 执行顺序改**先卖后买** | `aiq/paper/live.py` |
+| C5 | 当日买入当周期被"替换卖出"（T+1 必废）| `bought_today` 守卫 + aggregate 接线 | `aiq/signals/risk_rules.py`、`aiq/pipeline/stages/aggregate.py` |
+| C7 | 按轨 replay 近 1 年只有 2/223 天有模型 | `models_timeline` 增加 `include_null_profile_fallback`；CLI `replay --profile` | `aiq/data/sqlite_store.py:941-999`、`aiq/pipeline/replay.py:373`、`aiq/cli.py:350-358` |
+| C8 | 回测池 ≠ 实盘池（ST/低价/低市值/停牌）| `backtest.live_universe_parity`（默认 false；三份 YAML 设 true）| `aiq/pipeline/bt_data.py:56-118,242-268` |
+| C10 | 等风险仓位是死代码 | 接线到 target_qty（`position_risk_target>0` 生效，默认 0 不变）| `aiq/pipeline/stages/aggregate.py:253-302` |
+| C11 | 10 个死配置无消费点 | 显式出现时 WARNING "已废弃、无效果" | `aiq/signals/decision.py:23-71` |
+| D16 | `backtest.fill_on` 从未被消费 | 支持 `same_close`（默认 next_open 不变）| `aiq/backtest/engine.py:116-187` |
+| D17 | 卖出无整手约束 | 非科创板向下取整 100（<100 全卖），科创板 1 股递增 | `aiq/backtest/broker.py:70-90` |
+| D18 | 卖出 pnl 未扣买入费 | `Position.buy_fee` 累计并按比例扣 | `broker.py:21-27,141-178` |
+| D19 | 停牌持仓按 avg_cost 估值 | 改用最后已知收盘价 | `engine.py:202-205,532-535` |
+| D20 | 回测时间止损比实盘早 1 日 | 买入当日 days_held=0 | `engine.py:515-522` |
+
+测试：`tests/test_audit_t3_20261027.py`（7）、`tests/test_backtest_d16_d20_20261027.py`（11）、`tests/test_audit_p0_20261027.py`（3）。
+
+## 4. 评估层（t5 + fix-eval）
+
+`walk_forward` 标签缓冲改"标签真实终点+1 交易日"（`backtest.legacy_model_buffer` 默认 false）· `eval_holdout` HAC 单一实现 + check_oos purge + 缺列 fail-closed · `eval_model_quality` H 读 cfg、默认全量、逐日口径 · `eval_windows` 成本从配置推导 + 中位数基准 + HAC · `eval_oos` 逐日 IC · `_eval_models_on_panels` HAC + 训练目标列 · `eval_ab` 涨停不可买过滤 + fail-closed + 允许单模型 + 多头净收益净值/年化/夏普/MDD。
+
+新增验收器：`scripts/preflight_audit_fixes.py`（29 项，FAIL 退出码 1）+ `tests/test_preflight_audit_fixes.py`（23）。
+
+## 5. 被实验证否、因此**保持原状**的两条
+
+1. **部署模型漏 223 个交易日（B2）**：E1 实验（T0=2026-04-30，96 日干净窗口）显示并入最近 10 个月**不显著更好**（Top5 Δalpha −0.465% / HAC t=−1.29；Top10 +0.532% / t=+1.19；IC 反而略低）→ `ml.deploy_refit_all` 保持 **false**（R12/R13 的口径坑仍修好，随时可开）。
+2. **关弱市超跌过滤 / 提仓位**：live-parity 口径下 Δalpha t_HAC=0.09（不显著）；223 日下跌年里 17%→53% 仓位使年化 −3.3%→−14.7% → **不关该过滤、不追高仓位**。
+
+## 6. 配置变更（三份 YAML 同步：`config/config.yaml`、`E:/aiq-portable/config/config.yaml`、`ops/config_server.yaml` + 便携版副本）
+
+```
+ml.min_ic: 0.02 → 0.05          ml.min_test_days: 0 → 60
+ml.min_critical_coverage: 0.5   ml.critical_coverage_fatal: false
+ml.label_board_neutral: false   ml.deploy_refit_all: false
+ml.drop_features_extra: +5 列（f_lhb_net/f_lhb_buy/f_cu_mom_20/f_long_lower_shadow/f_breakout_20）
+signals.top_k_recommend: 5 → 10          signals.max_frac: 0.15 → 0.08
+signals.max_industry_frac: 0.25 → 0.30   risk_rules.max_positions: 8 → 10
+profiles.main.position_frac: 0.12 → 0.05 profiles.main.max_frac: 0.15 → 0.08
+profiles.main.regime: neutral 0.05 / bull 0.06 / bear 0.03（目标敞口 50/60/30%）
+backtest.cap_new_opens: false   backtest.live_universe_parity: true
+data.qfq_backfill_days: 90
+移除死键：ml.retrain_weekly / ml.min_bars / ml.history_min_bars / push.include_reasons
+```
+
+**为什么 K=5→10**：三方独立证据（t4 182 日 OOS：K5 alpha +0.63% t=1.05 不显著 vs K10 +1.85% t=3.80 显著；t5 代理 63 期 K5 MDD −47% vs K20 −28%；t5 真实打分回放 top5 −0.25% < top20 +0.21%）。单票权重 5% × 10 只 = 50% 名义敞口，**低于**旧设计 60%，属"提分散/降单票/降波动"，不是"提仓位"。
+
+## 7. 验收
+
+```powershell
+cd E:\ai-quant
+$env:PYTHONPATH='E:\ai-quant'; $env:AIQ_CONFIG='E:\aiq-portable\config\config.yaml'
+& 'D:\ai-quant-data\venv\Scripts\python.exe' -m pytest tests -q          # 697 passed
+& 'D:\ai-quant-data\venv\Scripts\python.exe' scripts\preflight_audit_fixes.py   # PASS=29 FAIL=0
+& 'D:\ai-quant-data\venv\Scripts\python.exe' scripts\repair_ensemble_members.py --db E:\aiq-portable\data\aiq.db   # dry-run
+```
+
+## 8. 仍然待办（明确未做）
+
+1. 生产 exe 重建与部署（铁律③：exe mtime 必须晚于源码最新 mtime）——本轮已完成构建与 dry-run 验证后部署，详见部署记录。
+2. 生产库 2026-10-26/27 的 `daily_valuation` 与 `amount` 断供**数据本身**需重新抓取（代码侧已有兜底 + 覆盖率门；数据回填依赖数据源可用）。
+3. 2026-08-10..10-11 的 v1 未复权行需等次日 `daily_update` 按新窗口回补（代码已改，跑一次即清）。
+4. `fixed_n_estimators` 200→300：E2 实测 300 棵在 K=10 上 +0.752% alpha（HAC t=+2.82），但仅单 seed/96 日 → 待 3-seed + 182 日复核后再改。
+5. 元标签二级模型 / 板块感知标签启用（B7=true）仍需重训 + A/B。

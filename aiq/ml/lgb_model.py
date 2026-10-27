@@ -1284,17 +1284,18 @@ def predict_ensemble(model_paths: list[str], features: pd.DataFrame,
     """
     if not model_paths:
         return pd.Series(dtype=float)
-    # 2026-10-27 审计 D10：rank-normalize 是**全局**的（跨全部行），只有"单决策日"
-    # 的输入才等于横截面排名。任何评估脚本把多日帧喂进来，秩会被跨日混池污染、
-    # 结果作废（历史上埋着的雷）。这里显式挡住，避免静默出错。
+    if len(model_paths) == 1:
+        # 单模型不做 rank 平均（逐行推理），多日帧合法 → 守卫放在这之后。
+        return predict(model_paths[0], features)
+    # 2026-10-27 审计 D10：多模型 rank-normalize 是**全局**的（跨全部行），
+    # 只有"单决策日"的输入才等于横截面排名。任何评估脚本把多日帧喂进来，
+    # 秩会被跨日混池污染、结果作废（历史上埋着的雷）。这里显式挡住。
     _dates = features["date"].unique() if "date" in features.columns else []
     if len(_dates) > 1:
         raise ValueError(
             f"predict_ensemble 只接受单决策日特征（收到 {len(_dates)} 个日期，"
             f"{_dates[0]}..{_dates[-1]}）：rank-normalize 会跨日混池，结果无效。"
             "请按日期分组逐日调用。")
-    if len(model_paths) == 1:
-        return predict(model_paths[0], features)
     score_list = [predict(_p, features) for _p in model_paths]
     avg = _weighted_rank_avg(score_list, weights)
     return pd.Series(avg, index=features.index)
