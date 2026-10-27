@@ -5,7 +5,28 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from apscheduler.executors.pool import ThreadPoolExecutor
+# 2026-10-28 事故兜底：PyInstaller 打包若漏了 dist-info，apscheduler 顶层会执行
+#   release = importlib.metadata.version("APScheduler").split("-")[0]
+# 而冻结环境下 version() 返回 None（不抛 PackageNotFoundError）→ AttributeError，
+# 调度器直接起不来（生产 01:41 实测）。spec 已加 copy_metadata('APScheduler') 作为
+# 正解；这里再加一层防御：仅在版本号返回 None/异常时兜底成 "3.5.0"，不改正常行为。
+import importlib.metadata as _importlib_metadata
+
+_orig_version = _importlib_metadata.version
+
+
+def _version_or_default(name: str, default: str = "3.5.0") -> str:
+    """冻结包里 version() 可能返回 None/抛异常；apscheduler 顶层不处理 None。"""
+    try:
+        v = _orig_version(name)
+    except Exception:  # noqa: BLE001 - 任何异常都退回默认值，绝不让打包差异搞挂调度器
+        return default
+    return v if isinstance(v, str) and v else default
+
+
+_importlib_metadata.version = _version_or_default  # type: ignore[assignment]
+
+from apscheduler.executors.pool import ThreadPoolExecutor  # noqa: E402
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
