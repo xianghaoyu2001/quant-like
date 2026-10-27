@@ -104,3 +104,39 @@ ssh fox-c03 "cd /home/xianghaoyu/ai-quant && PYTHONPATH=. AIQ_CONFIG=/home/xiang
 4. **元标签二级模型**：代码完整、从未评估；需先回填多年历史预测。
 5. 环境一致性：模型 pickle 自 sklearn 1.7.2、exe 内 1.9.0 → 下次重训统一环境。
 6. `revenue_yoy` 极端值清洗、北交所数据源缺失（baostock 不支持 920xxx）。
+
+---
+
+## 8. 最终验收（2026-10-28 02:10，第二轮部署后）
+
+### 8.1 目标四要素 × 交付证据
+
+| 目标 | 交付 | 证据位置 |
+|---|---|---|
+| ① 找错 + 影响范围/严重度 | 41 条（P0 5 / P1 18 / P2 18），每条含影响/严重度/证据 | 本文件 §2；6 篇分线报告 `docs/audit_20261027/` |
+| ② 第一性原理 + 服务器 A/B（逐日配对 HAC） | K=10 三源证据；树数 200 vs 300（KEEP 200，t=+1.41）；新代码重训 vs 在役（KEEP_CURRENT，Δ−0.39%，t=−1.10）；E1 模型老化证否 | 本文件 §3/§4；t4 §3.5/§3.6 |
+| ③ 荐股/决策算法 + 真实市况 | K=10、仓位 0.05/0.08/10 只、regime 门、weak_extreme_drawdown 保留（实证更优）、卖先于买、bought_today 防重复买 | 本文件 §2/§5；配置三份同步 |
+| ④ 修复+单测+可复现+报告 | 41 条修复落地；**719 passed / 1 deselected / 0 failed**；preflight PASS=29；两次生产部署（21:29、01:52）；GitHub `main` 全程推送 | 本文件 §5/§6；`docs/FIXES_20261027_night.md` |
+
+### 8.2 生产最终状态（可复核）
+
+```powershell
+# exe 指纹与运行进程
+(Get-FileHash 'E:\aiq-portable\aiq.exe' -Algorithm SHA256).Hash   # FB5991A2A60F5DC5…
+Get-CimInstance Win32_Process | ? { $_.ExecutablePath -like '*aiq*' }
+# 调度器日志（应看到 SimpleScheduler 启动 + 作业表）
+Get-Content 'E:\aiq-portable\data\logs\scheduler_console.log' -Tail 5
+# 生效配置
+& 'E:\aiq-portable\aiq.exe' status
+# 数据新鲜度
+& 'D:\ai-quant-data\venv\Scripts\python.exe' -c "import sqlite3;c=sqlite3.connect('file:E:/aiq-portable/data/aiq.db?mode=ro',uri=True);print(c.execute('select max(trade_date) from daily_bar').fetchone())"
+```
+
+### 8.3 已知限制（有意保留 / 待办）
+
+1. **P1 日频特征缓存默认关闭**：16GB 生产机冷跑 +41% 内存会 OOM（实测被终止）；内存可控版（分片）在研，验证通过前不开。
+2. **新代码重训模型未替换在役**：182 日功效不足（|t|=1.10），需 400 日窗口再判；在役 133140 目前各项指标最优。
+3. **注释瘦身未做**：aiq/ 30% 行数是事故注释，属资产；迁移到 docs/LESSONS.md 需逐文件 review，排后续。
+4. **S2 第 2 组**（5 个无测试覆盖的 eval 脚本）未合并：先补冒烟测试再动。
+5. **未评估方向**：meta-labeling、`label_board_neutral=true`、分钟级因子（无分钟数据）。
+6. **打包陷阱已记录**：apscheduler 元数据必须 copy_metadata，否则调度器起不来（01:41 事故）。
