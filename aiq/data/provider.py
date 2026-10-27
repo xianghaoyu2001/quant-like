@@ -92,10 +92,8 @@ def _note_capability_gap(source: str, field: str) -> None:
         source, field, sorted(SOURCE_CAPABILITIES.get(source, set())))
 
 
-def source_has_field(source: str, field: str) -> bool:
-    """该源是否声明提供该字段（未声明的源按"未知=不保证"处理）。"""
-    caps = SOURCE_CAPABILITIES.get(str(source))
-    return bool(caps) and str(field) in caps
+# 2026-10-28（S4 死代码清理）：source_has_field 已删除——零引用；
+# 能力契约的唯一消费点是 _note_capability_gap（降级告警），不需要该公共查询壳。
 
 
 class TencentProvider:

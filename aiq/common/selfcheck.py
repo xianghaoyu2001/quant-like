@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 import pathlib
 import shutil
 
@@ -106,5 +105,5 @@ def check(cfg: dict, store) -> dict:
     return out
 
 
-def check_json(cfg: dict, store) -> str:
-    return json.dumps(check(cfg, store), ensure_ascii=False, indent=2)
+# 2026-10-28（S4 死代码清理）：check_json 已删除——零引用（脚本直接 json.dumps
+# check(...)）；同时移除仅为它服务的顶层 import json。

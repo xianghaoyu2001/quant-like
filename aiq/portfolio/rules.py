@@ -112,11 +112,8 @@ def exit_reasons(*, close: float, avg_cost: float | None, peak: float | None,
     return reasons
 
 
-def should_replace(holding_score: float | None, new_min_score: float) -> bool:
-    """不卖高买低：holding_score 为 None 或 < new_min_score 才替换。"""
-    if holding_score is None:
-        return True
-    return float(holding_score) < new_min_score
+# 2026-10-28（S4 死代码清理）：should_replace 已删除——零引用。"不卖高买低"
+# 的语义已由调用方的分数比较（risk_rules / aggregator）直接表达。
 
 
 def free_slots(n_hold: int, n_sell: int, max_positions: int) -> int:

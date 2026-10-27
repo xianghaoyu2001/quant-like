@@ -64,13 +64,8 @@ class PointInTimeView:
             df = df[df["trade_date"] <= cutoff]
         return df.sort_values("trade_date").reset_index(drop=True)
 
-    def bars_many(self, symbols: Sequence[str]) -> pd.DataFrame:
-        frames = [self.bars(s) for s in symbols]
-        frames = [f for f in frames if not f.empty]
-        if not frames:
-            return pd.DataFrame()
-        return pd.concat(frames, ignore_index=True)
-
+    # 2026-10-28（S4 死代码清理）：bars_many 已删除——零引用。批量加载统一走
+    # bars_bulk_map（单次 SQL + as-of 过滤，见 2026-09-16 OOM 修复注释）。
     def bars_bulk_map(self, symbols: Sequence[str],
                       lookback_days: int = 600) -> dict[str, pd.DataFrame]:
         """批量加载并应用 as-of 过滤，返回 {symbol: as-of bars DataFrame}。
@@ -119,11 +114,8 @@ class PointInTimeView:
                 out[sym] = df.sort_values("announce_date")
         return out
 
-    def latest_close(self, symbol: str) -> float | None:
-        df = self.bars(symbol)
-        if df.empty:
-            return None
-        return float(df.iloc[-1]["close"])
+    # 2026-10-28（S4 死代码清理）：latest_close 已删除——零引用（每调用一次会
+    # 重载该股全历史，本身也是反模式；需最新收盘价请用 bars()/bars_bulk_map）。
 
     def news(self, symbols: Sequence[str] | None = None) -> pd.DataFrame:
         """发布时间 <= up_to 的新闻。"""
@@ -150,8 +142,6 @@ class PointInTimeView:
             return pd.DataFrame()
         return self._intraday_snapshot
 
-    def market_index(self, symbol: str) -> pd.DataFrame:
-        """指数日线（A7：benchmark 撞码防护——命中个股则 ERROR 并回退 000300）。"""
     def market_index(self, symbol: str) -> pd.DataFrame:
         """指数日线（A7：benchmark 撞码防护——个股/无行情 → ERROR + 回退 000300）。"""
         sym = str(symbol or DEFAULT_BENCHMARK)

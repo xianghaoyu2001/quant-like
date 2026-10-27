@@ -40,10 +40,6 @@ class AgentPort(Protocol):
     def run(self, ctx: AnalysisContext) -> AgentVerdict: ...
 
 
-class BridgeUnavailable(Exception):
-    pass
-
-
 class LocalChainPort:
     def __init__(self, client):
         from aiq.llm import agents_local
@@ -61,21 +57,6 @@ class LocalChainPort:
                             conviction=result["conviction"],
                             reasoning=result["reasoning"],
                             agent_notes=result.get("agent_notes", {}))
-
-
-class TradingAgentsCNPort:
-    """适配 vendored TradingAgents-CN（若其 import 成功）。
-
-    历史空壳：run() 实际从未调用 TradingAgents，统一走本地 5 角色链（P3-7）。
-    保留类仅用于向后兼容 get_agent_port 的选择逻辑。
-    """
-
-    def __init__(self, client):
-        self._client = client
-        self._imported = False
-
-    def run(self, ctx: AnalysisContext) -> AgentVerdict:
-        raise BridgeUnavailable("TradingAgents-CN 适配器已停用（统一本地链）")
 
 
 def get_agent_port(client) -> AgentPort:

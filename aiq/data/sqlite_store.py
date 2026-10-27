@@ -788,36 +788,10 @@ class SqliteStore:
                 for r in self.query(sql, params)}
 
     # ---------- 特征/预测 ----------
-    def save_features(self, df_rows: list[dict], feature_version: str) -> None:
-        if not df_rows:
-            return
-        sql = ("INSERT OR REPLACE INTO feature_table(symbol, date, feature_version, features_json) "
-               "VALUES(?,?,?,?)")
-        self.executemany(sql, [
-            (r["symbol"], r["date"], feature_version, json.dumps(r["features"], ensure_ascii=False))
-            for r in df_rows
-        ])
-
-    def load_features(self, symbols: Sequence[str] | None = None,
-                      feature_version: str | None = None,
-                      start: str | None = None, end: str | None = None) -> list[dict]:
-        sql = "SELECT * FROM feature_table WHERE 1=1"
-        params: list[Any] = []
-        if symbols:
-            placeholders = ",".join("?" * len(symbols))
-            sql += f" AND symbol IN ({placeholders})"
-            params.extend(symbols)
-        if feature_version:
-            sql += " AND feature_version=?"
-            params.append(feature_version)
-        if start:
-            sql += " AND date>=?"
-            params.append(start)
-        if end:
-            sql += " AND date<=?"
-            params.append(end)
-        return self.query(sql, params)
-
+    # 2026-10-28（S4 死代码清理）：save_features/load_features 已删除——
+    # 全仓（aiq/scripts/tests/dashboard/research）零引用；feature_table 自 2026-08
+    # 起已被 2.5GB pkl 特征缓存取代（实测生产库该表 0 行）。表 DDL 保留在
+    # __init__ 里不删（旧库兼容，删表属数据层动作，不在"行为零变化"范围）。
     def save_prediction(self, rows: list[dict], model_version: str, ts: str,
                         profile: str | None = None) -> None:
         """落库预测分。
@@ -1008,10 +982,8 @@ class SqliteStore:
                            run.get("end", ""), run.get("metrics_json", "{}"),
                            run.get("status", "running"), run.get("curve_json")))
 
-    def update_backtest_run(self, run_id: str, metrics_json: str, status: str) -> None:
-        self.execute("UPDATE backtest_run SET metrics_json=?, status=? WHERE run_id=?",
-                     (metrics_json, status, run_id))
-
+    # 2026-10-28（S4 死代码清理）：update_backtest_run 已删除——全仓零引用
+    # （写回测状态走 insert_backtest_run 的一次性落库，见 pipeline/backtest.py）。
     def insert_backtest_trades(self, run_id: str, trades: list[dict]) -> None:
         if not trades:
             return
@@ -1057,13 +1029,8 @@ class SqliteStore:
             "cost_rmb=cost_rmb+excluded.cost_rmb, calls=calls+1",
             (date, model, prompt_tokens, completion_tokens, cost_rmb))
 
-    def llm_cost_since(self, since_date: str) -> list[dict]:
-        return self.query(
-            "SELECT date, model, SUM(prompt_tokens) AS prompt_tokens, "
-            "SUM(completion_tokens) AS completion_tokens, "
-            "SUM(cost_rmb) AS cost_rmb, SUM(calls) AS calls "
-            "FROM llm_cost_daily WHERE date>=? GROUP BY date, model ORDER BY date",
-            (since_date,))
+    # 2026-10-28（S4 死代码清理）：llm_cost_since 已删除——零引用
+    # （成本面板直接查 llm_cost_daily，不经此方法）。
 
     # ---------- 告警 ----------
     def insert_alert(self, ts: str, kind: str, symbol: str, title: str,
@@ -1072,14 +1039,8 @@ class SqliteStore:
             "INSERT INTO alert_log(ts, kind, symbol, title, text, status) "
             "VALUES(?,?,?,?,?,?)", (ts, kind, symbol, title, text, status))
 
-    def alert_count_since(self, since: str, kind: str | None = None) -> int:
-        sql = "SELECT COUNT(*) AS n FROM alert_log WHERE ts>=?"
-        params: list = [since]
-        if kind:
-            sql += " AND kind=?"
-            params.append(kind)
-        row = self.query_one(sql, params)
-        return int(row["n"]) if row else 0
+    # 2026-10-28（S4 死代码清理）：alert_count_since 已删除——零引用
+    # （告警计数走 SQL 直查 alert_log）。
 
     # ---------- 周期日志 ----------
     def log_cycle(self, cycle_id: str, ts: str, duration_ms: float,

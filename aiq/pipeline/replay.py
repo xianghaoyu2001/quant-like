@@ -29,7 +29,6 @@ import numpy as np
 import pandas as pd
 
 from aiq.common.timezone import now as tz_now
-from aiq.common.task_lock import exclusive
 from aiq.config import load_config
 from aiq.data.sqlite_store import SqliteStore
 from aiq.ml import registry
@@ -322,21 +321,9 @@ def _holdings_diff_ratio(a: dict[str, set[str]] | None,
     return tot / len(days)
 
 
-@exclusive("backtest")
-def run_replay_all_profiles(cfg: dict | None = None, start: str | None = None,
-                            end: str | None = None, top_k: int | None = None,
-                            passes: int = 2, store=None) -> dict:
-    """逐轨回放，返回 {profile: BacktestResult}（P1-2②）。
-
-    两轨各有独立的模型时间线、风控参数与仓位档，**不能合并成一次全市场回放**。
-    组合净值由调用方按 star 30% / main 70% 加权。
-    """
-    from aiq.profiles import profile_names
-
-    cfg = cfg or load_config()
-    return {pf: run_replay_backtest(cfg, start=start, end=end, top_k=top_k,
-                                    passes=passes, store=store, profile=pf)
-            for pf in profile_names(cfg)}
+# 2026-10-28（S4 死代码清理）：run_replay_all_profiles 已删除——全仓零引用。
+# 逐轨回放由调用方（scripts/eval_rl_oos 等）自己按 profile 循环调
+# run_replay_backtest(profile=...)，无需再包一层。
 
 
 def run_replay_backtest(cfg: dict | None = None, start: str | None = None,

@@ -74,11 +74,6 @@ class AkshareClient:
         df = _retry(lambda: self.ak.stock_news_em(symbol=symbol), f"新闻 {symbol}")
         return df
 
-    # ---------- 财务指标 ----------
-    def get_index_daily(self, symbol: str) -> pd.DataFrame:
-        df = _retry(lambda: self.ak.stock_zh_index_daily(symbol=symbol), f"指数 {symbol}")
-        return df
-
     # ---------- 交易日历 ----------
     def get_trade_calendar(self) -> list[str]:
         df = _retry(lambda: self.ak.tool_trade_date_hist_sina(), "交易日历")

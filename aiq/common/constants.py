@@ -89,14 +89,5 @@ def lot_increment(symbol: str) -> int:
     return 100
 
 
-# 交易时段（北京时间）
-MORNING_OPEN = "09:30"
-MORNING_CLOSE = "11:30"
-AFTERNOON_OPEN = "13:00"
-AFTERNOON_CLOSE = "15:00"
-
-
-def is_trading_time(dt) -> bool:
-    """判断给定时刻（北京时间）是否处于连续竞价时段。"""
-    t = dt.strftime("%H:%M")
-    return (MORNING_OPEN <= t <= MORNING_CLOSE) or (AFTERNOON_OPEN <= t <= AFTERNOON_CLOSE)
+# 2026-10-28（S4 死代码清理）：is_trading_time + 四个交易时段常量已删除——
+# 全仓零引用（调度器统一用 schedule 时间槽，不做盘中时段判断）。

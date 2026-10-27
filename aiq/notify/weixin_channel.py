@@ -97,9 +97,8 @@ class WeixinChannel:
             logger.warning("读取 context_token 缓存失败: %s", e)
         return None
 
-    def load_context_token(self) -> str | None:
-        ctx = self.load_context()
-        return (ctx or {}).get("context_token")
+    # 2026-10-28（S4 死代码清理）：load_context_token 已删除——零引用
+    # （调用方统一用 load_context() 取整个缓存 dict）。
 
     def save_context(self, context_token: str, chat_id: str | None = None) -> None:
         """持久化最近入站会话（context_token + 发件人）。chat_id 变化时同步 .env。
