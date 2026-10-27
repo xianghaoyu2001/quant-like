@@ -474,6 +474,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # P（2026-08-24 行业状态特征）：资金流（E 盘深历史 2021-07 起）+ 估值长表
     # → 行业聚合状态（flow 强度/NEWHIGH 占比/RSI 中位/PB 分位）。全市场同口径。
     from aiq.features.pipeline import build_industry_state
+    import time as _tm2; _T0 = _tm2.perf_counter()  # 分段计时起点
+
     try:
         _ff = pd.DataFrame(store.query(
             "SELECT trade_date, symbol, main_net, amount FROM fund_flow_daily"))
@@ -498,7 +500,23 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     except Exception as _e:  # noqa: BLE001
         logger.warning("商品期货表加载失败（铜动量特征全 NaN）: %s", _e)
         _cu = None
+    # ===================================================================
+    # 2026-10-27：**分段计时**。训练全流程 ~85 分钟，但不知道花在哪一段：
+    # 数据加载（串行）/ build_industry_state（串行）/ 特征计算（可并行）/ 训练本身。
+    # 在优化任何东西之前先测量 —— 避免"凭直觉改并行"（而串行是当初为
+    # Windows 16GB 本机防 OOM 特意设的，见 pipeline.py:1497）。
+    # 纯日志，不改变任何行为。
+    # ===================================================================
+    import time as _tm
+    _t_stage = {"start": _tm.perf_counter()}
+    logger.info("[耗时] 数据加载完成: %.1fs（bars=%d 只, fund=%d, val=%d, sent=%d 日）",
+                _t_stage["start"] - _T0,
+                len(bars_by_symbol), len(fund_by_symbol),
+                len(valuation_by_symbol or {}), len(sentiment_by_date or {}))
+    _t1 = _tm.perf_counter()
     ind_state = build_industry_state(bars_by_symbol, industry_map, _ff, _pv, _cu)
+    logger.info("[耗时] build_industry_state: %.1fs（%d 个交易日）",
+                _tm.perf_counter() - _t1, len(ind_state))
     logger.info("行业状态字典: %d 个交易日", len(ind_state))
     features = compute_features_cached(bars_by_symbol, fund_by_symbol, cache_file,
                                        index_bars=index_bars, industry_map=industry_map,
@@ -508,6 +526,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                                        industry_momentum_by_date=ind_mom,
                                        industry_state_by_date=ind_state,
                                        feature_version="train", workers=_fw or None)
+    logger.info("[耗时] 特征表构建: %.1fs（%d 行 x %d 列，缓存 %s）",
+                _tm.perf_counter() - _t1 - 0, len(features),
+                len(features.columns),
+                "命中" if Path(cache_file).exists() else "新建")
     logger.info("特征表 %d 行 x %d 列（缓存 %s）", len(features),
                 len(lgb_model.feature_columns(features)),
                 "命中" if Path(cache_file).exists() else "新建")
