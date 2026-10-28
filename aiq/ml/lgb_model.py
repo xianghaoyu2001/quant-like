@@ -345,7 +345,8 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
           median_group_min_size: int = 5,
           label_h: int | None = None,
           label_industry_neutral: bool | None = None,
-          label_board_neutral: bool = False) -> ModelArtifact:
+          label_board_neutral: bool = False,
+          feature_exclude: list[str] | None = None) -> ModelArtifact:
     """训练 LGBM（回归或排序目标）预测前向收益，输出模型文件并注册元信息。
 
     use_ranker=True 时用 LGBMRanker（LambdaRank），groups 为按 (日期[,板块]) 排序的组大小，
@@ -394,6 +395,18 @@ def train(train_df: pd.DataFrame, valid_df: pd.DataFrame,
     if test_df is not None:
         test_df = test_df.copy().sort_values(sort_keys).reset_index(drop=True)
     cols = dropna_cols(train_df)
+    # 2026-10-28（020803 事故配套）：有些列必须留在**样本表**里供标签分组
+    # （f_industry_code 是行业中性化 / binary_median 的分组键），但不能当特征
+    # 喂给模型。这类列通过 feature_exclude 从特征列里剔除；样本表保留，
+    # 因此二值化分组、neutalization 都不受影响，模型 cols 里也不含它。
+    if feature_exclude:
+        _excl = {str(c) for c in feature_exclude}
+        _cols_before = set(cols)
+        cols = [c for c in cols if c not in _excl]
+        _hit = sorted(_cols_before & _excl)
+        if _hit:
+            logger.info("feature_exclude 生效：%s 保留在样本表（供标签分组），"
+                        "但不作为模型特征", ",".join(_hit))
     # P：入口强制 float32——上游任一列升成 float64 时，sklearn 会把整表升为
     # float64（420 万行 × 90 列 = 2.8GB 一次分配），大表直接 OOM（8-3 重训事故）
     train_x = train_df[cols].astype("float32")

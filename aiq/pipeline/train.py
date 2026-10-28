@@ -72,6 +72,48 @@ def _feature_drop_list(cfg: dict, columns) -> list[str]:
     return drop + extra
 
 
+# 标签分组键：不能当普通特征一样提前物理删除（2026-10-28 事故，见下）。
+_LABEL_GROUP_COLS = ("f_industry_code",)
+
+
+def _validated_label_terminal(label_terminal: str, train_end: str) -> str:
+    """注册前校验标签终点：必须晚于特征终点（train_end）。
+
+    2026-10-28：生产实证 133140 记的 label_terminal=2025-06-27 比 train_end
+    2025-11-20 早 5 个月（旧代码拿 CV 折子集算的）——物理不可能，且会让
+    walk-forward 误判"模型早已可用"（回测前视泄漏）。
+    返回 "unknown"（下游按 train_end+h+embargo 保守兜底）。
+    """
+    lt = str(label_terminal or "")[:10]
+    te = str(train_end or "")[:10]
+    if not lt or lt == "unknown" or len(te) != 10:
+        return lt or "unknown"
+    try:
+        pd.Timestamp(lt)
+        pd.Timestamp(te)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    return "unknown" if lt <= te else lt
+
+
+def _split_late_drop(drop: list[str]) -> tuple[list[str], list[str]]:
+    """把待删特征拆成（立即删除, 延后到切分前删除）。
+
+    2026-10-28（020803 事故根因）：f_industry_code 有**两个身份**——
+    「喂给模型的特征」和「标签分组键」。行业中性化与秩标签都按
+    (date, f_industry_code) 分组。旧实现把 drop 放在标签生成之前，一旦配置
+    里写了 f_industry_code，中性化块就因「列不存在」**静默跳过**：
+    目标从 ret_fwd_ind_neutral 退回 ret_fwd_excess，二值化分组也退化成全市场
+    （注册指标 target_col=ret_fwd_excess / label_industry_neutral=False），
+    而日志里没有任何 error —— 训练"成功"但语义完全变了。
+
+    修法：分组键延后删除——标签全部生成完、切分之前再删，既保证分组键可用，
+    又保证它不会作为特征进模型。
+    """
+    late = [c for c in drop if c in _LABEL_GROUP_COLS]
+    return [c for c in drop if c not in _LABEL_GROUP_COLS], late
+
+
 def _split_valid_test(dates, h: int, valid_frac: float = 0.45) -> tuple[set, set]:
     """把一段连续交易日切成 valid（早停/选树数）与 test（只报告）两段。
 
@@ -105,7 +147,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                           industry_map: dict[str, str] | None = None,
                           label_col: str = "y_buy",
                           label_industry_neutral: bool | None = None,
-                          label_board_neutral: bool = False) -> dict | None:
+                          label_board_neutral: bool = False,
+                          feature_exclude: list[str] | None = None) -> dict | None:
     """Purged 时序 walk-forward：每折训练并汇总 OOS IC/ICIR/AUC（P1-6）。
 
     不落盘模型文件（save_artifact=False）；结果供注册模型的 metrics 附加。
@@ -140,7 +183,8 @@ def _walk_forward_metrics(labeled: pd.DataFrame, params: dict, h: int,
                               n_seeds=1, engine=engine, industry_map=industry_map,
                               test_df=tst, label_col=label_col, label_h=h,
                               label_industry_neutral=label_industry_neutral,
-                              label_board_neutral=label_board_neutral)
+                              label_board_neutral=label_board_neutral,
+                              feature_exclude=feature_exclude)
         if art.metrics.get("ic_valid") is not None:
             out.append(art.metrics)
         # P（2026-08-07）：逐折释放该折切片（~840k 行 ≈ 0.8GB）——cv 阶段
@@ -703,9 +747,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                     if c in labeled.columns])
     if _extra_n:
         logger.info("drop_features_extra 生效（%d 列，profile 覆盖后）", _extra_n)
+    # 2026-10-28：f_industry_code 是标签分组键，**不能**在这里物理删除
+    # （否则行业中性化/秩标签静默退化，见 _split_late_drop 文档与 020803 事故）。
+    _drop, _late_drop = _split_late_drop(_drop)
     if _drop:
         labeled = labeled.drop(columns=_drop)
         logger.info("drop_features 生效，剔除 %d 列: %s", len(_drop), ",".join(_drop))
+    if _late_drop:
+        logger.info("drop_features 含标签分组键 %s：保留到标签生成完毕、切分前再剔除",
+                    ",".join(_late_drop))
     # P（2026-08-10 Alpha v2 路线 Experiment 1）：市值中性标签——每日截面
     # OLS（ret_fwd_excess ~ market_cap）残差作为训练目标。实证：原模型
     # 市值中性 IC=0.0000（全部预测力来自小市值暴露）——残差化后模型只能
@@ -757,8 +807,17 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     # 全 A 股训练下同一 f_industry_code 组混着 20cm(star/gem) 与 10cm(main)；
     # true 时分组键升级为 (date, board, industry)，board 由 symbol 前缀静态映射。
     _board_neutral = bool((cfg.get("ml") or {}).get("label_board_neutral", False))
-    if _label_mode == "forward" \
-            and bool(cfg.get("ml", {}).get("label_industry_neutral", False)) \
+    _want_ind_neutral = bool(
+        (cfg.get("ml") or {}).get("label_industry_neutral", False))
+    if (_label_mode == "forward" and _want_ind_neutral
+            and "f_industry_code" not in labeled.columns):
+        # 2026-10-28：拒绝静默降级。旧行为是"条件不满足 → 直接跳过"，日志无
+        # error，指标却记 target=ret_fwd_excess —— 020803 就是这么被当成
+        # "行业中性模型"记进注册表的。这里明确告警，并在指标里如实标 False。
+        logger.error("label_industry_neutral=true 但 f_industry_code 不在样本表"
+                     "（分组键丢失，可能被 drop_features 提前删除/行业数据缺失）"
+                     " → 行业中性化被跳过，目标将退回 ret_fwd_excess！")
+    if _label_mode == "forward" and _want_ind_neutral \
             and "f_industry_code" in labeled.columns:
         _ind_grp = ["date", "f_industry_code"]
         if _board_neutral and "symbol" in labeled.columns:
@@ -950,6 +1009,10 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     train_dates = set(dates[:max(_cut1 - h, 1)])
     valid_dates = set(dates[_cut1 + h:max(_cut2 - h, _cut1 + h + 1)])
     test_dates = set(dates[_cut2 + h:])
+    # 2026-10-28：标签分组键（f_industry_code）**不在这里删**——它还要给
+    # lgb_model.train 内部的 binary_median 分组用（train_df 里保留样本表列）。
+    # 通过 feature_exclude=_late_drop 只把它从"模型特征列"里剔掉，
+    # 既满足 drop_features 意图，又不会把标签分组键弄丢（见 _split_late_drop）。
     train_df = labeled[labeled["date"].isin(train_dates)]
     valid_df = labeled[labeled["date"].isin(valid_dates)]
     test_df = labeled[labeled["date"].isin(test_dates)]
@@ -1053,7 +1116,8 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         industry_map=industry_map,
         label_col=_auc_label_col,
         label_industry_neutral=_label_ind_neutral,
-        label_board_neutral=_board_neutral)
+        label_board_neutral=_board_neutral,
+         feature_exclude=list(_late_drop) or None)
     if cv_report:
         logger.info("Walk-forward %d 折: IC=%.3f ICIR=%.2f AUC=%s",
                     cv_report["folds"], cv_report["ic_mean"],
@@ -1206,6 +1270,9 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
         "monotone_caps": bool(cfg["ml"].get("monotone_caps", False)),
         "engine": str(cfg["ml"].get("engine", "auto")),
         "industry_map": industry_map,
+        # 2026-10-28：标签分组键（如 f_industry_code）只从特征列剔除，
+        # 不删样本表列（binary_median 分组仍需要它）。
+        "feature_exclude": list(_late_drop) or None,
     }
 
     def _train_register(tr: pd.DataFrame, va: pd.DataFrame,
@@ -1304,6 +1371,18 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
                     _label_terminal = _mx or 'unknown'
                 except Exception:  # noqa: BLE001
                     _label_terminal = 'unknown'
+                # 2026-10-28：元数据自检——标签终点必须**晚于**特征终点。
+                # 生产实证：133140 记的是 2025-06-27（比 train_end 2025-11-20
+                # 早 5 个月，物理不可能，旧代码拿 CV 子集算了）。这个脏值会让
+                # walk-forward 把"模型可用日"提前 5 个月 → 回测出现前视泄漏。
+                _te_guard = str(full_df["date"].max())[:10]
+                _lt_valid = _validated_label_terminal(_label_terminal, _te_guard)
+                if _lt_valid != _label_terminal:
+                    logger.error(
+                        "label_terminal_date=%s <= train_end=%s（物理不可能）"
+                        " → 记为 unknown，下游按 train_end+h+embargo 保守兜底",
+                        _label_terminal, _te_guard)
+                _label_terminal = _lt_valid
                 art.metrics = {**art_sel.metrics,
                                "refit": True,
                                "refit_n_estimators": best_it,

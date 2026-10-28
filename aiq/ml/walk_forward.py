@@ -94,6 +94,20 @@ def _model_label_terminal(model: dict) -> str | None:
         pd.Timestamp(val)
     except Exception:  # noqa: BLE001
         return None
+    # 2026-10-28：物理自检——标签终点必须晚于特征终点（train_end）。
+    # 生产实证：lgb_20261027_133140_main 记的是 2025-06-27，比 train_end
+    # 2025-11-20 早 5 个月（旧代码拿 CV 折子集算的错误值）。若信任它，
+    # 该模型会被判定"2025-06-30 起可用" → 任何 2025-07~2025-12 起步的回测
+    # 都会用"训练标签尚未成熟"的模型做决策 = 前视泄漏。
+    # 处理：视为脏元数据 → 返回 None，由调用方回退 train_end+h+embargo 的
+    # 保守口径（= 真实标签终点 + 1 日的近似，不会提前可用）。
+    ted = str((model or {}).get("train_end_date") or "")[:10]
+    if ted and len(ted) == 10 and str(val) <= str(ted):
+        logger.warning(
+            "模型 %s 的 label_terminal_date=%s 早于 train_end=%s（不可能）→ "
+            "视为脏元数据，按 train_end+h+embargo 保守兜底",
+            (model or {}).get("model_version"), val, ted)
+        return None
     return val
 
 
