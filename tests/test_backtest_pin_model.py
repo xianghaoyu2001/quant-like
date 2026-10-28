@@ -106,3 +106,17 @@ def test_offline_backtest_passes_boards_to_prepare():
     src = inspect.getsource(bt._run_offline_backtest_impl)
     assert "boards=_bt_boards_used" in src, (
         "回测又没传 boards —— 会重新交易实盘买不了的创业板/科创板标的")
+
+def test_cmd_backtest_skipped_string_returns_zero(monkeypatch):
+    """撞锁时返回字符串（跳过）不能让 CLI 崩（2026-10-28 服务器批量 rc=1 根因）。"""
+    from types import SimpleNamespace
+    import aiq.cli as cli
+    import aiq.pipeline.backtest as bt
+
+    monkeypatch.setattr(cli, "load_config", lambda: {"paths": {"data_dir": "/x"}})
+    monkeypatch.setattr(bt, "run_offline_backtest",
+                        lambda cfg, **kw: "已有 backtest 任务在运行，跳过本次")
+    args = SimpleNamespace(start="2026-01-07", end="2026-09-17", top_k=10,
+                           min_score=None, allow_future_trained=True,
+                           only_model=None, scan=False)
+    assert cli.cmd_backtest(args) == 0

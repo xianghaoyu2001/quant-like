@@ -179,6 +179,12 @@ def cmd_backtest(args) -> int:
                                   start=args.start, end=args.end,
                                   top_k=args.top_k, min_score=args.min_score,
                                    allow_future_trained=args.allow_future_trained)
+    # 2026-10-28：@exclusive("backtest") 撞锁时 run_offline_backtest 返回的是字符串
+    # （"已有回测在运行，跳过"），旧实现直接 result.metrics → AttributeError，
+    # 让"被跳过"看起来像崩溃（服务器批量跑时全是 rc=1）。这里显式识别并告知。
+    if not hasattr(result, "metrics"):
+        print(f"回测未执行：{result}")
+        return 0
     print("回测完成：")
     for k, v in result.metrics.items():
         print(f"  {k}: {v}")
