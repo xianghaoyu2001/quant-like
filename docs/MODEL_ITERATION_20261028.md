@@ -113,3 +113,24 @@ trees686（drop + fixed 686 refit，train_end 2024-06-12）两窗口结果：
 - drop 系模型的 top-5 反而更好（k5 +2.6% vs 现役 +1.5%，t 差 −0.76 不显著但方向明显）→ 若实盘只取前 5 名，drop+drop200 更合适；
 - 容量收益在 sel 路径显著、refit 路径不显著 → 若未来要用大容量，考虑部署 sel 路径（需解决研究/生产模式一致性问题）；
 - 全截面 IC 与 top-K alpha 的分离提示：模型在中段排序上更强，头部已接近饱和（t 6+ 的水平），下一步应转向**特征增量**（F0~F4）而非继续调容量。
+
+## 8. 上线记录（2026-10-29 01:41~01:52）
+
+### 8.1 程序（exe bundle）——已完成
+- 构建：2026-10-28 21:36（onedir，apscheduler dist-info ✓、tzdata/akshare ✓）；
+- 备份：`E:\aiq-portable\_backup_20261029_0140`（aiq.exe + _internal）；
+- 部署：`deploy_bundle_2029.ps1` 停机→替换→启动；**中途因会话超时把进程树杀了，scheduler/panel 被带走**；
+  已用 WMI 脱离进程树重新拉起（`Invoke-CimMethod Win32_Process Create`）并验证；
+- 验证：`SimpleScheduler 启动`（8 个作业齐全）✓、面板 8501 health=200 ✓、`aiq.exe status` 无“未知配置项”警告 ✓、单实例 scheduler ✓。
+
+**教训（已写入 runbook）**：部署/启动类长动作必须 **detached 启动 + 轮询验证**，不能挂在会话进程树下，否则工具超时会连带杀掉生产进程。
+
+### 8.2 模型——部署版重训中
+- 配置：dropind 模板（101 列）+ `fixed_n_estimators=686` + `ml.train_on_all=true` + `--end 2026-09-22`（最新成熟标签）；
+- 目的：合并「新鲜数据→IC」与「容量+drop→Top-K 点估计」两个正向来源；102008 保留为回滚点；
+- 启动 01:53:33，日志 `aiq-data/logs/train_deploy_686.log`，预计 60~100 分钟；
+- 完成后流程：导出注册行 → 打分体检（0 缺列/分数分布/与 102008 排序相关与 top10 重叠）→ 备份注册表并注册 → status/打分验证。
+
+### 8.3 回滚方法（1 分钟）
+- 程序：`stop_all.cmd` → 复制 `_backup_20261029_0140\{aiq.exe,_internal}` 回 `E:\aiq-portable\` → `start_all.cmd`（detached）→ 验证；
+- 模型：`registry_backup_*.json` 恢复 102008=active、新模型=retired。
