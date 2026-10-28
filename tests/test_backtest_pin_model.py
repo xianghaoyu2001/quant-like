@@ -66,3 +66,25 @@ def test_cli_backtest_has_only_model_arg():
     out = (r.stdout or "") + (r.stderr or "")
     assert r.returncode == 0, out[-500:]
     assert "--only-model" in out
+
+
+def test_cmd_backtest_only_model_path(monkeypatch):
+    """回归：--only-model 分支不能因函数内局部 Path 导入而 UnboundLocalError。"""
+    from types import SimpleNamespace
+    import aiq.cli as cli
+    import aiq.pipeline.backtest as bt
+
+    monkeypatch.setattr(cli, "load_config", lambda: {"paths": {"data_dir": "/x"}})
+    monkeypatch.setattr(bt, "resolve_pinned_model",
+                        lambda cfg, v: "/tmp/lgb_lgb_test.main.joblib")
+
+    class _R:
+        metrics = {"total_return": 0.01}
+
+    monkeypatch.setattr(bt, "run_offline_backtest",
+                        lambda cfg, **kw: _R())
+    args = SimpleNamespace(start="2026-01-07", end="2026-09-17", top_k=10,
+                           min_score=None, allow_future_trained=True,
+                           only_model="lgb_lgb_test.main", scan=False)
+    rc = cli.cmd_backtest(args)
+    assert rc == 0

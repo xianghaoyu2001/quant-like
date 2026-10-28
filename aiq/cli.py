@@ -168,9 +168,13 @@ def cmd_backtest(args) -> int:
         return 0
     _pinned_path = None
     if getattr(args, "only_model", None):
+        # 注意：cmd_backtest 内其它分支有局部 "from pathlib import Path"，
+        # 这会让 Path 在整个函数里成为局部名——这里不能直接用模块级 Path，
+        # 否则未执行 scan 分支时触发 UnboundLocalError（2026-10-28 实测）。
+        from pathlib import Path as _PinPath
         from aiq.pipeline.backtest import resolve_pinned_model
         _pinned_path = resolve_pinned_model(cfg, str(args.only_model))
-        print(f"单模型回测模式：{Path(_pinned_path).name}")
+        print(f"单模型回测模式：{_PinPath(_pinned_path).name}")
     result = run_offline_backtest(cfg, model_path=_pinned_path,
                                   start=args.start, end=args.end,
                                   top_k=args.top_k, min_score=args.min_score,
