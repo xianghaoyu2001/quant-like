@@ -166,7 +166,13 @@ def cmd_backtest(args) -> int:
         results = scan_strategy(store, cfg)
         print(json.dumps(results, ensure_ascii=False, indent=1))
         return 0
-    result = run_offline_backtest(cfg, start=args.start, end=args.end,
+    _pinned_path = None
+    if getattr(args, "only_model", None):
+        from aiq.pipeline.backtest import resolve_pinned_model
+        _pinned_path = resolve_pinned_model(cfg, str(args.only_model))
+        print(f"单模型回测模式：{Path(_pinned_path).name}")
+    result = run_offline_backtest(cfg, model_path=_pinned_path,
+                                  start=args.start, end=args.end,
                                   top_k=args.top_k, min_score=args.min_score,
                                    allow_future_trained=args.allow_future_trained)
     print("回测完成：")
@@ -398,6 +404,10 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--allow-future-trained", action="store_true",
                       help="研究评估模式：忽略 trained_at，仅要求 train_end_date 在决策日之前")
     p_bt.add_argument("--min-score", type=float, default=None)
+    p_bt.add_argument("--only-model", default=None,
+                      metavar="VERSION_OR_PATH",
+                      help="单模型回测：整个窗口只用这一只模型（model_version 或 .joblib 路径），"
+                           "不受注册表 status/其它模型影响——模型性能对比专用")
     p_bt.add_argument("--scan", action="store_true", help="策略参数扫描（牛熊仓位×加权幂次，整年 OOS）")
     p_replay = sub.add_parser("replay", help="全链路回放回测（决策路径=实盘）")
     p_replay.add_argument("--start", default=None)

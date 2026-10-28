@@ -1,0 +1,72 @@
+# 用回测对比模型性能：正确做法（2026-10-28）
+
+> 起源：今天用回测对比 133140 / 020803 / 102008 时踩了一串坑（混合时间线被当成单模型、
+> 改 status/改名无效、两次窗口起点不同却直接比年化…）。本文给出**唯一正确的操作配方**。
+
+## 0. 先搞清楚回测到底怎么选模型
+
+`aiq/pipeline/backtest.py`：
+
+```
+models = store.models_timeline("lgb", include_retired=True)   # 全部模型，不看 status
+predict_walk_forward(): 对每个决策日 D
+    可用 = { m | label_terminal(m)+1交易日 <= D }
+    选可用里 trained_at 最新的
+```
+
+- 默认回测 = **模型轮换组合**（每天自动换"当时可用最新模型"），**不是**单模型成绩；
+- 改 `status=active/retired`、改 `model_version` 名字，对回测**零影响**；
+- `--allow-future-trained` 只放开"trained_at <= 决策日"，**不放开** label_terminal 的可用性约束；
+- 两个模型的可用起点可能不同（由各自 label_terminal 决定）→ 年化/夏普不可直接比。
+
+## 1. 单模型回测（模型性能对比的正确入口）
+
+```powershell
+cd E:\ai-quant
+$env:AIQ_CONFIG='E:\aiq-portable\config\config.yaml'
+python -m aiq.cli backtest --start 2026-01-07 --end 2026-09-17 --top-k 10 `
+  --only-model lgb_20261028_102008_main --allow-future-trained
+# 或直接给文件路径： --only-model E:\aiq-portable\data\models\lgb_lgb_xxx.joblib
+```
+
+输出 metrics 里新增两个字段，用来防混淆：
+- `prediction_mode`: `single_model` / `walk_forward`
+- `pinned_model`: 单模型模式下用的是哪只模型（文件名）
+
+另外看 `effective_start` / `effective_days`：**有效窗口**可能晚于 `--start`（模型可用性/数据 warmup）。
+
+## 2. 两模型对比：同窗口是硬前提
+
+1. 查两只模型的可用日：`label_terminal_date + 1 交易日`（缺失/脏值 → `train_end + h + embargo`）。
+2. `--start` 取两者中**较晚**的那个可用日，`--end` 相同。
+3. 两只模型各跑一次单模型回测，**只对比同一 effective_start 之后的数字**。
+4. 若 `effective_start` 仍不同 → 说明模型可用性不同，改用**预测层配对**（见 §4）或把窗口再收窄。
+
+## 3. 回测指标的正确读法
+
+- `total_return`/`annual_return`/`sharpe` 是**单条路径**，34~40 笔交易时噪声极大，不能用来判定"哪只模型更好"；
+- 必须同时看：`excess_return`（对基准）、`max_drawdown`、`turnover`（成本敏感度）、`win_rate`/`profit_factor`；
+- 注意 `regime_split` 的分段天数（今天有一份回测 bull/bear/neutral 各段的 1 日收益相加=总收益，说明有效成交日极少）。
+
+## 4. 模型优劣的判定标准（回测 ≠ 裁判）
+
+- 主判据：**同一批决策日、同一目标、同一成本**的**逐日配对 alpha + Newey-West HAC**；
+- 回测只做端到端 sanity check（成本/涨跌停/成交约束下是否还能活）；
+- 判定阈值沿用项目标准：|HAC t| ≥ 2.5 才算"有差异"；|t| < 2.5 = 没有证据，不是"略好"。
+
+## 5. 防前视检查清单
+
+- [ ] 模型 `label_terminal_date` 不早于 `train_end_date`（脏值会被 walk-forward 忽略并回退保守口径）
+- [ ] 回测窗口起点 ≥ 每只模型 `label_terminal + 1 交易日`
+- [ ] 单模型对比用 `--only-model`，不要用"删注册表行/改 status/改名"
+- [ ] 不要把混合时间线（轮换）结果当成单模型成绩
+- [ ] 特征/标签口径变更后，旧模型与新模型**不可直接配对**（如 020803 用了错误目标 ret_fwd_excess）
+
+## 6. 已做的数据修正（2026-10-28）
+
+- `lgb_20261027_133140_main` 的注册指标 `label_terminal_date` 原为 **2025-06-27**
+  （比 train_end 2025-11-20 早 5 个月，旧代码拿 CV 子集算的脏值）→ 已改为 `unknown`，
+  并在 metrics 里保留 `label_terminal_dirty_value=2025-06-27` 与来源说明。
+  下游 walk-forward 现在按 `train_end + h + embargo`（≈2025-12-19）兜底，不会再提前可用。
+- 代码层已加两道校验：注册时拒绝 `label_terminal <= train_end`；walk-forward 读到这类
+  脏值直接忽略并 WARNING。

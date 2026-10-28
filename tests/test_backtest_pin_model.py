@@ -1,0 +1,68 @@
+# -*- coding: utf-8 -*-
+"""回测单模型模式（--only-model）回归（2026-10-28）。
+
+背景：用户要用回测看单模型性能。旧 CLI 没有显式入口，只能靠改 status/改名/
+删注册表行 —— 而回测实际用 models_timeline(include_retired=True)，status 与
+名字都不影响选模型，于是出现"两次回测结果位级相同"的混乱。
+本文件锁 resolve_pinned_model 的解析语义。
+"""
+from __future__ import annotations
+
+import joblib
+import pytest
+
+from aiq.data.sqlite_store import SqliteStore
+from aiq.pipeline.backtest import resolve_pinned_model
+
+
+@pytest.fixture
+def pinned_env(tmp_path):
+    store = SqliteStore(tmp_path / "test.db")
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+    art = mdir / "lgb_lgb_test_v1_main.joblib"
+    joblib.dump({"model": {"x": 1}, "cols": ["f_x"]}, art)
+    store.register_model({
+        "model_version": "lgb_test_v1_main", "kind": "lgb",
+        "path": str(art), "trained_at": "2026-10-28T00:00:00",
+        "params_json": "{}", "metrics_json": "{}",
+        "train_end_date": "2025-11-20", "regime": None, "profile": "main",
+    }, keep_active=1)
+    cfg = {"paths": {"data_dir": str(tmp_path), "db_file": "test.db"}}
+    return cfg, store, art
+
+
+def test_resolve_pinned_model_by_version(pinned_env):
+    cfg, _, art = pinned_env
+    got = resolve_pinned_model(cfg, "lgb_test_v1_main")
+    assert got == str(art)
+
+
+def test_resolve_pinned_model_by_path(pinned_env):
+    cfg, _, art = pinned_env
+    assert resolve_pinned_model(cfg, str(art)) == str(art)
+
+
+def test_resolve_pinned_model_unknown_version(pinned_env):
+    cfg, _, _ = pinned_env
+    with pytest.raises(LookupError):
+        resolve_pinned_model(cfg, "lgb_does_not_exist")
+
+
+def test_resolve_pinned_model_missing_file(pinned_env, tmp_path):
+    cfg, _, _ = pinned_env
+    with pytest.raises(FileNotFoundError):
+        resolve_pinned_model(cfg, str(tmp_path / "nope.joblib"))
+
+
+def test_cli_backtest_has_only_model_arg():
+    """真实 CLI --help 必须列出 --only-model（防"加了参数但没接上"）。"""
+    import subprocess
+    import sys
+    r = subprocess.run([sys.executable, "-X", "utf8", "-m", "aiq.cli",
+                        "backtest", "--help"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=120)
+    out = (r.stdout or "") + (r.stderr or "")
+    assert r.returncode == 0, out[-500:]
+    assert "--only-model" in out

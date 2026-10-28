@@ -35,6 +35,39 @@ def _load_bars(store: SqliteStore, symbols: list[str], dv: str,
     return out
 
 
+def resolve_pinned_model(cfg: dict, value: str) -> str:
+    """把 --only-model 的取值（model_version 或 .joblib 路径）解析成文件路径。
+
+    2026-10-28：用户要求"用回测看单模型性能"。旧 CLI 没有这个入口，导致
+    只能靠"改 status / 改名 / 删注册表行"折腾（回测其实用
+    models_timeline(include_retired=True)，status 和名字都不影响它）。
+    本函数给出一条显式、可复现的单模型回测路径。
+    """
+    from pathlib import Path as _Path
+
+    from aiq.data.sqlite_store import SqliteStore
+    from aiq.ml import registry as _reg
+
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("--only-model 不能为空")
+    if raw.lower().endswith(".joblib"):
+        if not _Path(raw).exists():
+            raise FileNotFoundError(f"模型文件不存在: {raw}")
+        return raw
+    store = SqliteStore(_Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    row = store.query_one(
+        "SELECT model_version, path FROM model_registry WHERE model_version=?",
+        (raw,))
+    if not row:
+        raise LookupError(
+            f"注册表里没有模型 {raw}（可用 model_version，或直接给 .joblib 路径）")
+    p = _reg.resolve_model_path(row["path"], cfg["paths"]["data_dir"])
+    if not p or not _Path(str(p)).exists():
+        raise FileNotFoundError(f"模型 {raw} 的文件不存在：{p}")
+    return str(p)
+
+
 def run_offline_backtest(cfg: dict | None = None, model_path: str | None = None,
                          start: str | None = None, end: str | None = None,
                          top_k: int = 5, min_score: float | None = None,
@@ -102,7 +135,11 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
         scores = lgb_model.predict(model_path, features)
         features = features.copy()
         features["score"] = scores
-        prog("预测", 50, "模型预测完成（单模型模式）")
+        # 2026-10-28：单模型（pin）回测——整个窗口只用这一只模型，
+        # 供"模型性能对比"使用（窗口起点见 effective_start/metrics）。
+        logger.info("回测单模型模式（--only-model）：%s", Path(str(model_path)).name)
+        result_pinned = Path(str(model_path)).name
+        prog("预测", 50, f"模型预测完成（单模型模式：{result_pinned}）")
 
     # signals: date -> [(symbol, score)]（向量化分组，P3-8）
     signals: dict[str, list[tuple[str, float]]] = {}
@@ -189,7 +226,14 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
                 logger.info("回测 regime 分段: %s", regime_split)
     except Exception as e:  # noqa: BLE001
         logger.warning("regime 分段统计失败（不影响回测）: %s", e)
+    # 2026-10-28：把"是否单模型/用的哪只模型"写进结果，避免事后分不清
+    # "轮换组合成绩"与"单模型成绩"（今天两套回测结果的混乱就是这么来的）。
+    result.metrics["pinned_model"] = (
+        Path(str(model_path)).name if model_path else None)
+    result.metrics["prediction_mode"] = "single_model" if model_path else "walk_forward"
     meta = {"walk_forward": walk_forward, "timeline": timeline,
+            "pinned_model": result.metrics.get("pinned_model"),
+            "prediction_mode": result.metrics.get("prediction_mode"),
             # P（审计 D P1-5）：曲线含 200 日 warmup 平盘段——指标已按首个成交日
             # 剔除，这里落库口径信息，便于事后区分"标称窗口"与"有效窗口"。
             "warmup_days": getattr(result, "warmup_days", 0),
