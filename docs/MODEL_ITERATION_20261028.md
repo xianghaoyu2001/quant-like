@@ -62,3 +62,28 @@
 - exe：21:36 构建（onedir，apscheduler dist-info ✓，tzdata/akshare ✓；`status` 冒烟通过，新 schema 生效）；
 - 部署脚本：`E:\西西弗斯\lab\deploy_bundle_2029.ps1`（备份→stop_all→替换→start_all→验证→失败自动回滚）；
 - 模型注册：`E:\西西弗斯\lab\register_model_generic.py`（先备份注册表，再 active/retired）。
+
+## 7. 上线 Runbook（2026-10-29 08:00；09:15 前完成）
+
+### 7.1 程序（无论是否换模型都要做）
+```powershell
+powershell -ExecutionPolicy Bypass -File E:\西西弗斯\lab\deploy_bundle_2029.ps1
+# 内部：备份 -> stop_all -> 替换 aiq.exe/_internal -> start_all -> 验证(proc/sched/panel/status) -> 失败自动回滚
+```
+回滚（手工）：stop_all → 把 E:\aiq-portable\_backup_<ts>\{aiq.exe,_internal} 复制回根目录 → start_all。
+
+### 7.2 模型（仅当选型通过）
+```powershell
+# 1) 在服务器上把选定模型重训为最新数据版（02:00 已启动，确认 DONE）
+#    nohup bash /home/xianghaoyu/aiq-data/srv_train_deploy.sh <模板> <sel|686|500|200> &
+# 2) 本地部署模型（scp 文件 + 注册 + status 验证）
+powershell -ExecutionPolicy Bypass -File E:\西西弗斯\lab\deploy_model_2029.ps1 <model_version>
+```
+模型回滚：`register_model_generic.py` 每次会先写 `E:\西西弗斯\lab\registry_backup_<ts>.json`；把 102008 行的 status 改回 active、其余 retired 即可（1 分钟）。
+
+### 7.3 上线后监控
+- `aiq.exe status`：最新模型 = 选定版本；
+- `data/logs/scheduler_console.log`：出现 `SimpleScheduler 启动`；
+- 面板 8501 health = 200；
+- 09:35 周期：特征缓存命中（asof=10-27），周期应 <2 分钟；
+- 每天对账：预测分 vs 已实现 IC（前 4 周）。
