@@ -112,6 +112,9 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
         rebalance_threshold（占总资产比例）才调仓。
     """
     _bt = cfg.get("backtest", cfg)  # P（审查修复）：兼容完整 cfg 或 backtest 段
+    # 2026-10-28（口径缺口 ② 配套）：list 信号的单只上限也应对齐实盘 max_frac
+    # （生产 0.08），否则默认 param max_position=0.3 → 单只最多 30%，与实盘脱节。
+    max_position = float(_bt.get("list_max_position", max_position))
     # =====================================================================
     # D16（t3 审计 §0-15 / §5.6，2026-10-27）：**backtest.fill_on 配置从未被消费**。
     # config_schema.BacktestConfig 早已声明 fill_on ∈ {next_open, same_close}，但引擎
@@ -365,6 +368,15 @@ def run_backtest(cfg: dict, signals: dict[str, list[tuple[str, float]]],
             else:
                 _wp = float(_bt.get("weight_power", 2.0))
                 target = _top_k_weights(_recs, top_k, min_score, weight_power=_wp)
+                # 2026-10-28（口径缺口 ②）：list 信号旧口径=top-k 评分加权**满仓**
+                # （k=10 → 合计 ~100%），而生产是每只 position_frac（5%）→ 总敞口 ~50%。
+                # backtest.apply_live_sizing=true 时由 backtest.py 算出敞口系数放进
+                # list_signal_exposure，这里按系数缩放目标权重，剩余留现金（更接近实盘）。
+                _expo = _bt.get("list_signal_exposure")
+                if _expo is not None:
+                    _expo = max(0.0, min(1.0, float(_expo)))
+                    if _expo < 1.0:
+                        target = {s: w * _expo for s, w in target.items()}
             # ---- 目标持仓集 / 名额 / 卖出集（审计 D P1-3 满仓换仓修复）----
             # 旧实现先按"满仓"把 target 裁成"仅持仓交集"——候选全部为新标的时
             # target 直接被裁成空集，随后"持仓 ∉ target"推出卖出集 = 全部持仓，

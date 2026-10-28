@@ -189,6 +189,8 @@ backtest:
   # 2026-10-27 审计 C1（P0）：引擎把 max_drop 也用在新开仓上 → 每 20 交易日最多开 2 只。
   cap_new_opens: false
   live_universe_parity: true
+  # 2026-10-28（口径缺口②）：离线回测 list 信号按实盘 position_frac×top_k 缩放敞口
+  apply_live_sizing: true
   initial_capital: 1000000.0
   commission_rate: 0.00025          # 佣金（双边）
   min_commission: 5.0

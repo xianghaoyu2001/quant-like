@@ -35,6 +35,43 @@ def _load_bars(store: SqliteStore, symbols: list[str], dv: str,
     return out
 
 
+def _live_signals_cfg(cfg: dict) -> dict:
+    """实盘 main 轨的 signals 配置（顶层 signals + profiles.main.signals 覆盖）。
+
+    2026-10-28（口径缺口 ②）：离线回测 list 信号不读 position_frac，需要拿实盘
+    真实仓位口径来换算敞口系数（见 apply_live_sizing）。
+    """
+    sig = dict((cfg.get("signals") or {}))
+    prof = ((cfg.get("profiles") or {}).get("main") or {}).get("signals") or {}
+    for k, v in prof.items():
+        if k != "regime":
+            sig[k] = v
+    return sig
+
+
+def _apply_live_sizing(cfg: dict, top_k: int | None) -> dict:
+    """backtest.apply_live_sizing=true 时，把实盘敞口折算成 list 信号缩放系数。
+
+    生产 main 轨：每只 position_frac=0.05、K=10 → 名义敞口 ~50%；
+    离线 list 信号默认按 top-k 评分加权满仓 → 回测收益/回撤被放大。
+    这里算出 min(1, position_frac × top_k) 放进 cfg["backtest"]["list_signal_exposure"]，
+    由引擎缩放目标权重（现金保留）。
+    """
+    _bt = cfg.get("backtest") or {}
+    if not bool(_bt.get("apply_live_sizing", False)):
+        return cfg
+    sig = _live_signals_cfg(cfg)
+    k = int(top_k or sig.get("top_k_recommend") or 5)
+    pf = float(sig.get("position_frac") or 0.05)
+    expo = max(0.0, min(1.0, pf * max(1, k)))
+    mf = float(sig.get("max_frac") or 0.08)
+    logger.info("回测仓位口径对齐：position_frac=%.3f × top_k=%d → 敞口系数 %.2f"
+                "（剩余 %.0f%% 现金，单只上限 %.2f）",
+                pf, k, expo, (1 - expo) * 100, mf)
+    return {**cfg, "backtest": {**_bt, "list_signal_exposure": expo,
+                                "list_max_position": mf}}
+
+
 def _bt_boards(cfg: dict) -> list[str] | None:
     """回测股票池的板块前缀（与实盘 universe.boards 同源）。
 
@@ -169,6 +206,9 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
 
 
     prog("回测", 70, "回测引擎撮合中（逐日回放）")
+    # 2026-10-28（口径缺口 ②）：list 信号默认满仓；开启 apply_live_sizing 后按实盘
+    # position_frac×top_k 缩放敞口（剩余现金），使离线回测与实盘仓位口径一致。
+    cfg = _apply_live_sizing(cfg, top_k)
     result = bt_engine(cfg=cfg, signals=signals, bars_lookup=bars_by_symbol,
                        # 审计 t1 A7：用校验后的 bench_sym（撞码个股已回退 000300）
                        benchmark=bars_by_symbol.get(bench_sym),

@@ -499,6 +499,10 @@ class BacktestConfig(BaseModel):
     # 口径（默认 false = 修正后的标签成熟期口径，见 walk_forward）。
     live_universe_parity: bool = False
     legacy_model_buffer: bool = False
+    # 2026-10-28（口径缺口 ②）：离线回测 list 信号默认 top-k 等权满仓（~100% 敞口），
+    # 而生产是每只 position_frac（K=10×5%≈50%）。true 时按实盘 signals 折算敞口系数，
+    # 剩余留现金 —— 回测收益/回撤不再被满仓放大。默认 false 保持历史回测可比。
+    apply_live_sizing: bool = False
     # P（2026-10-22 审计 D §5）：绩效口径修复后新增的两个口径旋钮
     warmup_days: int = 0        # 净值曲线热身期剔除天数（0=自动：以首个成交日为界）
     min_annualize_days: int = 60  # 有效交易日少于此值不出年化/夏普（防小样本外推）

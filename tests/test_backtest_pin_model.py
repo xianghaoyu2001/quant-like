@@ -120,3 +120,54 @@ def test_cmd_backtest_skipped_string_returns_zero(monkeypatch):
                            min_score=None, allow_future_trained=True,
                            only_model=None, scan=False)
     assert cli.cmd_backtest(args) == 0
+
+
+def test_apply_live_sizing_scales_exposure():
+    """2026-10-28（口径缺口 ②）：apply_live_sizing 必须按 position_frac×top_k 缩放。"""
+    from aiq.pipeline.backtest import _apply_live_sizing, _live_signals_cfg
+    cfg = {
+        "signals": {"position_frac": 0.05, "top_k_recommend": 10},
+        "profiles": {"main": {"signals": {"position_frac": 0.05, "max_frac": 0.08}}},
+        "backtest": {"apply_live_sizing": True},
+    }
+    sig = _live_signals_cfg(cfg)
+    assert sig["position_frac"] == 0.05
+    out = _apply_live_sizing(cfg, 10)
+    assert abs(out["backtest"]["list_signal_exposure"] - 0.5) < 1e-9
+    # 关闭时不改 cfg（保持历史满仓口径）
+    cfg2 = {**cfg, "backtest": {"apply_live_sizing": False}}
+    out2 = _apply_live_sizing(cfg2, 10)
+    assert "list_signal_exposure" not in (out2.get("backtest") or {})
+
+
+def test_engine_scales_target_with_exposure():
+    """引擎侧：list_signal_exposure=0.5 时总买入金额约减半（权重不触发单只上限）。"""
+    import pandas as pd
+    from aiq.backtest.engine import run_backtest
+
+    dates = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    syms = ["600519", "600000", "000001", "600036", "601398"]
+    bars = {}
+    for sym in syms:
+        rows = []
+        for i, d in enumerate(dates):
+            price = 10.0 + i
+            rows.append({"symbol": sym, "trade_date": d, "open": price,
+                         "close": price + 0.1, "high": price + 0.2,
+                         "low": price - 0.1, "limit_up": price * 1.1,
+                         "limit_down": price * 0.9, "suspended": 0})
+        bars[sym] = pd.DataFrame(rows)
+    base = {"initial_capital": 1_000_000.0, "commission_rate": 0.0,
+            "min_commission": 0.0, "stamp_tax_rate": 0.0, "transfer_fee_rate": 0.0,
+            "slippage": 0.0}
+    # top_k=5 → 每只权重 0.2 < 单只上限 0.3，缩放可线性体现
+    signals = {"2024-01-02": [(s, 0.9 - i * 0.01) for i, s in enumerate(syms)]}
+    full = run_backtest(dict(base), signals, bars, top_k=5)
+    half = run_backtest({**base, "list_signal_exposure": 0.5}, signals, bars, top_k=5)
+
+    def _bought(r):
+        return sum(t["qty"] * t["price"] for t in r.trades if t["side"] == "buy")
+
+    v_full, v_half = _bought(full), _bought(half)
+    assert v_full > 0 and v_half > 0, (v_full, v_half)
+    assert abs(v_half / v_full - 0.5) < 0.08, (v_half, v_full)
