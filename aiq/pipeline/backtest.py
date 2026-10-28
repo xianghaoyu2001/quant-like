@@ -35,6 +35,20 @@ def _load_bars(store: SqliteStore, symbols: list[str], dv: str,
     return out
 
 
+def _bt_boards(cfg: dict) -> list[str] | None:
+    """回测股票池的板块前缀（与实盘 universe.boards 同源）。
+
+    2026-10-28 口径事故：_run_offline_backtest_impl 调 prepare_bt_data 时**没传
+    boards** → 加载全部 active 股票（创业板 300/301、科创板 688/689、北交所…），
+    这些票在实盘 universe.boards（主板 8 前缀）之外、根本买不了，却在回测里
+    被正常打分/交易。实测 133140 的 170 天回测：非主板交易亏损约 −63k，占总亏损
+    （−127k）近一半；300413/300979 两只就贡献 −67k。回测数字因此不能当实盘代理。
+    修复：与 replay 路径一致，把 universe.boards 传给 prepare_bt_data。
+    """
+    boards = [str(b) for b in ((cfg.get("universe") or {}).get("boards") or [])]
+    return boards or None
+
+
 def resolve_pinned_model(cfg: dict, value: str) -> str:
     """把 --only-model 的取值（model_version 或 .joblib 路径）解析成文件路径。
 
@@ -106,7 +120,14 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
     # P（重写）：数据准备单点（backtest/replay 共享 bt_data.prepare_bt_data）——
     # 含 benchmark 注入（000300）、指数相对收益列、市场状态列的完整一致性。
     from aiq.pipeline.bt_data import prepare_bt_data
-    prep = prepare_bt_data(store, cfg, start, end, dv, tag="bt", prog=prog)
+    # 2026-10-28：回测必须与实盘同一个股票池（boards 过滤），否则会交易
+    # 生产买不了的创业板/科创板/北交所标的（口径事故，见 _bt_boards 文档）。
+    _bt_boards_used = _bt_boards(cfg)
+    if _bt_boards_used:
+        logger.info("回测股票池板块过滤：%s（universe.boards）",
+                    ",".join(_bt_boards_used))
+    prep = prepare_bt_data(store, cfg, start, end, dv, tag="bt", prog=prog,
+                           boards=_bt_boards_used)
     bars_by_symbol = prep["bars_by_symbol"]
     features = prep["features"]
 

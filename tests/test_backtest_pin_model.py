@@ -88,3 +88,21 @@ def test_cmd_backtest_only_model_path(monkeypatch):
                            only_model="lgb_lgb_test.main", scan=False)
     rc = cli.cmd_backtest(args)
     assert rc == 0
+
+
+def test_bt_boards_uses_universe_boards():
+    """2026-10-28：回测必须把 universe.boards 传给 prepare_bt_data（实盘同池）。"""
+    from aiq.pipeline.backtest import _bt_boards
+    cfg = {"universe": {"boards": ["600", "000", "002"]}}
+    assert _bt_boards(cfg) == ["600", "000", "002"]
+    assert _bt_boards({}) is None
+    assert _bt_boards({"universe": {"boards": []}}) is None
+
+
+def test_offline_backtest_passes_boards_to_prepare():
+    """源码级回归：_run_offline_backtest_impl 必须把 boards 传下去。"""
+    import inspect
+    import aiq.pipeline.backtest as bt
+    src = inspect.getsource(bt._run_offline_backtest_impl)
+    assert "boards=_bt_boards_used" in src, (
+        "回测又没传 boards —— 会重新交易实盘买不了的创业板/科创板标的")
