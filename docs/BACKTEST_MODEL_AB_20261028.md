@@ -141,3 +141,18 @@ effective_days=170；基准约 −6.63%。
    与"预测层 alpha 为正、组合层亏钱"的观察一致：**执行层损耗主要来自高频调仓**。
 4. **成本敏感**：3 倍滑点（单边 10bp→30bp）→ 收益 −2.5pp；提升空间在降低换手/提高单笔持有质量。
 5. **仓位实验未生效**：`signals.position_frac` 被 `profiles.main.signals` 覆盖 → 下次改 profile 层再试。
+
+## 10. 第二个口径缺口：离线回测的仓位不是实盘的仓位（2026-10-28 20:00）
+
+P 组「加仓位暴露」两组实验（顶层 signals 与 profiles.main 两层都改过）结果与基线位级完全相同，
+根因（aiq/backtest/engine.py:333-367）：
+
+- 回测信号有两种形态：
+  - dict 信号（replay 全链路，决策=实盘）：引擎按 position_frac / max_frac / max_positions 建仓，与实盘 AggregateStage 同构；
+  - list 信号（aiq backtest 离线 ML-only）：走 _top_k_weights 评分加权，等于 top-k 等权满仓（k=10 → 每只 10%，合计 ~100% 敞口），完全不读 signals.position_frac。
+- 生产实际是 K=10 × 5% ≈ 50% 名义敞口（bear 档 3%），所以：
+  - 离线回测的绝对收益/回撤被满仓放大；两模型对比仍有效（同口径），但不能当实盘收益预测；
+  - 任何仓位/敞口类 A/B 必须走 replay（dict 信号）路径或给 list 路径补 sizing，否则改配置不会有任何变化（今天两组实验就是证据）。
+
+待办（明天）：给 list 信号路径补 signals.position_frac 消费（或标注 研究模式=满仓 并在文档强制声明），
+保证 回测口径=实盘口径 三件套里的仓位一项也对齐。
