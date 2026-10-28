@@ -1874,6 +1874,22 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     return df
 
 
+def _bulk_chunk_task(chunk: list[str], bars_chunk: dict, fund_chunk: dict, *,
+                     index_map: dict, min_date: str | None = None) -> list[dict]:
+    """多进程分块任务（**模块级**：Windows spawn 下可 pickle）。
+
+    2026-10-28（P1c）：旧实现把 _chunk_task 定义在 compute_features_bulk 内部，
+    局部函数无法被 pickle（spawn 子进程按 "模块.qualname" 导入）→ workers>1 时
+    ProcessPoolExecutor 必抛 BrokenProcessPool/AttributeError，多进程从未工作。
+    提到模块级后，每个任务只 pickle 自己那块的 bars（~25MB×并发），远程大内存
+    机器可真正用 ml.feature_workers=N 获得近线性加速。
+    """
+    rows: list[dict] = []
+    for sym in chunk:
+        rows.extend(_bulk_one_serial(sym, bars_chunk.get(sym),
+                                     fund_chunk.get(sym), index_map, min_date))
+    return rows
+
 def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                           fund_by_symbol: dict[str, pd.DataFrame],
                           feature_version: str,
@@ -1923,15 +1939,18 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # compute_features_cached 同款，2026-08-13 RL 评估实测 MemoryError）。
     frames: list[pd.DataFrame] = []
     if workers and workers > 1:
+        # 2026-10-28（P1c）：任务函数必须是**模块级** _bulk_chunk_task（可 pickle）；
+        # 旧实现是函数内局部 def → Windows spawn 无法导入 → workers>1 必崩。
         from concurrent.futures import ProcessPoolExecutor
         from functools import partial
-
-        def _chunk_task(cs: list, cb: dict, cf: dict, im: dict,
-                        md: str | None) -> list:
-            rows: list[dict] = []
-            for s in cs:
-                rows.extend(_bulk_one_serial(s, cb.get(s), cf.get(s), im, md))
-            return rows
+        # 2026-10-28（P1c）：先压 BLAS 线程数再 spawn —— 子进程会重新 import numpy，
+        # 默认线程数 = 核数（16）在 16GB 机器上每个 worker 抢 OpenBLAS 缓冲，
+        # 实测直接 OpenBLAS alloc failed → BrokenProcessPool。子进程继承父进程 env，
+        # 这里 setdefault 只在用户未显式设置时生效（远程大内存仍可自行调大）。
+        import os as _os
+        for _k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                   "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            _os.environ.setdefault(_k, "1")
 
         chunks = []
         for i in range(workers):
@@ -1940,9 +1959,11 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
                            {s: bars_by_symbol[s] for s in cs},
                            {s: fund_by_symbol[s] for s in cs if s in fund_by_symbol}))
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            for res in ex.map(partial(_chunk_task, im=index_map, md=min_date),
-                              (c[0] for c in chunks), (c[1] for c in chunks),
-                              (c[2] for c in chunks)):
+            for res in ex.map(
+                    partial(_bulk_chunk_task, index_map=index_map,
+                            min_date=min_date),
+                    (c[0] for c in chunks), (c[1] for c in chunks),
+                    (c[2] for c in chunks)):
                 if res:
                     frames.append(_to_float32(pd.DataFrame(res)))
     else:
@@ -1957,6 +1978,16 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
             if _rows:
                 frames.append(_to_float32(pd.DataFrame(_rows)))
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if not df.empty:
+        # 2026-10-28（P1c 一致性）：行序归一 —— 按 syms 顺序、同日按日期升序。
+        # 串行路径本来就是该顺序（本排序幂等）；并行路径 ex.map 按块交错，
+        # 归一后 workers=1 与 workers=N 的产物 assert_frame_equal 逐位相等，
+        # 回测/回放结果也可复现（不因 --workers 改变行序）。
+        _sym_ord = {str(s): i for i, s in enumerate(syms)}
+        df["_sym_ord"] = (df["symbol"].astype(str).map(_sym_ord)
+                          .fillna(len(_sym_ord)).astype("int64"))
+        df = (df.sort_values(["_sym_ord", "date"], kind="mergesort")
+              .drop(columns=["_sym_ord"]).reset_index(drop=True))
     # P（2026-08-13 一致性修复）：不再调用 _add_cross_sectional——f_cs_* 已弃用
     # （R2 审计：树模型可拟合任意单调变换，预分位零增量，44 列副本）。此前
     # compute_features_bulk 仍调用它、compute_features_cached 不调用 → 训练列集

@@ -227,6 +227,12 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
     ind_state = build_industry_state(bars_by_symbol, _ind_map, _ff, _pv, _cu)
     log.info("回测行业状态字典: %d 个交易日", len(ind_state))
 
+    # 2026-10-28（P1c）：特征计算并行度从 cfg.ml.feature_workers 取（默认 0=串行，
+    # 行为与旧版一致）；远程大内存机可配 N>1 走进程池。任务函数已是模块级
+    # （aiq.features.pipeline._bulk_chunk_task）→ Windows spawn 可 pickle。
+    _fw = int(((cfg or {}).get("ml") or {}).get("feature_workers", 0) or 0)
+    if _fw > 1:
+        log.info("回测特征并行：workers=%d（cfg.ml.feature_workers）", _fw)
     features = compute_features_bulk(bars_by_symbol, fund_by_symbol, tag,
                                      index_bars=index_bars,
                                      industry_map=_ind_map,
@@ -235,7 +241,8 @@ def prepare_bt_data(store, cfg: dict, start: str, end: str, dv: str, *,
                                        valuation_by_symbol=valuation_by_symbol,
                                      industry_momentum_by_date=ind_mom,
                                      industry_state_by_date=ind_state,
-                                       include_legacy_cs=True)
+                                       include_legacy_cs=True,
+                                     workers=_fw or None)
     if features.empty:
         raise RuntimeError(f"特征表为空，无法{tag}")
     features = features[features["date"].astype(str) >= start]
