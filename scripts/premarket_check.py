@@ -77,17 +77,34 @@ def c_data_fresh():
 
 
 def c_models():
+    """现役模型文件存在性。
+
+    2026-10-28 假告警根因：注册表里可能存在**相对路径**（训练进程 cwd=data_dir
+    时写入 "models/xxx.joblib"），而整条运行链路统一用
+    registry.resolve_model_path(path, data_dir) 解析；本检查却直接
+    Path(path).exists() → 相对 CWD 判成缺失、每天发告警邮件。
+    这里改成与运行链路**同一个解析函数**，并报出缺失的 model_version 便于定位。
+    """
     from aiq.config import load_config
     from aiq.data.sqlite_store import SqliteStore
+    from aiq.ml.registry import resolve_model_path
     cfg = load_config()
-    s = SqliteStore(Path(cfg["paths"]["data_dir"]) / cfg["paths"]["db_file"])
+    data_dir = str(cfg["paths"]["data_dir"])
+    s = SqliteStore(Path(data_dir) / cfg["paths"]["db_file"])
     rows = list(s.query(
-        "SELECT profile, path FROM model_registry WHERE kind='lgb' AND regime IS NULL "
-        "AND (status IS NULL OR status!='retired')"))
+        "SELECT model_version, path FROM model_registry WHERE kind='lgb' "
+        "AND regime IS NULL AND (status IS NULL OR status!='retired')"))
     if not rows:
         return False, "注册表无 active 模型"
-    miss = [r["path"] for r in rows if r["path"] and not Path(r["path"]).exists()]
-    return not miss, f"{len(rows)} 个 active 模型，缺失文件 {len(miss)}"
+    miss = []
+    for r in rows:
+        p = resolve_model_path(r["path"], data_dir)
+        if not p or not Path(p).exists():
+            miss.append(str(r["model_version"]))
+    detail = f"{len(rows)} 个 active 模型，缺失文件 {len(miss)}"
+    if miss:
+        detail += f"（{','.join(miss)}）"
+    return not miss, detail
 
 
 def c_mail():

@@ -1143,8 +1143,15 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
             metrics_json.setdefault("horizons", sorted(_hs_cfg))
         if cv_report:
             metrics_json["cv"] = {**cv_report, "label_mode": _label_mode}
+        # 2026-10-28（开盘前自检假告警根因）：注册表必须存**能解析到的绝对路径**。
+        # 事故：训练进程 cwd=data_dir 时 art.path 是相对路径 "models/xxx.joblib"，
+        # 运行链路靠 resolve_model_path 兜底能加载，但所有 Path(path).exists() 的
+        # 检查（premarket_check）会判成"缺失文件"并每天发告警邮件。入库前归一。
+        _reg_path = (registry.resolve_model_path(
+            art.path, (cfg.get("paths") or {}).get("data_dir")) or art.path)
         store.register_model({
-            "model_version": v, "kind": "lgb", "path": art.path,
+            "model_version": v, "kind": "lgb",
+            "path": str(Path(str(_reg_path)).resolve()) if _reg_path else art.path,
             "trained_at": now().isoformat(),
             "params_json": _json.dumps(params, ensure_ascii=False),
             "metrics_json": _json.dumps(metrics_json, ensure_ascii=False),
