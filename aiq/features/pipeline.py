@@ -1762,6 +1762,45 @@ def _rotation_cutoff_after(cache_path) -> str | None:
         return None
 
 
+def postprocess_features(
+    df: pd.DataFrame,
+    *,
+    sentiment_by_date: dict | None = None,
+    industry_map: dict[str, str] | None = None,
+    industry_momentum_by_date: dict | None = None,
+    industry_state_by_date: dict | None = None,
+    market_state_by_date: dict[str, dict] | None = None,
+    snapshot: pd.DataFrame | None = None,
+    valuation_by_symbol: dict[str, pd.DataFrame] | None = None,
+    include_legacy_cs: bool = False,
+    to_float32: bool = True,
+) -> pd.DataFrame:
+    """特征后处理链（**单一实现**：训练缓存 / 实时 / 评估面板共用）。
+
+    2026-10-29 结构性修复（t4 评估口径 C2）：此前 `compute_features_bulk`、
+    `compute_features_cached` 各写一份链，`scripts/eval_ab.py` 又抄了第三份——
+    新增 `_add_*` 时遗漏会让面板缺列、被训练均值填充 → 系统性低估新特征
+    （F 阶段 rev3 差点因此被误判）。三处统一调用本函数后，新增后处理只改这里。
+    """
+    if df is None or df.empty:
+        return df
+    df = _add_board_flags(df)
+    df = _add_sentiment(df, sentiment_by_date or {})
+    df = _add_industry_cs(df, industry_map)
+    df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
+    df = _add_reversal_cs(df)
+    df = _add_industry_state(df, industry_map, industry_state_by_date)
+    df = _add_market_state(df, market_state_by_date)
+    df = _add_snapshot_features(df, snapshot)
+    df = _add_valuation(df, valuation_by_symbol)
+    df = _neutralize_snapshot_features(df)
+    if include_legacy_cs:
+        df = _add_legacy_cross_sectional(df, industry_map)
+    if to_float32:
+        df = _to_float32(df)
+    return df
+
+
 def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
                             fund_by_symbol: dict[str, pd.DataFrame],
                             cache_path: "Path",
@@ -1879,24 +1918,18 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    # 后处理（全部向量化，秒级）：板块 / 情绪 / 行业内分位 / 市场状态 / 快照列 / 中性化
-    # P（2026-08-12 重写 2A）：f_cs_* 移除——R2 审计已判"树模型可拟合单调
-    # 变换、预分位零增量"（44 列副本）；f_cs_ind_* 同步移除，仅保留
-    # f_industry_code（行业类别编码）。
-    df = raw
-    df = _add_board_flags(df)
-    df = _add_sentiment(df, sentiment_by_date or {})
-    # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
-    # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
-    df = _add_industry_cs(df, industry_map)
-    df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
-    df = _add_reversal_cs(df)
-    df = _add_industry_state(df, industry_map, industry_state_by_date)
-    df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
-    df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
-    df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
-    df = _neutralize_snapshot_features(df)
-    df = _to_float32(df)
+    # 后处理统一走 postprocess_features（单一实现，2026-10-29 结构性修复）。
+    df = postprocess_features(
+        raw,
+        sentiment_by_date=sentiment_by_date,
+        industry_map=industry_map,
+        industry_momentum_by_date=industry_momentum_by_date,
+        industry_state_by_date=industry_state_by_date,
+        market_state_by_date=market_state_by_date,
+        snapshot=None,
+        valuation_by_symbol=valuation_by_symbol,
+        to_float32=True,
+    )
     df.attrs["feature_version"] = feature_version
     return df
 
@@ -2019,21 +2052,18 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # （R2 审计：树模型可拟合任意单调变换，预分位零增量，44 列副本）。此前
     # compute_features_bulk 仍调用它、compute_features_cached 不调用 → 训练列集
     # 与实盘/回测列集漂移；统一为"两条路径都不生成 f_cs_*"。
-    df = _add_board_flags(df)
-    df = _add_sentiment(df, sentiment_by_date or {})
-    # P（2026-08-12 重写 2A）：行业内分位（f_cs_ind_*）移除，但 f_industry_code
-    # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
-    df = _add_industry_cs(df, industry_map)
-    df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
-    df = _add_reversal_cs(df)
-    df = _add_industry_state(df, industry_map, industry_state_by_date)
-    df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
-    df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
-    df = _add_valuation(df, valuation_by_symbol)       # 逐日估值（无数据 NaN，列集一致）
-    df = _neutralize_snapshot_features(df)
-    if include_legacy_cs:
-        df = _add_legacy_cross_sectional(df, industry_map)
-    # 大表内存控制：全部数值特征列转 float32（545 万行 × 250 列场景必需）
-    df = _to_float32(df)
+    # 后处理统一走 postprocess_features（与训练缓存/实时/评估面板同一实现）。
+    df = postprocess_features(
+        df,
+        sentiment_by_date=sentiment_by_date,
+        industry_map=industry_map,
+        industry_momentum_by_date=industry_momentum_by_date,
+        industry_state_by_date=industry_state_by_date,
+        market_state_by_date=market_state_by_date,
+        snapshot=snapshot,
+        valuation_by_symbol=valuation_by_symbol,
+        include_legacy_cs=include_legacy_cs,
+        to_float32=True,
+    )
     df.attrs["feature_version"] = feature_version
     return df

@@ -173,12 +173,7 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
     """
     from aiq.features.pipeline import (feature_cache_path, load_sentiment_by_date,
                                        build_industry_momentum, build_industry_state,
-                                       build_market_state, _add_board_flags,
-                                       _add_sentiment, _add_industry_cs,
-                                       _add_industry_momentum, _add_industry_state,
-                                       _add_market_state, _add_snapshot_features,
-                                       _add_valuation, _neutralize_snapshot_features,
-                                       _to_float32)
+                                       build_market_state, postprocess_features)
     from aiq.ml import registry
     from aiq.ml.labels import binary_median_label, make_labels
     from aiq.profiles import profile_spec
@@ -340,18 +335,20 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
             print(f"  ⚠ 估值读取失败（估值列全 NaN）: {e}", flush=True)
     tick(f"估值逐股 {len(val_by_sym)} 只")
 
-    # ---- 4) 后处理（只对 ctx 窗口帧）----
-    df = base
-    df = _add_board_flags(df)
-    df = _add_sentiment(df, sentiment)
-    df = _add_industry_cs(df, industry_map)
-    df = _add_industry_momentum(df, industry_map, ind_mom)
-    df = _add_industry_state(df, industry_map, ind_state)
-    df = _add_market_state(df, mkt)
-    df = _add_snapshot_features(df, None)
-    df = _add_valuation(df, val_by_sym)
-    df = _neutralize_snapshot_features(df)
-    df = _to_float32(df)
+    # ---- 4) 后处理（只对 ctx 窗口帧）——与训练/实时共用同一实现 ----
+    # 2026-10-29（t4 C2 结构性修复）：旧实现此处硬编码 _add_* 列表，新增后处理
+    # 时必遗漏 → 面板缺列被均值填充 → 新特征被系统性低估。统一调 postprocess_features。
+    df = postprocess_features(
+        base,
+        sentiment_by_date=sentiment,
+        industry_map=industry_map,
+        industry_momentum_by_date=ind_mom,
+        industry_state_by_date=ind_state,
+        market_state_by_date=mkt,
+        snapshot=None,
+        valuation_by_symbol=val_by_sym,
+        to_float32=True,
+    )
     del base
     tick(f"后处理 {len(df):,} 行 × {df.shape[1]} 列")
 
