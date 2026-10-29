@@ -122,3 +122,18 @@
 - 发现 `daily_valuation` 10-28/10-29 整日 0 行（最新仅 10-27）；pipeline as-of 回退不会 NaN，但高权重特征 `f_turnover`/`f_market_cap_log` 会用到 2 天前值；
 - 已用 `scripts/fetch_valuation.py --turnover --start 2026-10-28 --end 2026-10-29 --workers 1` 单并发回补：10-28/10-29 各 5,190 行，**主板覆盖 99.8%**；
 - 结果：09:35 首周期将使用 10-29 当日 turnover/市值（证据：DB 覆盖表）。
+
+## 11. 早盘前综合验证（2026-10-30 06:50，全部通过）
+
+| 项 | 结果 |
+|---|---|
+| amount 主板覆盖（10-27/28/29） | 99.9% / 99.9% / **100.0%** |
+| valuation 主板覆盖（10-28/29） | turnover **3184/3184**、market_cap **3184/3184** |
+| 现役模型（prod registry，active main） | **lgb_20261028_102008_main**（train_end 2025-11-20） |
+| k=4 配置 | top_k=4 / position_frac=0.25 / max_frac=0.30 |
+| 佣金 | 8.6e-05（万0.86） |
+| premarket_check | 交易日历 ✓ / liveness ✓ / 行情末日 10-29 ✓ / SMTP ✓ / exe ffd60aeb80 ✓ |
+| 测试 | 783 passed |
+| Git | 工作区干净，origin/main 最新 |
+
+→ 09:35 首周期前置条件全部满足；启动后按 09:45（首周期验证）与 15:45（amount 守门）复核。
