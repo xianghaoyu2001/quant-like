@@ -193,6 +193,17 @@ def _daily_update_impl() -> None:
     from aiq.ml import registry
     dv = registry.current_data_version()
     n_bars = update_daily_bars(store, provider, symbols, dv)
+    # 2026-10-29（数据治理）：amount 覆盖率守门 + 自动回填。
+    # 背景：sina_raw 日更不带 amount → 最近 1~2 天 amount 大面积为 NULL，
+    # f_amt_z20/f_amt_z60/f_amihud_5 整列 NaN 被训练均值填充（实盘实测 ERROR）。
+    # 这里只补最近 3 天、只 UPDATE NULL 行；失败不阻塞主流程。
+    try:
+        from aiq.data.amount_guard import ensure_amount_coverage
+        _cov = ensure_amount_coverage(store, dv, days=3)
+        logger.info("amount 覆盖率守门：%s",
+                    {k: "%.0f%%" % (100 * v["ratio"]) for k, v in _cov.items()})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("amount 覆盖率守门失败（不阻塞）: %s", e)
     n_fund = update_fundamentals_sina(store, symbols, dv)
     n_sent = update_sentiment_data(store)
     # M3（2026-08-16）：估值增量（快照口径 pb/换手/流通市值）+ pe_ttm 新鲜度

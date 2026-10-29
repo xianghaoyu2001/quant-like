@@ -1,0 +1,125 @@
+# -*- coding: utf-8 -*-
+"""amount 覆盖率守门与自动回填（2026-10-29 数据治理）。
+
+背景：sina_raw 日更不携带 amount（2026-10-27 有 81% NULL、10-28 100% NULL），
+而 baostock_qfq 轮转每天只重刷 1/5 市场、需数日才补齐 → 最近 1~2 天
+daily_bar.amount 大面积为空 → 特征 f_amt_z20/f_amt_z60/f_amihud_5 整列
+NaN，被训练均值填充（实盘周期实测 ERROR 日志）。
+
+做法：
+1. check_amount_coverage：逐日统计 amount 非空率（只看 data_version，
+   避免 v1/v2 双版本重复计数）；
+2. ensure_amount_coverage：最近 N 个交易日非空率 < 阈值（默认 90%）→
+   写 app_state 告警 + 用 baostock 逐只回填该日 NULL amount（只 UPDATE
+   NULL 行，不改任何已有值、不改价格）→ 复核，恢复后清告警。
+
+纪律：
+- 只补最近 N 天（默认 3），历史不回填（v1 amount 的 5-6% 长期背景缺口是
+  训练分布本身的口径，不动它）；
+- 绝不 fillna(0)：0 表示成交额恰为 0，与无数据语义不同；
+- 回填是数据修复，不改变特征代码/缓存键（数据指纹会变 → 训练缓存自动失效，
+  属预期行为）。
+"""
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+MIN_RATIO = 0.90
+LOOKBACK_DAYS = 3
+
+
+def check_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS) -> dict:
+    """返回 {trade_date: {n, nulls, ratio, ok}}（按日期倒序，只看最近 days 个交易日）。"""
+    rows = store.query(
+        "SELECT trade_date, COUNT(*) AS n, "
+        "       SUM(CASE WHEN amount IS NULL THEN 1 ELSE 0 END) AS nulls "
+        "FROM daily_bar WHERE data_version = ? "
+        "GROUP BY trade_date ORDER BY trade_date DESC LIMIT ?", (dv, int(days)))
+    out = {}
+    for r in rows or []:
+        n = int(r["n"] or 0)
+        nulls = int(r["nulls"] or 0)
+        ratio = (n - nulls) / n if n else 0.0
+        out[str(r["trade_date"])[:10]] = {
+            "n": n, "nulls": nulls, "ratio": round(ratio, 4),
+            "ok": bool(n > 0 and ratio >= MIN_RATIO)}
+    return out
+
+
+def _missing_symbols(store, dv: str, date: str) -> list[str]:
+    rows = store.query(
+        "SELECT symbol FROM daily_bar WHERE data_version = ? AND trade_date = ? "
+        "AND amount IS NULL", (dv, date))
+    return [str(r["symbol"]).zfill(6) for r in rows or []]
+
+
+def backfill_amount(store, dv: str, dates: list[str]) -> int:
+    """用 baostock 逐只回填指定日期仍为 NULL 的 amount；返回更新行数。"""
+    from aiq.data import baostock_client as bsc
+
+    total = 0
+    for date in dates:
+        syms = _missing_symbols(store, dv, date)
+        if not syms:
+            continue
+        logger.info("amount 回填 %s：缺失 %d 只", date, len(syms))
+        updates = []
+        for i, sym in enumerate(syms):
+            try:
+                df = bsc.fetch_daily(sym, date, date)
+                if df is None or df.empty or "amount" not in df.columns:
+                    continue
+                v = df["amount"].iloc[-1]
+                if v is not None and float(v) > 0:
+                    updates.append((float(v), sym, date))
+            except Exception:  # noqa: BLE001
+                continue
+            if (i + 1) % 1000 == 0:
+                logger.info("amount 回填 %s 进度 %d/%d", date, i + 1, len(syms))
+        if updates:
+            store.executemany(
+                "UPDATE daily_bar SET amount = ? WHERE symbol = ? AND trade_date = ? "
+                "AND data_version = ? AND amount IS NULL",
+                [(*u, dv) for u in updates])
+            total += len(updates)
+        logger.info("amount 回填 %s：更新 %d 行，剩余 NULL %d",
+                    date, len(updates), len(_missing_symbols(store, dv, date)))
+    return total
+
+
+def ensure_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS,
+                           backfill: bool = True) -> dict:
+    """检查最近 amount 覆盖率；不足则告警 + 回填。返回（回填后）覆盖率字典。"""
+    cov = check_amount_coverage(store, dv, days)
+    bad = [d for d, v in cov.items() if not v["ok"]]
+    if not bad:
+        try:
+            store.execute("DELETE FROM app_state WHERE k = 'amount_stale'")
+        except Exception:  # noqa: BLE001
+            pass
+        return cov
+    msg = "; ".join("%s=%.0f%%" % (d, 100 * cov[d]["ratio"]) for d in bad)
+    logger.error("amount 覆盖率不足（阈值 %.0f%%）：%s —— 触发 baostock 回填",
+                 MIN_RATIO * 100, msg)
+    try:
+        store.execute("INSERT OR REPLACE INTO app_state(k, v) "
+                      "VALUES('amount_stale', ?)", (msg,))
+    except Exception:  # noqa: BLE001
+        pass
+    if not backfill:
+        return cov
+    try:
+        n = backfill_amount(store, dv, sorted(bad))
+        logger.info("amount 回填完成：更新 %d 行", n)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("amount 回填失败（不阻塞主流程）: %s", e)
+        return cov
+    cov2 = check_amount_coverage(store, dv, days)
+    if all(v["ok"] for v in cov2.values()):
+        try:
+            store.execute("DELETE FROM app_state WHERE k = 'amount_stale'")
+        except Exception:  # noqa: BLE001
+            pass
+    return cov2
