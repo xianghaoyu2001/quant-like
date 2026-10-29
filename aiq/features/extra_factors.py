@@ -679,3 +679,56 @@ def _add_vol_clv(features: pd.DataFrame, store) -> pd.DataFrame:
     logger.info("extra factor f_vol_clv: 覆盖 %.1f%%（%d 行）",
                 float(v.notna().mean()) * 100, int(v.notna().sum()))
     return out
+
+
+def _add_levmain_div(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_lev_main_div = 截面秩(两融买入强度) − 截面秩(主力超大单净流入强度)。
+
+    机制（2026-10-29 新假设，经单因子筛选验证）：
+      · inst5 = Σ5d(super_large_net) / Σ5d(amount)（主力资金强度）；
+      · lev5  = Σ5d(margin_buy) / Σ5d(amount)（杠杆资金参与度）；
+      · 两者同源于"资金"，但主体不同：主力（机构/大单）vs 杠杆散户。
+        哪个占优，未来 20 日收益方向相反——实证（控制 102008 后增量 IC）：
+          533d −0.0284（HAC t −8.05）、171d −0.0337（t −5.88），双窗一致。
+    符号：原始定义（inst − lev）为负向预测 → 输出取 **lev_rank − inst_rank**，
+      使"值越大 → 未来越强"与其它特征一致。
+    覆盖：仅两融标的（~60%），非两融为 NaN（树模型自行分支）。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT m.trade_date AS date, m.symbol AS symbol, "
+        "       m.margin_buy AS lev_buy, f.super_large_net AS sl, "
+        "       b.amount AS amt "
+        "FROM margin_daily m "
+        "LEFT JOIN fund_flow_daily f ON f.symbol = m.symbol "
+        "  AND f.trade_date = m.trade_date "
+        "LEFT JOIN daily_bar b ON b.symbol = m.symbol "
+        "  AND b.trade_date = m.trade_date AND b.data_version = ? "
+        "WHERE m.trade_date BETWEEN ? AND ?", (_cur_dv(), start, hi))
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return features
+    df["date"] = df["date"].astype(str)
+    df["symbol"] = df["symbol"].astype(str).str.zfill(6)
+    for c in ("lev_buy", "sl", "amt"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    lev = df.pivot(index="date", columns="symbol", values="lev_buy").astype("float64")
+    sl = df.pivot(index="date", columns="symbol", values="sl").astype("float64")
+    amt = df.pivot(index="date", columns="symbol", values="amt").astype("float64")
+    a5 = amt.rolling(5, min_periods=3).sum().replace(0, np.nan)
+    inst5 = sl.rolling(5, min_periods=3).sum() / a5
+    lev5 = lev.rolling(5, min_periods=3).sum() / a5
+    # 逐日截面秩（pct）后再相减
+    factor = lev5.rank(pct=True, axis=1) - inst5.rank(pct=True, axis=1)
+    feat = factor.stack().rename("f_lev_main_div").reset_index()
+    feat.columns = ["date", "symbol", "f_lev_main_div"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    out = features.merge(feat, on=["date", "symbol"], how="left")
+    v = out["f_lev_main_div"]
+    logger.info("extra factor f_lev_main_div: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
+    return out

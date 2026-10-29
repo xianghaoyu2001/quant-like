@@ -11,14 +11,17 @@ DATES = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
 
 
 class FakeStore:
-    def __init__(self, bars, flow=None, val=None, inst=None):
+    def __init__(self, bars, flow=None, val=None, inst=None, levmain=None):
         self.bars = bars          # columns: symbol, trade_date, open, close, amount
         self.flow = flow or []
         self.val = val or []
         self.inst = inst or []
+        self.levmain = levmain or []
 
     def query(self, sql, params=()):
         q = " ".join(sql.split())
+        if "FROM margin_daily" in q:
+            return self.levmain
         if "FROM fund_flow_daily" in q:
             return self.flow
         if "FROM daily_valuation" in q:
@@ -120,3 +123,19 @@ def test_dispatch_covers_all_supported():
             continue
         assert f'"{name}" in names' in src, f"{name} 缺 dispatch 分支"
         assert f"_add_{name}(" in src, f"{name} 缺 _add_ 调用"
+
+
+def test_lev_main_div_value():
+    from aiq.features.extra_factors import _add_levmain_div
+    rows = []
+    for d in DATES[-6:]:
+        rows.append({"date": d, "symbol": "600000", "lev_buy": 100.0, "sl": 10.0, "amt": 1000.0})
+        rows.append({"date": d, "symbol": "000001", "lev_buy": 50.0, "sl": 40.0, "amt": 1000.0})
+    feats = pd.DataFrame({"symbol": ["600000", "000001"], "date": [DATES[-1], DATES[-1]]})
+    out = _add_levmain_div(feats, FakeStore(_bars_constant(), levmain=rows))
+    got = dict(zip(out["symbol"], out["f_lev_main_div"]))
+    # lev5: A=0.1 B=0.05; inst5: A=0.01 B=0.04
+    # factor_A = rank_lev(A)=1.0 - rank_inst(A)=0.5 = +0.5
+    # factor_B = 0.5 - 1.0 = -0.5
+    assert abs(got["600000"] - 0.5) < 1e-9, got
+    assert abs(got["000001"] + 0.5) < 1e-9, got
