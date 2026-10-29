@@ -163,6 +163,30 @@ def eval_window(all_dates: list[str], days: int, h: int,
     return ds[-need:-h - 1]
 
 
+def _feature_cache_identity(dd: "Path", dv: str) -> tuple[str, str, str, str]:
+    """特征缓存身份（文件名 / mtime_ns / 数据指纹 / 短 id）——面板缓存键的组成部分。
+
+    2026-10-29（t4 C3 永久修复）：旧面板缓存键只含 track/days/h/窗口/dv/boards，
+    改特征代码后特征缓存键变了、面板键没变 → 静默复用旧面板（F 阶段实测命中
+    10-28 的旧面板，差点把 rev3 误判为无效）。把特征缓存身份并入面板键后，
+    特征一改/缓存一重建，旧面板必然失配。
+    """
+    import hashlib as _hashlib
+    from aiq.features.pipeline import feature_cache_path
+    p = Path(feature_cache_path(str(dd), dv))
+    name = p.name
+    try:
+        mtime = str(p.stat().st_mtime_ns)
+    except OSError:
+        mtime = "missing"
+    try:
+        datafp = Path(str(p) + ".datafp").read_text(encoding="utf-8").strip()[:16]
+    except Exception:  # noqa: BLE001
+        datafp = ""
+    short = _hashlib.md5(f"{name}|{mtime}|{datafp}".encode()).hexdigest()[:10]
+    return name, mtime, datafp, short
+
+
 def build_panel(cfg: dict, store, track: str, days: int, *,
                 end: str | None = None, lookback_days: int = LOOKBACK_DAYS,
                 ctx_days: int = CTX_DAYS, rebuild: bool = False,
@@ -215,8 +239,13 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
 
     lookback_start = (pd.Timestamp(d0) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     ctx_start = (pd.Timestamp(d0) - pd.Timedelta(days=ctx_days)).strftime("%Y-%m-%d")
+    # 2026-10-29：面板指纹/缓存键并入特征缓存身份（见 _feature_cache_identity）。
+    _fc_name, _fc_mtime, _fc_datafp, _fc_id = _feature_cache_identity(dd, dv)
     fingerprint = {"track": track, "days": days, "h": h, "d0": d0, "d1": d1,
                    "min_n": MIN_N,
+                   "feature_cache": _fc_name,
+                   "feature_cache_mtime": _fc_mtime,
+                   "feature_data_fp": _fc_datafp,
                    "lookback_days": lookback_days, "ctx_days": ctx_days,
                    "data_version": dv, "db_last_date": all_dates[-1],
                    "boards": list(boards),
@@ -225,7 +254,7 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
                    # 否则旧（无过滤）面板缓存会被复用，评估结论继续失真。
                    "tradability_filter": "entry_limit_up_v1"}
     cache_key = (f"eval_panel_{track}_{days}d_h{h}_lb{lookback_days}"
-                 f"_{dv}_{d0}_{d1}.pkl")
+                 f"_{dv}_{d0}_{d1}_{_fc_id}.pkl")
     cache_path = dd / "cache" / cache_key
     if cache_path.exists() and not rebuild:
         try:
@@ -244,6 +273,15 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
     # ---- 1) 基础层：只取窗口 ----
     cache = Path(feature_cache_path(str(dd), dv))
     if not cache.exists():
+        # 2026-10-29（t4 C1/C3 永久修复）：**不再静默回退旧缓存**。
+        # 特征代码改动后新键不存在 = 缓存未刷新；用旧缓存评估会让新特征被
+        # 训练均值填充 → 结论系统性失真（F 阶段 rev3 差点因此被误判）。
+        import os as _os
+        if _os.environ.get("AIQ_EVAL_ALLOW_STALE_FEATURE_CACHE") != "1":
+            raise SystemExit(
+                f"特征缓存未跟上当前代码：{cache} 不存在。\n"
+                f"  改过 aiq/features/** 后缓存键会变，必须先跑一次训练/特征任务刷新缓存；\n"
+                f"  如需强行走旧缓存，设 AIQ_EVAL_ALLOW_STALE_FEATURE_CACHE=1（不推荐，结论可能失真）。")
         cands = sorted(glob.glob(str(dd / "cache" / "features_*.pkl")),
                        key=lambda p: Path(p).stat().st_mtime)
         if not cands:
@@ -251,10 +289,8 @@ def build_panel(cfg: dict, store, track: str, days: int, *,
         cache = Path(cands[-1])
         import datetime as _dt
         _mt = _dt.datetime.fromtimestamp(cache.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-        print(f"  ⚠ feature_cache_path() 指向的缓存不存在（特征代码改动会使缓存键失效）；"
-              f"退回最新 {cache.name}（mtime {_mt}）。\n"
-              f"    若近期改过 aiq/features/**，此缓存的基础层可能与当前代码不一致——"
-              f"保险做法是先跑一次训练刷新缓存。", flush=True)
+        print(f"  ⚠ AIQ_EVAL_ALLOW_STALE_FEATURE_CACHE=1：沿用最新旧缓存 {cache.name}（mtime {_mt}）——"
+              f"结论可能失真", flush=True)
     base = pd.read_pickle(cache)
     base["date"] = base["date"].astype(str)
     base["symbol"] = base["symbol"].astype(str).str.zfill(6)
