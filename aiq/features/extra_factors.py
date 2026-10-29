@@ -45,7 +45,9 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list",
              "margin_bal_ratio", "margin_buy_ratio", "margin_net",
-             "onin_div5", "flow_strength5", "follow_gap5", "vol_clv")
+             "onin_div5", "flow_strength5", "follow_gap5", "vol_clv",
+             "lev_main_div", "beta_shift", "twin_gap5",
+             "looo_catchup", "looo_corr")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -114,6 +116,26 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_follow_gap5(features, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("follow_gap5 计算失败（跳过该因子）: %s", e)
+    if "lev_main_div" in names:
+        try:
+            features = _add_levmain_div(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("lev_main_div 计算失败（跳过该因子）: %s", e)
+    if "beta_shift" in names:
+        try:
+            features = _add_beta_shift(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("beta_shift 计算失败（跳过该因子）: %s", e)
+    if "twin_gap5" in names:
+        try:
+            features = _add_twin_gap5(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("twin_gap5 计算失败（跳过该因子）: %s", e)
+    if any(n in names for n in ("looo_catchup", "looo_corr")):
+        try:
+            features = _add_looo_link(features, store, names)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("looo 联动因子计算失败（跳过）: %s", e)
     return features
 
 
@@ -780,3 +802,150 @@ def _add_beta_shift(features: pd.DataFrame, store) -> pd.DataFrame:
     logger.info("extra factor f_beta_shift: 覆盖 %.1f%%（%d 行）",
                 float(v.notna().mean()) * 100, int(v.notna().sum()))
     return out
+
+
+def _add_twin_gap5(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_twin_gap5 = 行业内 top-3 高相关伙伴的 5 日收益均值 − 个股自身 5 日收益。
+
+    机制（2026-10-29 个股间联动假设）：
+      每只股票在行业内找过去 60 日相关性最高的 3 只伙伴（剔除自身），
+      若伙伴们最近 5 日明显上涨而自己没跟上 → 未来 20 日补涨。
+    实证（控制 102008 后增量 IC）：
+      533d +0.0249（HAC t +4.09）、171d +0.0137（t +1.24），方向一致。
+    实现：行业内 60 日滚动相关矩阵（滑动窗口 + einsum），每天取 top3；
+      仅行业成员数 >=4 的股票可得值，其余 NaN。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=110)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT symbol, trade_date, close FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    close = b.pivot(index="trade_date", columns="symbol", values="close").astype("float64")
+    ret = close.pct_change(fill_method=None)
+    ir = store.query("SELECT symbol, industry FROM instrument")
+    ind_map = {str(r["symbol"]).zfill(6): (r.get("industry") or "未知") for r in ir} if ir else {}
+    ind_of = pd.Series({c: ind_map.get(c, "未知") for c in close.columns})
+    T = len(ret.index)
+    W = 60
+    out = np.full((T, len(close.columns)), np.nan)
+    ret5 = ret.rolling(5, min_periods=3).sum().values
+    cols_all = list(close.columns)
+    ri = {c: k for k, c in enumerate(cols_all)}
+    for ind, grp in ind_of.groupby(ind_of):
+        cols = list(grp.index)
+        n = len(cols)
+        if n < 4:
+            continue
+        idxs = [ri[c] for c in cols]
+        X = ret[cols].values
+        if T <= W + 6:
+            continue
+        sw = np.lib.stride_tricks.sliding_window_view(X, W, axis=0)
+        sw = np.transpose(sw, (0, 2, 1))
+        Xc = sw - sw.mean(axis=1, keepdims=True)
+        cov = np.einsum("twi,twj->tij", Xc, Xc) / W
+        var = np.einsum("tii->ti", cov)
+        sd = np.sqrt(np.maximum(var, 1e-12))
+        corr = cov / (sd[:, :, None] * sd[:, None, :])
+        d = np.arange(n)
+        corr[:, d, d] = -np.inf
+        order = np.argsort(-corr, axis=2)[:, :, :3]
+        for t in range(corr.shape[0]):
+            day = t + W - 1
+            if day >= T:
+                break
+            o = order[t]
+            for ii in range(n):
+                js = o[ii]
+                peer = float(np.nanmean(ret5[day, [idxs[j] for j in js]]))
+                own = ret5[day, idxs[ii]]
+                if np.isfinite(peer) and np.isfinite(own):
+                    out[day, idxs[ii]] = peer - own
+        del sw, Xc, cov, corr, order
+    feat = pd.DataFrame(out, index=ret.index, columns=cols_all).stack().rename("f_twin_gap5").reset_index()
+    feat.columns = ["date", "symbol", "f_twin_gap5"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    res = features.merge(feat, on=["date", "symbol"], how="left")
+    v = res["f_twin_gap5"]
+    logger.info("extra factor f_twin_gap5: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
+    return res
+
+
+def _add_looo_link(features: pd.DataFrame, store, names: tuple[str, ...]) -> pd.DataFrame:
+    """行业内 leave-one-out 联动因子：
+      f_looo_catchup = corr60(个股, 行业剔除自身) × 行业(剔除自身)5日收益 − 个股5日收益
+      f_looo_corr    = corr60(个股, 行业剔除自身)（联动强度）
+    实证（控制 102008 后增量 IC）：
+      looo_catchup 533d +0.0227(t 3.27) / 171d +0.0063(t 0.57)
+      looo_corr    533d +0.0241(t 2.96) / 171d +0.0265(t 1.29)
+    """
+    if features is None or features.empty:
+        return features
+    want = [n for n in ("looo_catchup", "looo_corr") if n in names]
+    if not want:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=110)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT symbol, trade_date, close FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    close = b.pivot(index="trade_date", columns="symbol", values="close").astype("float64")
+    ret = close.pct_change(fill_method=None)
+    ir = store.query("SELECT symbol, industry FROM instrument")
+    ind_map = {str(r["symbol"]).zfill(6): (r.get("industry") or "未知") for r in ir} if ir else {}
+    ind_of = pd.Series({c: ind_map.get(c, "未知") for c in close.columns})
+    T = len(ret.index)
+    W = 60
+    cap = np.full((T, len(close.columns)), np.nan)
+    cor = np.full((T, len(close.columns)), np.nan)
+    cols_all = list(close.columns)
+    ri = {c: k for k, c in enumerate(cols_all)}
+    for ind, grp in ind_of.groupby(ind_of):
+        cols = list(grp.index)
+        n = len(cols)
+        if n < 3:
+            continue
+        idxs = [ri[c] for c in cols]
+        X = ret[cols]
+        ind_sum = X.sum(axis=1)
+        Y = pd.DataFrame({c: (ind_sum - X[c]) / (n - 1) for c in cols}, index=X.index)
+        mx = X.rolling(W, min_periods=30).mean(); my = Y.rolling(W, min_periods=30).mean()
+        mxy = (X * Y).rolling(W, min_periods=30).mean()
+        vx = (X ** 2).rolling(W, min_periods=30).mean() - mx ** 2
+        vy = (Y ** 2).rolling(W, min_periods=30).mean() - my ** 2
+        c60 = (mxy - mx * my) / np.sqrt(vx * vy)
+        own5 = X.rolling(5, min_periods=3).sum()
+        peer5 = (ind_sum.rolling(5, min_periods=3).sum().values[:, None] - own5.values) / (n - 1)
+        gap = c60.values * peer5 - own5.values
+        for kk, c in enumerate(cols):
+            cor[:, idxs[kk]] = c60[c].values
+            cap[:, idxs[kk]] = gap[:, kk]
+    parts = []
+    if "looo_catchup" in want:
+        parts.append(pd.DataFrame(cap, index=ret.index, columns=cols_all).stack().rename("f_looo_catchup"))
+    if "looo_corr" in want:
+        parts.append(pd.DataFrame(cor, index=ret.index, columns=cols_all).stack().rename("f_looo_corr"))
+    feat = pd.concat(parts, axis=1).reset_index()
+    feat.columns = ["date", "symbol"] + [c for c in feat.columns[2:]]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    res = features.merge(feat, on=["date", "symbol"], how="left")
+    for c in [c for c in res.columns if c.startswith("f_looo_")]:
+        logger.info("extra factor %s: 覆盖 %.1f%%", c, float(res[c].notna().mean()) * 100)
+    return res

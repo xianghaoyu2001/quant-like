@@ -111,11 +111,13 @@ CONFIG_EXPECT = (
     # → 保持 deploy_refit_all=false（_eval 产物保留诚实 OOS，不做部署全量回灌）。
     ("ml.deploy_refit_all", lambda v: v is False, "is False"),
     ("ml.label_board_neutral", lambda v: v is False, "is False"),
-    ("signals.top_k_recommend", lambda v: _num(v) == 10, "== 10"),
+    # 2026-10-29 低本金落地配置（用户决定：3 万本金、万0.86+免五、集中持仓）：
+    # k=4 / 单只 25% / 最多 4 只；4 只 × 25% 覆盖 100% 资金（max_frac 30% 仅作整手机动上限）。
+    ("signals.top_k_recommend", lambda v: _num(v) == 4, "== 4"),
     ("profiles.main.signals.position_frac",
-     lambda v: abs(_num(v) - 0.05) < 1e-12, "== 0.05"),
-    ("profiles.main.signals.max_frac", lambda v: _num(v) <= 0.08 + 1e-12, "<= 0.08"),
-    ("profiles.main.risk_rules.max_positions", lambda v: _num(v) == 10, "== 10"),
+     lambda v: abs(_num(v) - 0.25) < 1e-12, "== 0.25"),
+    ("profiles.main.signals.max_frac", lambda v: _num(v) <= 0.35 + 1e-12, "<= 0.35"),
+    ("profiles.main.risk_rules.max_positions", lambda v: _num(v) == 4, "== 4"),
     ("backtest.cap_new_opens", lambda v: v is False, "is False"),
     ("backtest.live_universe_parity", lambda v: v is True, "is True"),
     ("data.qfq_backfill_days", lambda v: _num(v) == 90, "== 90"),

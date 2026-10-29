@@ -124,8 +124,11 @@ def test_dispatch_covers_all_supported():
         if name.startswith("margin_"):
             assert "margin_bal_ratio" in src and "_add_margin(" in src
             continue
-        assert f'"{name}" in names' in src, f"{name} 缺 dispatch 分支"
-        assert f"_add_{name}(" in src, f"{name} 缺 _add_ 调用"
+        grouped = f'"{name}"' in src and "for n in (" in src
+        assert (f'"{name}" in names' in src) or grouped, f"{name} 缺 dispatch 分支"
+        alt = "levmain_div" if name == "lev_main_div" else name
+        grouped_call = "_add_looo_link(" in src and name.startswith("looo_")
+        assert (f"_add_{name}(" in src) or (f"_add_{alt}(" in src) or grouped_call, f"{name} 缺 _add_ 调用"
 
 
 def test_lev_main_div_value():
@@ -152,3 +155,64 @@ def test_beta_shift_basic():
     out = _add_beta_shift(feats, FakeStore(_bars_constant(), index_rows=rows))
     # 数据太短（<30 行）→ 结果允许 NaN，但列必须存在且不报错
     assert "f_beta_shift" in out.columns
+
+
+def test_new_factors_registered():
+    """回归锁（2026-10-29 21:10 事故）：函数已实现但 SUPPORTED/dispatch 未接线 ->
+    训练静默变成"无因子"模型（未知因子仅 warning）。这里显式断言新因子已注册。"""
+    import inspect
+    from aiq.features.extra_factors import SUPPORTED, add_extra_factors
+    for name in ("lev_main_div", "beta_shift"):
+        assert name in SUPPORTED, name
+        assert f'"{name}" in names' in inspect.getsource(add_extra_factors), name
+
+
+def test_twin_gap5_basic():
+    from aiq.features.extra_factors import _add_twin_gap5
+    n_days = 90
+    dates = pd.date_range("2026-01-05", periods=n_days, freq="B").strftime("%Y-%m-%d").tolist()
+    rng = np.random.default_rng(0)
+    syms4 = ["600001", "600002", "600003", "600004"]
+    base = rng.normal(0, 0.01, size=n_days).cumsum()
+    bars, inst = [], []
+    for k, s in enumerate(syms4):
+        path = base + rng.normal(0, 0.005, size=n_days)
+        closes = 10 * np.exp(path + k * 0.001)
+        for d, c in zip(dates, closes):
+            bars.append({"symbol": s, "trade_date": d, "close": float(c)})
+        inst.append({"symbol": s, "industry": "测试行业"})
+    feats = pd.DataFrame({"symbol": syms4, "date": [dates[-1]] * 4})
+    out = _add_twin_gap5(feats, FakeStore(bars, inst=inst))
+    assert "f_twin_gap5" in out.columns
+    assert out["f_twin_gap5"].notna().sum() >= 1
+
+
+def test_looo_link_basic():
+    from aiq.features.extra_factors import _add_looo_link
+    n_days = 90
+    dates = pd.date_range("2026-01-05", periods=n_days, freq="B").strftime("%Y-%m-%d").tolist()
+    rng = np.random.default_rng(1)
+    syms4 = ["600001", "600002", "600003", "600004"]
+    bars, inst = [], []
+    base = rng.normal(0, 0.01, size=n_days).cumsum()
+    for k, s in enumerate(syms4):
+        path = base + rng.normal(0, 0.004, size=n_days)
+        closes = 10 * np.exp(path)
+        for d, c in zip(dates, closes):
+            bars.append({"symbol": s, "trade_date": d, "close": float(c)})
+        inst.append({"symbol": s, "industry": "测试行业"})
+    feats = pd.DataFrame({"symbol": syms4, "date": [dates[-1]] * 4})
+    out = _add_looo_link(feats, FakeStore(bars, inst=inst), ("looo_catchup", "looo_corr"))
+    assert "f_looo_catchup" in out.columns and "f_looo_corr" in out.columns
+    assert out["f_looo_corr"].notna().sum() >= 1
+
+
+def test_dispatch_and_supported_are_bidirectional():
+    """双向回归锁（2026-10-29 三次空跑事故）：dispatch 里引用的因子名集合
+    必须与 SUPPORTED 完全一致（margin_* 与 looo_* 共用分组分支，但名字必须出现）。"""
+    import inspect, re
+    from aiq.features.extra_factors import SUPPORTED, add_extra_factors
+    src = inspect.getsource(add_extra_factors)
+    quoted = set(re.findall(r'"([a-z][a-z_0-9]+)"', src))
+    expect = set(SUPPORTED)
+    assert quoted == expect, (quoted ^ expect)

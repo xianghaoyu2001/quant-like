@@ -1,365 +1,271 @@
-# ============================================
-# AI 量化交易工具主配置（无密钥；密钥在 .env）
-# 注意：每个顶级键只能出现一次（PyYAML 重复键后者覆盖前者，
-# 早期段落会静默失效）——已合并为单段。
-# ============================================
-
 paths:
-  data_dir: D:/ai-quant-data        # 开发/训练库        # SQLite、模型产物、日志（C 盘空间紧张）
+  data_dir: D:/ai-quant-data
   db_file: aiq.db
-
 universe:
-  # 2026-10-26 用户约束：只交易普通 A 股（沪/深主板）。创业板(300/301/302)、科创板(688/689)、
-  # 北交所在券商端均无购买权限 -> 从股票池彻底移除，避免推荐不可交易标的。
-  boards: ["600", "601", "603", "605", "000", "001", "002", "003"]
-  include_main_board: false         # 已在 boards 全量覆盖
+  boards:
+  - '600'
+  - '601'
+  - '603'
+  - '605'
+  - '000'
+  - '001'
+  - '002'
+  - '003'
+  include_main_board: false
   exclude_st: true
-  min_market_cap: 2000000000.0     # 最低流通市值（元），过滤流动性不足
-  min_price: 5.0                    # 最低股价
+  min_market_cap: 2000000000.0
+  min_price: 5.0
   max_price: 500.0
-  top_n_candidates: 20              # ML 初筛候选池大小（进入 LLM 深度分析）
-
+  top_n_candidates: 20
 ml:
-  # 2026-10-26 用户决策：**全 A 股训练，再筛出主板交易**（方案 A）。
-  # 训练板块与交易池解耦——训练用全市场（样本 628 万行、行业组更完整），
-  # 推理/交易只保留主板（用户无创业板/科创板购买权限）。
-  # 置空 = 全 A 股训练；要限制训练板块时填 ["600","601",...]。
   train_boards: []
-  label_h: 20                          # M7：h=20 实证 ICIR 0.748 vs h=5 的 0.469
-  residual_neutral_size: false         # 市值中性不可行：fundamental.market_cap 全 NULL——数据源无历史市值；硬断言防假中性化
-  # 2026-10-27 审计 B7：全 A 训练时 20cm 与 10cm 被放进同一 (日,行业) 组去均值 →
-  # 主板标签被 20cm 波动污染。true 时分组键加 board（默认 false，保持旧口径）。
+  label_h: 20
+  residual_neutral_size: false
   label_board_neutral: false
-  label_industry_neutral: true         # 两层架构 P1（2026-08-25 用户拍板）：标签按(日,行业)去均值，只学行业内 alpha；
-                                       # 根治 f_industry_code 行业贝塔外推（电子滞涨霸榜/有色+19%被压制实锤）。
-                                       # 行业轮动暴露交给配额层(每行业≤2)+偏离监控；编码保留作行业内交互钥匙。
-  label_threshold: 0.03             # 阈值注释随行保留
-  fit_labels: binary_median         # M6b：二分类拟合+概率打分，全量实验逐日IC 0.0881 vs 回归 0.0693
-  drop_features: []                           # 迭代3（2026-08-25 凌晨）：实验证实去行业编码致主模型早停 3-6 棵无区分度——恢复编码作贝塔锚，行业覆盖由状态特征+配额层保障
-  # P1-12（2026-10-25 审查，漂移已复核·证实）：以下三个键此前**只存在于未版本化的
-  # 便携版配置**，而当前 active 模型 n_features=102/104 用的正是这版口径——
-  # 在源码树或服务器重训会静默得到旧口径模型且无任何报警。现回合入 git。
-  drop_features_extra: ["f_is_688", "f_is_300", "f_gap_1", "f_vol_skew", "f_limit_streak",
-                        # 2026-10-27 审计 B8：主 seed gain=0 的死特征
-                        "f_lhb_net", "f_lhb_buy", "f_cu_mom_20",
-                        "f_long_lower_shadow", "f_breakout_20"]
-                                       # dedup 5 列（主板逐日配对 t=+9.38，已采纳）
-  extra_factors: []                    # 缓存后置因子（两融等实验因子，全部否决→空）
-  horizons: [20]                       # 多周期标签；加权集成实验失败（最佳 t=+0.28）→ 单周期
+  label_industry_neutral: true
+  label_threshold: 0.03
+  fit_labels: binary_median
+  drop_features: []
+  drop_features_extra:
+  - f_is_688
+  - f_is_300
+  - f_gap_1
+  - f_vol_skew
+  - f_limit_streak
+  - f_lhb_net
+  - f_lhb_buy
+  - f_cu_mom_20
+  - f_long_lower_shadow
+  - f_breakout_20
+  extra_factors: []
+  horizons:
+  - 20
   train_min_bars: 1200
   train_years: 5
-  use_ranker: false                 # 回归目标（qlib 式 mse + 标签 winsorize——搜索/训练/回测目标统一；排序语义在 combine 池内 rank）
-  ic_retrain_threshold: 0.02        # IC 漂移自训练阈值（预测分与已实现收益的秩相关）
-  min_auc: 0.50                     # P0（2026-10-23）：改用 auc_fit（模型真正拟合的二值标签）；
-                                    # y_buy/y_buy_q 是绝对收益标签，与行业中性目标不同源
-  min_ic: 0.05                      # 2026-10-27 审计 B9：0.02 门只在"完全崩坏"时拦、
-                                    # 5 天 IC 也能上线 → 提到 0.05（实测健康模型 0.10-0.15）
-  min_test_days: 60                 # 2026-10-27 审计 B9：IC 评估天数下限（防小样本偶发高 IC）
-  # 2026-10-27 审计 A2（当前实盘正在缺数据）：关键列覆盖率硬门。
-  # 2026-10-27 生产库 daily_valuation 仅 12 行 → f_turnover/f_market_cap_log 覆盖 4.8%、
-  # f_amt_z* 0%，两列 gain 合计 21.8% 被训练均值填充，周期仍记 ok 并出信号。
-  # 2026-10-28：日频特征缓存（默认关；16GB 生产机冷跑 OOM 风险，待分块验证后再开）
+  use_ranker: false
+  ic_retrain_threshold: 0.02
+  min_auc: 0.5
+  min_ic: 0.05
+  min_test_days: 60
   live_feature_cache: true
-  min_critical_coverage: 0.5        # 关键列当日覆盖率 < 此值 → ERROR + app_state 告警
-  critical_coverage_fatal: false    # true = 覆盖率不达标直接 CycleFatal（停止出信号）
-  regime_models: false              # 牛熊分桶模型关闭（bear 桶 IC 仅 13 天、bull 37 天不可信）
-  min_best_iteration: 1            # 树数门槛只拦完全退化——退化看 n_distinct_pred/std；best_iteration=1 的 IC 0.037 模型有效（20260810_233655 实证）
-  feature_workers: 0                # 串行（16GB 内存实测多进程 OOM/资源不足——Windows 进程池不可行）
-  cv_folds: 4                       # walk-forward 折数（便携版为 2：训练机内存差异，
-                                    # 见 tests/test_config_contract.py 的允许差异清单）
-  tree_count_selection: fixed  # 用各折稳健树数中位数回灌，避免终端窗口过拟合
-  # 2026-10-25 验证集标定：main 200 / star 100（见 config_schema 注释）
+  min_critical_coverage: 0.5
+  critical_coverage_fatal: false
+  regime_models: false
+  min_best_iteration: 1
+  feature_workers: 0
+  cv_folds: 4
+  tree_count_selection: fixed
   fixed_n_estimators: 200
-  n_seeds: 3                        # 多 seed bagging 集成数（1=单模型）
-  sample_decay_halflife_days: 365   # 样本时间衰减半衰期（0=不衰减）
-  # 2026-10-27 审计 B2：在役模型 train_end=2025-11-20 而库内到 2026-10-26 →
-  # 223 个交易日（decay 权重最高段）从未进部署模型。deploy_refit_all=true 让
-  # 评估产物(_eval)保持诚实 OOS，部署产物用全量（含 test）重训。
+  n_seeds: 3
+  sample_decay_halflife_days: 365
   deploy_refit_all: false
-  refit_full: true                  # M1（2026-08-16）：验证集选定树数后在 train+valid 全窗口
-                                    # 回灌重训最终模型——旧流程注册的 80% 模型从未见过最近一年数据
-                                    # （lgb_20260815 三件套 train_end=2025-08-06 实证）
-  auto_ensemble_k: 3                # M2（2026-08-16）：实盘推理取最近 3 个同 regime 模型
-                                    # rank-平均——重训间 IC 0.055↔0.117 跳动属重训噪声，时序集成平滑
-  monotone_caps: false              # 关闭验证（弱信号先验效果差嫌疑——回测对比）
-  calibrate_prob: false             # 关闭验证（验证集双重使用——回测对比）
-  engine: lightgbm                  # 单引擎（用户决定：XGB 不要——qlib 基准 LGB>=XGB，省训练时间）
-  ensemble: []                    # 空=使用最新分 regime 模型（旧三模型 ensemble 已停用）
+  refit_full: true
+  auto_ensemble_k: 3
+  monotone_caps: false
+  calibrate_prob: false
+  engine: lightgbm
+  ensemble: []
   tune:
-    enabled: false                  # 搜索已完成（最优参数已写入 lgb_params）
+    enabled: false
     n_trials: 40
   lgb_params:
     n_estimators: 3000
-    learning_rate: 0.02          # M5（2026-08-22 单变量实验）：0.05 下早停仅 12 树（用户质疑'树太少'属实）；0.02→136 树 ic_valid +9%、ICIR 0.64 最优；0.01 过头(221树 IC 略降)
+    learning_rate: 0.02
     max_depth: 6
-    num_leaves: 63               # 回退合规（<= 2^6=64——92 违反官方约束过拟合风险）
-    min_child_samples: 100       # 回退适中（64 偏小）
+    num_leaves: 63
+    min_child_samples: 100
     feature_fraction: 0.8
     bagging_fraction: 0.8
     bagging_freq: 1
-    lambda_l1: 10.0              # 回退（40 偏高）
-    lambda_l2: 10.0              # 回退（12→10）
+    lambda_l1: 10.0
+    lambda_l2: 10.0
     early_stopping_rounds: 300
     n_jobs: 8
     seed: 42
-    # P2-34（2026-10-25 审查）：这三个是**活键**——train.py 把它们整体
-    # `dict(cfg["ml"]["lgb_params"])` 后 `**lgb_params` splat 进 LightGBM 构造器。
-    # 我此前的"12 个死键"审计用 grep 字面量，看不见 splat，误判为死键；
-    # 若按那份清单清理会回退 +6.3% IC。现补入 git 以免再次误删。
     cat_smooth: 100
     max_cat_threshold: 8
     min_data_per_group: 200
-
 llm:
-  # P（2026-10-22）：DeepSeek 账户欠费（HTTP 402 Insufficient Balance）自 09-28
-  # 起 3,202 次调用全失败，但旧实现只有 WARNING、周期仍记 ok，且每轮还继续
-  # 打 200-600 次注定失败的请求（实测把单周期拖到 25 分钟）。已关闭纯 ML 运行：
-  # 模型 alpha 本身经过 OOS 验证（逐日 IC 0.09、十分位多空 +3.5pp/20日），
-  # 不依赖 LLM。充值后把 enabled 改回 true 即可恢复新闻情绪与多智能体裁定。
-  enabled: false                    # false 则跳过新闻情绪与多智能体分析（降级纯 ML）
-  agent_chain_enabled: false        # 5 角色辩论链（依赖 LLM，enabled=false 时一并关闭）
+  enabled: false
+  agent_chain_enabled: false
   base_url: https://api.deepseek.com
-  model: deepseek-v4-flash          # 思考模式支持；temperature 在思考模式下被忽略
+  model: deepseek-v4-flash
   thinking_mode: true
   timeout_s: 60
   max_retries: 3
   json_mode: true
-  tokens_per_cjk_char: 0.6          # 中文 token 估算系数
-  analysis_top_n: 20                # 每轮 LLM 深度分析候选数（含持仓）
-  
-  deep_dive_top_n: 5                # 完整 5 角色链股票数（其余候选单次组合经理裁定，P2-6 省钱）
-  analyze_holdings: true            # 是否每轮分析当前持仓股
-  agent_concurrency: 4              # 智能体/新闻/情绪 并行度（DeepSeek 慢调用，并发提速；429 时调低）
-  daily_budget_rmb: 20.0            # 每日 LLM 预算（元），超出自动降级浅层裁定/纯 ML
-
-# RL（PPO 仓位建议）——2026-08-13 恢复代码后 A/B 复验：OOS 回测 RL 58.6% vs
-# 等权 top-k 71.2%（-12.7pp，夏普 0.73 vs 0.96），确认无决策价值，维持禁用。
+  tokens_per_cjk_char: 0.6
+  analysis_top_n: 20
+  deep_dive_top_n: 5
+  analyze_holdings: true
+  agent_concurrency: 4
+  daily_budget_rmb: 20.0
 rl:
-  enabled: false                    # false=不训练/不加载 PPO（代码已修复可用，可随时开启复验）
-
-
+  enabled: false
 signals:
-  
-  
-  
-  
-  
-                                    
-  # P（2026-10-22 审计 D）：下面三个键是"双轨改造"的直接产物，单轨回滚时也应保持。
-  board_pool_normalize: false       # 分池归一化制造"每板块必须有人"+正反馈，双轨后必须关闭
-  max_star_frac: 0                  # "候选只数占比"≠"持仓市值占比"，双轨后语义消失
-  max_drop: 2                       # 单次替换上限：满仓死锁修复后 0（不限）可能一周期卖光低分持仓
-  position_frac: 0.05               # 单只基础建议仓位（分轨时由 profiles.*.signals 覆盖）
-  max_frac: 0.08                    # 2026-10-27 审计 C3：0.15 会静默截断 position_frac，与 K=10×5% 配套
-  
-  # ---- P：牛熊 regime 参数表（detect_regime 三档覆盖；缺省键回退基础值）----
+  board_pool_normalize: false
+  max_star_frac: 0
+  max_drop: 2
+  position_frac: 0.25
+  max_frac: 0.3
   regime:
     bull:
-      position_frac: 0.08           # 牛市放大基础仓位
-      max_positions: 10             # 持仓数上限放宽
-      trailing_stop_pct: 0.15       # 移动止盈放宽（让利润奔跑）
-      
+      position_frac: 0.25
+      max_positions: 4
+      trailing_stop_pct: 0.15
     neutral: {}
     bear:
-      position_frac: 0.03           # 熊市缩仓
-      max_positions: 6
-      trailing_stop_pct: 0.08       # 止损收紧
-      
-  
+      position_frac: 0.25
+      max_positions: 4
+      trailing_stop_pct: 0.08
   sell_buy_cooldown_hours: 24
-  max_buys_low_breadth: 3              # 低宽度（<50%）每周期最多买入数——平滑建仓       # 卖出→买入冷却（同股 24h 内不反手买）
-  trend_filter: true                # 自适应：bear/通过率<15% 时跳过（扩展版已修复 0 买入死锁根因，不再需要关闭）
-  momentum_blend_weight: 0.0            # A/B 证实冗余（模型已含动量族）——2026-08-11 关闭
+  max_buys_low_breadth: 3
+  trend_filter: true
+  momentum_blend_weight: 0.0
   bear_momentum_blend_weight: 0.0
-  bear_empty_gate: false             # 择时硬门（检测 D4 否决：阴跌空仓错过反弹 -8.8 点）
-  # 2026-10-27 审计 C9：K=5 是集中度最差角落（t4 面板 K10 alpha t=4.06 vs K5 t=2.35；
-  # t5 代理 63 期 K5 -47.0% MDD vs K20 -28.1%；t5 真实打分回放 top5 -0.25% < top20 +0.21%）。
-  top_k_recommend: 10
+  bear_empty_gate: false
+  top_k_recommend: 4
   neutral_momentum_blend_weight: 0.0
-  bear_width_halving: true          # 熊市且当日宽度 <40% 时基础仓位再减半
-  # P（2026-09-10 换仓频率收敛，实盘/回测同源）：生产库两窗口回测实证——
-  # 每日换仓 -19.7%、20 交易日 +11.3%（唯一两窗口均为正的频率），中间频率全噪声。
-  # 0=取 ml.label_h（20 交易日，与模型预测周期一致）。
-  rebalance_every_days: 0           # 持仓替换最小间隔（交易日；0=取 label_h）
-  # max_star_frac / max_drop 已上移到 signals 段首（0 / 2）——此处不重复定义，
-  # PyYAML 重复键会被 _UniqueKeyLoader 直接报错
-
+  bear_width_halving: true
+  rebalance_every_days: 0
 backtest:
-  walk_forward: true                # 回测用当时最新模型（防样本内偏差），false=用当前模型
-  # 2026-10-27 审计 C1（P0）：引擎把 max_drop 也用在新开仓上 → 每 20 交易日最多开 2 只。
+  walk_forward: true
   cap_new_opens: false
   live_universe_parity: true
-  # 2026-10-28（口径缺口②）：离线回测 list 信号按实盘 position_frac×top_k 缩放敞口
   apply_live_sizing: true
   initial_capital: 1000000.0
-  commission_rate: 0.00025          # 佣金（双边）
+  commission_rate: 8.6e-05
   min_commission: 5.0
-  stamp_tax_rate: 0.0005            # 印花税（仅卖出）
-  transfer_fee_rate: 0.00001        # 过户费
-  slippage: 0.001                   # 滑点
-  fill_on: next_open                # next_open / same_close
-  benchmark: "000300"
-  # 基准指数（原 000688 是国城矿业个股——代码撞车，
-                                    # 回测基准/超额收益一直拿个股价格曲线，P 修正为沪深300）
-  warmup_days: 0                    # P（2026-10-22）：净值曲线热身期剔除天数（0=自动）
-  min_annualize_days: 60            # 有效交易日 < 此值不出年化/夏普
-
+  stamp_tax_rate: 0.0005
+  transfer_fee_rate: 1.0e-05
+  slippage: 0.001
+  fill_on: next_open
+  benchmark: '000300'
+  warmup_days: 0
+  min_annualize_days: 60
 paper:
   initial_capital: 1000000.0
   account_name: 模拟盘
-
 push:
-  mode: only_on_signal              # only_on_signal / always / summary_only
-  close_summary_time: "15:05"
-  max_daily_pushes: 5               # 每日推送上限（防打扰）
-  min_new_signals_to_push: 1        # 至少出现 N 个新信号才推送
-  alert_drop_pct: 3.0               # 持仓盘中跌幅 ≥ 此值（%）即时告警
-  webhook_url: ""                   # 可选：钉钉/企业微信/Server酱 webhook，填了即双通道推送
-  # 2026-10-25：实测 168 次推送微信失败 140 次(84%)、邮件 133/134 成功(99.3%)
-  # → 关闭微信直接发邮件，不再白等也不往 push_log 堆 failed 噪音。
+  mode: only_on_signal
+  close_summary_time: '15:05'
+  max_daily_pushes: 5
+  min_new_signals_to_push: 1
+  alert_drop_pct: 3.0
+  webhook_url: ''
   weixin_enabled: false
-  heartbeat_enabled: true   # 每日首周期必发心跳邮件（无信号也发）
-
+  heartbeat_enabled: true
 schedule:
   timezone: Asia/Shanghai
-  intraday_interval_minutes: 60     # 计算频率（分钟）；留空 intraday_times 时自动生成
-                                    # P（2026-10-22）：30→60。单周期实测 14~25 分钟
-                                    # （特征在 5 年历史上算完 107 列再切当日），30 分钟节拍
-                                    # 必然重叠被 skip_overlap 丢掉；且盘中日线不更新，
-                                    # asof 恒为昨收，一天内模型分基本不变。
-  intraday_times: []                # 显式周期时间（可选，优先级高于间隔）
-  daily_update: "15:30"
-  retrain_check: "sun 20:00"
-  valuation_backfill: "sun 22:30"   # pe_ttm/ps_ttm 百度源每周自动回补（约 30 分钟）
-  snapshot_retention_days: 5        # 盘中快照保留（更早的按日聚合归档）
-  cycle_lock_ttl_minutes: 45        # P（2026-10-22）：周期锁僵尸判定 TTL；超时抢占并告警
-
+  intraday_interval_minutes: 60
+  intraday_times: []
+  daily_update: '15:30'
+  retrain_check: sun 20:00
+  valuation_backfill: sun 22:30
+  snapshot_retention_days: 5
+  cycle_lock_ttl_minutes: 45
 risk_rules:
-  trend_filter_loose: true           # B 方案（2026-08-26 用户拍板）：买入趋势过滤仅要求 close>MA20，
-  # 2026-10-26 实证变更：loose -> cliff。同一模型/面板/成本下 Top-K 净 alpha
-  # （K=5 扣成本）：不过滤 +1.21% / loose -1.19% / strict -1.62% / cliff +1.74%。
-  # loose 与 base 逐日配对 Δ=-2.40%、t_HAC=-4.22，且跨 K(3/5/10)、跨前后半段、
-  # 跨牛/中性/熊全部一致更差（69% 交易日跑输）——它把模型高分股（反转=超跌）
-  # 系统性拦掉。cliff 只挡跌破 MA250x75% 的腰斩股，在所有分段都不差于 base。
+  trend_filter_loose: true
   trend_mode: cliff
-                                     # 放开 MA20>MA60 多头排列强制——行业中性模型高分股富含超跌行业内龙头
   enabled: true
-  time_stop_days: 20                # M7 对齐：与 label_h=20 匹配的持有期风控   # P1-2：对齐 label_h=20
-  stop_loss_pct: 0.08               # 收盘跌破成本 -8% → 卖出建议
-  trailing_stop_pct: 0.2           # 峰值回撤 ≥10% → 卖出建议   # P1-2：同步两轨（10% 被正常波动频繁触发）
-  ma_stop_period: 0                # 收盘跌破 MA20 → 卖出建议   # P1-2（2026-10-25）：与两轨同步——MA 止损已被 T4实验否决（配对 -1.98/-2.72pp）
-  event_sell_threshold: -0.4        # 新闻情绪 ≤ -0.4 → 立即卖出
-  max_industry_frac: 0.30           # 2026-10-27 审计 C3：K=10 时 25% 会误伤同行业第二只
-  max_positions: 10                 # 2026-10-27 审计 C2：与 top_k_recommend=10 对齐
-  circuit_breaker_drawdown: 0.0      # 已关闭（08-08 用户决定：08-06 恢复 artifact 污染峰值基准）；恢复设 0.10
-  # ---- 高位抛售（进攻型退出，P 2026-08-15；默认关，需回测验证后开启）----
-  # 只在浮盈时触发（避开"亏损割肉后追高"反向暴露）；当日买入冷却。
-  sell_high_rsi: false              # RSI(14) 超买抛售（浮盈时）
+  time_stop_days: 20
+  stop_loss_pct: 0.08
+  trailing_stop_pct: 0.2
+  ma_stop_period: 0
+  event_sell_threshold: -0.4
+  max_industry_frac: 0.3
+  max_positions: 4
+  circuit_breaker_drawdown: 0.0
+  sell_high_rsi: false
   sell_high_rsi_threshold: 75
-  sell_high_bias: 0.0               # 乖离率 |close/MA20-1| 超阈值抛售（0=关；建议 0.18）
-  sell_high_mom: false              # 动量衰竭：5日收益<0 且 20日收益>10% 抛售
-
-# ============================================
-# 板块双轨（2026-10-22）：科创板 / 普通A股 分开建模、分开决策、分开账本
-#
-# 实证依据（2026-07-30~09-29 生产预测 8 万条，逐日截面）：
-#   板块      逐日IC   十分位多空(20日)  top5 相对板块中位 alpha
-#   科创板    0.1045   +3.86pp          +5.86pp（95% 胜率）
-#   创业板    0.0670   +3.25pp          +2.95pp（50%）
-#   主板      0.0975   +3.19pp          +2.16pp（50%）
-# 科创板 alpha 最稳但波动最大（20cm 涨跌幅），与主板共用一套模型/仓位/止损
-# 等于让两者互相折中。旧的 max_star_frac（候选只数占比）与 board_pool_normalize
-# （按板块各自归一化）是这套双轨的劣化近似，双轨启用后两者都应关闭。
-#
-# 回滚：删掉整段 profiles（或把 enabled 改 false）即回到单轨，行为与改造前一致。
-# ============================================
+  sell_high_bias: 0.0
+  sell_high_mom: false
 profiles:
   star:
-    enabled: false   # 2026-10-26 用户无科创板购买权限，关闭该轨
+    enabled: false
     label: 科创板
-    boards: ["688", "689"]
+    boards:
+    - '688'
+    - '689'
     account_name: 模拟盘-科创
-    initial_capital: 300000.0     # 30% 资金：波动大、20cm 涨跌停
+    initial_capital: 300000.0
     signals:
       position_frac: 0.25
-      max_frac: 0.30
+      max_frac: 0.3
       top_k_recommend: 4
       max_buys_low_breadth: 2
       board_pool_normalize: false
-      max_star_frac: 0             # 双轨后该参数语义消失
+      max_star_frac: 0
       max_drop: 2
-      industry_selection:              # P1-12：只存在于便携版的配额层
+      industry_selection:
         enabled: false
         max_per_industry: 2
       regime:
-        neutral: {position_frac: 0.25}
-        bull: {position_frac: 0.30, max_positions: 3}
-        bear: {position_frac: 0.15, max_positions: 3}
+        neutral:
+          position_frac: 0.25
+        bull:
+          position_frac: 0.3
+          max_positions: 3
+        bear:
+          position_frac: 0.15
+          max_positions: 3
     risk_rules:
-      max_positions: 4             # 4 × 25% = 满仓本轨 30 万
-      stop_loss_pct: 0.12          # 20cm 板放宽止损，避免正常波动被扫出
-      # T4（2026-10-23 实测）：均线止损关闭（占退出 73%，配对 −1.98pp）；
-      # 移动止盈放宽到 20%（15% 在正常回撤里过早离场）。与生产 config 同步。
-      trailing_stop_pct: 0.20
+      max_positions: 4
+      stop_loss_pct: 0.12
+      trailing_stop_pct: 0.2
       ma_stop_period: 0
-      time_stop_days: 20           # 对齐 label_h=20
+      time_stop_days: 20
     ml:
-      # 科创轨样本 ~61 万行、行业内中位仅 4 只：行业中性组内去均值噪声大，
-      # 改用板块内去均值（板内 66 行业仍保留，但组样本更稳定由 fallback 兜底）
-      # P0（2026-10-23 实测）：min_group=10 会让 25.9% 的样本回退全市场中位数
-      # （= 行业中性化在四分之一样本上失效）。改 3 → 回退降到 5.4%。
       label_min_group: 3
-      # 科创轨只有 1 只有色成分股 → f_cu_mom_20/60 在轨内等于单股哑变量
-      # （≈945 行 / 30 万行），无截面信息且易过拟合；主板 109 只有色成分股保留。
-      drop_features: ["f_cu_mom_20", "f_cu_mom_60"]
-      # P1-12：科创轨用**市场中性**标签（行业内样本太少）。此键此前只在便携版，
-      # 且 eval_ab 未合并 profile → star 轨所有 A/B 结论曾测在错误的行业中性目标上
-      # （P1-4 已修）。
+      drop_features:
+      - f_cu_mom_20
+      - f_cu_mom_60
       label_industry_neutral: false
-      fixed_n_estimators: 158   # 科创窄甜点（2026-10-26 实测）：158→单调性0.733；100→0.115；200→0.055（顶端反转）
+      fixed_n_estimators: 158
   main:
     enabled: true
     label: 普通A股
-    # 2026-10-26 用户约束：只交易普通 A 股（主板），已移除 300/301/302；star 轨已关闭。
-    boards: ["600", "601", "603", "605", "000", "001", "002", "003"]
+    boards:
+    - '600'
+    - '601'
+    - '603'
+    - '605'
+    - '000'
+    - '001'
+    - '002'
+    - '003'
     account_name: 模拟盘-主板
-    initial_capital: 700000.0     # 70% 资金：样本多、波动小
+    initial_capital: 30000.0
     signals:
-      # 2026-10-27 审计 C2/C9：K=10 × 5% = 50% 名义敞口（目标平均 45-60%）
-      position_frac: 0.05
-      max_frac: 0.08
-      top_k_recommend: 10
+      position_frac: 0.25
+      max_frac: 0.3
+      top_k_recommend: 4
       max_buys_low_breadth: 5
       board_pool_normalize: false
       max_star_frac: 0
       max_drop: 2
-      industry_selection:              # P1-12：只存在于便携版的配额层
-        # P2-15：默认关闭。研究侧净 alpha t=1.50 未达采纳线（≥2.5），
-        # 且生产从未实际走过该路径（DB 0 条"行业补位"理由）——
-        # 新构建上线不应首次激活一个未验证的行为。
+      industry_selection:
         enabled: false
         max_per_industry: 2
       regime:
-        # 2026-10-27：与 K=10 配套目标敞口（neutral 50% / bull 60% / bear 30%）
-        neutral: {position_frac: 0.05}
-        bull: {position_frac: 0.06, max_positions: 10}
-        bear: {position_frac: 0.03, max_positions: 8}
+        neutral:
+          position_frac: 0.25
+        bull:
+          position_frac: 0.25
+          max_positions: 4
+        bear:
+          position_frac: 0.25
+          max_positions: 4
     risk_rules:
-      max_positions: 10            # 2026-10-27 审计 C2：10 × 5% = 50% 名义敞口
+      max_positions: 4
       stop_loss_pct: 0.08
-      # T4（2026-10-23 实测）：均线止损关闭（占退出 44%，配对 −2.72pp）；
-      # 移动止盈 10%→20%（10% 被正常波动频繁触发，占退出 43%）。
-      # 与生产 config 同步——否则回测/开发用旧参数，与实盘漂移。
-      trailing_stop_pct: 0.20
+      trailing_stop_pct: 0.2
       ma_stop_period: 0
       time_stop_days: 20
     ml:
       label_min_group: 5
-
-# 2026-10-27 审计 A3：复权混装回补窗口
 data:
   qfq_backfill_days: 90
-
 logging:
   level: INFO
   file: logs/aiq.log

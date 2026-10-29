@@ -72,6 +72,42 @@ def _apply_live_sizing(cfg: dict, top_k: int | None) -> dict:
                                 "list_max_position": mf}}
 
 
+def _regime_split_stats(dates, equity, seg, effective_start: str | None = None) -> dict:
+    """牛熊分段统计（真实分段收益）。
+
+    2026-10-28 修复（codex 指出的 Bull -7.27% / Bear 等于总收益 异常）：
+    旧实现 = {regime: 该 regime 首个净值 / 最后一个净值 - 1}，两个错：
+    ① 用的是**该 regime 出现日的首末净值**，中间夹着别的 regime 的涨跌 → 既不是
+       分段收益也不是日收益加总（实测 bull 171 + bear 115 + neutral 19 = 305 天，
+       远超 effective_days=170：把预热期也算进去了）；
+    ② 未限制有效窗口（首个成交日之后）。
+    现改为：按日收益链式复合（Π(1+r)），只统计 effective_start 之后的日期。
+    """
+    _es = str(effective_start or dates[0])[:10] if dates else ''
+    _idx0 = None
+    for i, d in enumerate(dates):
+        if str(d)[:10] >= _es:
+            _idx0 = i
+            break
+    if _idx0 is None:
+        return {}
+    out: dict[str, dict] = {}
+    for i in range(max(_idx0, 1), len(dates)):
+        d = str(dates[i])
+        r = seg.get(d)
+        if r is None:
+            continue
+        e0 = float(equity[i - 1])
+        e1 = float(equity[i])
+        if e0 <= 0 or not np.isfinite(e0) or not np.isfinite(e1):
+            continue
+        slot = out.setdefault(r, {'days': 0, 'growth': 1.0})
+        slot['days'] += 1
+        slot['growth'] *= e1 / e0
+    return {r: {'days': int(v['days']), 'ret': float(v['growth'] - 1.0)}
+            for r, v in out.items() if v['days'] >= 1}
+
+
 def _bt_boards(cfg: dict) -> list[str] | None:
     """回测股票池的板块前缀（与实盘 universe.boards 同源）。
 
@@ -250,14 +286,11 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
                 if d in ic.index and not np.isnan(ma20[d]):
                     cur = "bull" if ic[d] > ma20[d] else "bear"
                 seg[d] = cur or "neutral"
-            eq_by_seg: dict[str, list[float]] = {}
-            for d, v in zip(result.dates, result.equity_curve):
-                eq_by_seg.setdefault(seg[d], []).append(v)
-            regime_split = {}
-            for r, vals in eq_by_seg.items():
-                if len(vals) >= 2:
-                    regime_split[r] = {"days": len(vals),
-                                       "ret": float(vals[-1] / vals[0] - 1)}
+            # 2026-10-28：改为链式日收益 + 只统计有效窗口（旧实现把预热期计入、
+            # 且用 regime 首末净值近似分段收益 → 天数超 effective_days、分段收益失真）。
+            _eff_start = (result.metrics or {}).get("effective_start") or start
+            regime_split = _regime_split_stats(result.dates, result.equity_curve, seg,
+                                              _eff_start)
             # P：0 信号路径（空仓）——用基准指数分段报告牛/熊市指数表现
             # （"空仓躲过熊市 X%、踏空牛市 Y%"对照，keys 用 bench_ 前缀区分）
             if not regime_split:
@@ -271,17 +304,16 @@ def _run_offline_backtest_impl(cfg, model_path, start, end, top_k, min_score,
                         bc = bb["close"].astype(float)
                         # 短窗口用 MA10 分段（MA20 在 <20 日窗口全 NaN）
                         bma = bc.rolling(min(10, max(2, len(bc) // 2))).mean()
-                        bsegs: dict[str, list[float]] = {}
+                        # 2026-10-28：同 _regime_split_stats——链式日收益而非首末净值
+                        _bseg: dict[str, str] = {}
                         for d, c, ma in zip(bb["trade_date"], bc, bma):
                             if np.isnan(ma):
                                 continue
-                            r = "bull" if c > ma else "bear"
-                            bsegs.setdefault(r, []).append(c)
-                        for r, vals in bsegs.items():
-                            if len(vals) >= 2:
-                                regime_split[f"bench_{r}"] = {
-                                    "days": len(vals),
-                                    "ret": float(vals[-1] / vals[0] - 1)}
+                            _bseg[str(d)] = "bull" if c > ma else "bear"
+                        _bd = [str(x) for x in bb["trade_date"]]
+                        _bp = [float(x) for x in bc]
+                        for r, v in _regime_split_stats(_bd, _bp, _bseg).items():
+                            regime_split[f"bench_{r}"] = v
             if regime_split:
                 result.metrics["regime_split"] = regime_split
                 logger.info("回测 regime 分段: %s", regime_split)
