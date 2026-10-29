@@ -55,6 +55,34 @@ def _missing_symbols(store, dv: str, date: str) -> list[str]:
     return [str(r["symbol"]).zfill(6) for r in rows or []]
 
 
+def purge_live_feature_cache() -> int:
+    """删除实盘日频特征缓存（data/cache/live_features_*.pkl）。
+
+    2026-10-29 事故：实盘缓存键的源表指纹只含 COUNT(*) + MAX(date)，
+    amount 回填只改内容不改行数/日期 → 指纹不变 → 周期命中陈旧缓存，
+    f_amt_z20/f_amt_z60 整列 NaN 被训练均值填充。修管线指纹需改
+    features/pipeline.py（会使训练特征缓存失效，今晚训练期间不能动）→ 先在
+    数据维修路径里主动清缓存（重建一次约 1 分钟/周期，代价可接受）。
+    """
+    from pathlib import Path as _Path
+    from aiq.config import load_config
+    try:
+        cfg = load_config()
+        cdir = _Path(str((cfg.get("paths") or {}).get("data_dir") or ".")) / "cache"
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for f in sorted(cdir.glob('live_features_*.pkl')):
+        try:
+            f.unlink()
+            n += 1
+        except OSError:
+            pass
+    if n:
+        logger.warning('已清除 %d 个实盘特征缓存（amount 回填后指纹未变，必须强制重建）', n)
+    return n
+
+
 def backfill_amount(store, dv: str, dates: list[str]) -> int:
     """用 baostock 逐只回填指定日期仍为 NULL 的 amount；返回更新行数。"""
     from aiq.data import baostock_client as bsc
@@ -109,7 +137,10 @@ def ensure_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS,
     except Exception:  # noqa: BLE001
         pass
     if not backfill:
+        purge_live_feature_cache()
         return cov
+    # amount 内容变化不会改变实盘缓存指纹 → 先清缓存，避免下个周期命中陈旧特征
+    purge_live_feature_cache()
     try:
         n = backfill_amount(store, dv, sorted(bad))
         logger.info("amount 回填完成：更新 %d 行", n)

@@ -94,3 +94,44 @@ def test_ensure_noop_when_healthy(monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应回填")))
     cov = ag.ensure_amount_coverage(st, "v1", days=1)
     assert cov["2026-10-28"]["ok"] is True
+
+
+def test_purge_live_cache_removes_files(tmp_path, monkeypatch):
+    import aiq.data.amount_guard as ag
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "live_features_abc.pkl").write_bytes(b"x")
+    (cache / "live_features_def.pkl").write_bytes(b"x")
+    (cache / "other.pkl").write_bytes(b"x")
+    monkeypatch.setattr("aiq.config.load_config",
+                        lambda: {"paths": {"data_dir": str(tmp_path)}})
+    n = ag.purge_live_feature_cache()
+    assert n == 2
+    assert not (cache / "live_features_abc.pkl").exists()
+    assert (cache / "other.pkl").exists()
+
+
+def test_ensure_backfill_purges_live_cache(monkeypatch):
+    import aiq.data.amount_guard as ag
+    st = FakeStore([
+        {"trade_date": "2026-10-28", "n": 100, "nulls": 100},
+    ])
+    calls = {"n": 0}
+
+    def fake_cov(store, dv, days=3):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"2026-10-28": {"n": 100, "nulls": 100, "ratio": 0.0, "ok": False}}
+        return {"2026-10-28": {"n": 100, "nulls": 0, "ratio": 1.0, "ok": True}}
+
+    purged = {"n": 0}
+
+    def fake_purge():
+        purged["n"] += 1
+        return 2
+
+    monkeypatch.setattr(ag, "check_amount_coverage", fake_cov)
+    monkeypatch.setattr(ag, "backfill_amount", lambda *a, **k: 10)
+    monkeypatch.setattr(ag, "purge_live_feature_cache", fake_purge)
+    ag.ensure_amount_coverage(st, "v1", days=1)
+    assert purged["n"] == 1
