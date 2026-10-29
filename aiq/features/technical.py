@@ -38,6 +38,13 @@ def features_bulk(bars: pd.DataFrame) -> pd.DataFrame:
     # f_momentum_20_60（中期-长期）互补，捕捉不同周期动量差。
     out["f_mom_20_5"] = out["f_ret_5"] - out["f_ret_20"]
 
+    # 2026-10-29 F 阶段（因子筛选+增量检验后新增）：5 日**日内**收益累计。
+    # 实证（主板 2024-07~2026-09，533 日）：单因子 IC 0.0470（HAC t 6.60）；
+    # 控制现役 102008 预测后仍有增量 IC 0.0211（t 4.04，最高的一档）。
+    # 与 f_ret_5（收盘到收盘）互补：隔夜跳空与日内走势的信息不同。
+    _intraday = np.log(close / df["open"].astype(float).replace(0, np.nan))
+    out["f_intraday_5"] = _intraday.rolling(5, min_periods=3).sum()
+
     # P（2026-08-10 抄 qlib Alpha158）：K 线位置因子（日内结构——实体/影线/
     # 收盘位置，IC 增量候选）——公式逐字照搬 qlib contrib/data/loader.py kbar 段
     o = df["open"].astype(float)

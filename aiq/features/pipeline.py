@@ -320,7 +320,7 @@ def _add_industry_cs(df: pd.DataFrame,
 
 def build_industry_momentum(bars_by_symbol: dict[str, pd.DataFrame],
                             industry_map: dict[str, str] | None,
-                            windows: tuple[int, ...] = (10, 20, 60),
+                            windows: tuple[int, ...] = (5, 10, 20, 60),
                             ) -> dict[str, dict[str, dict[str, float]]]:
     """行业动量字典（M4，2026-08-21）：{date: {industry: {f_ind_mom_k: value}}}。
 
@@ -374,7 +374,7 @@ def _add_industry_momentum(df: pd.DataFrame,
     industry_momentum_by_date 由调用方经 build_industry_momentum 构造
     （训练=全市场日线；实盘=store 近 130 自然日全市场收盘，均 as-of）。
     """
-    _cols = ("f_ind_mom_10", "f_ind_mom_20", "f_ind_mom_60")
+    _cols = ("f_ind_mom_5", "f_ind_mom_10", "f_ind_mom_20", "f_ind_mom_60")
     if (not industry_momentum_by_date or not industry_map
             or df.empty or "symbol" not in df.columns or "date" not in df.columns):
         for _c in _cols:
@@ -638,6 +638,32 @@ def build_industry_state(bars_by_symbol: dict[str, pd.DataFrame],
                     for ind_name in _cu_names:
                         _put(d, ind_name, f"f_cu_mom_{k}", v)
     return out
+
+
+def _add_reversal_cs(df: pd.DataFrame) -> pd.DataFrame:
+    """F 阶段（2026-10-29）：行业相对反转 + 非对称负冲击（严格只用 <=T 数据）。
+
+    依据（主板 2024-07~2026-09，533 日，行业中性 20 日前向收益）：
+      · rev_5 单因子 IC 0.0409（HAC t 5.59）；行业相对 5 日反转 IC 0.0454（t 4.78）；
+      · 控制现役 102008 预测后（逐日截面 rank 残差化）仍有增量 IC 0.021（t 3.5~4.0）；
+      · 负向冲击单独（resid_neg_5）增量 IC 0.017（t 2.48）→ 非对称信息。
+
+    行业基准用 f_ind_mom_5（全市场口径 build_industry_momentum，训练/实盘同源），
+    标准化用 f_volatility_20·√5 —— 避免只用个股自身波动放大低波股票的噪声。
+    """
+    _cols = ("f_rev5_indrel", "f_rev5_indrel_z", "f_revneg5_indrel")
+    _req = ("f_ret_5", "f_ind_mom_5", "f_volatility_20")
+    if df.empty or any(c not in df.columns for c in _req):
+        for _c in _cols:
+            if _c not in df.columns:
+                df[_c] = np.nan
+        return df
+    _den = (df["f_volatility_20"].astype(float) * np.sqrt(5.0)).replace(0, np.nan)
+    _rel = df["f_ret_5"].astype(float) - df["f_ind_mom_5"].astype(float)
+    df["f_rev5_indrel"] = -_rel
+    df["f_rev5_indrel_z"] = -_rel / _den
+    df["f_revneg5_indrel"] = np.maximum(-_rel, 0.0) / _den
+    return df
 
 
 def _add_industry_state(df: pd.DataFrame,
@@ -1864,6 +1890,7 @@ def compute_features_cached(bars_by_symbol: dict[str, pd.DataFrame],
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
+    df = _add_reversal_cs(df)
     df = _add_industry_state(df, industry_map, industry_state_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, None)              # 训练无快照 → 列存在全 NaN（列集与实盘一致）
@@ -1998,6 +2025,7 @@ def compute_features_bulk(bars_by_symbol: dict[str, pd.DataFrame],
     # 保留（模型最大特征）——_add_industry_cs 内已删分位循环
     df = _add_industry_cs(df, industry_map)
     df = _add_industry_momentum(df, industry_map, industry_momentum_by_date)
+    df = _add_reversal_cs(df)
     df = _add_industry_state(df, industry_map, industry_state_by_date)
     df = _add_market_state(df, market_state_by_date)   # 统一生成列（无数据 NaN）
     df = _add_snapshot_features(df, snapshot)          # 统一生成列（无快照 NaN）
