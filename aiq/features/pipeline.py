@@ -1420,6 +1420,15 @@ _LIVE_FP_TABLES: tuple[tuple[str, str, bool], ...] = (
 )
 
 
+# 2026-10-29（数据修复根因）：daily_bar 指纹必须含 **amount 缺失数**。
+# 事故：指纹只算 COUNT(*)+MAX(date)，而 amount 回填/被日更清零**只改内容不改
+# 行数/日期** → 指纹不变 → 实盘特征缓存命中旧帧，f_amt_z20/60 整列 NaN 被
+# 训练均值填充（13:00 周期实测 ERROR）。加上缺失数后，回填/断供都会使缓存失效。
+_LIVE_FP_EXTRAS: dict[str, str] = {
+    "daily_bar": "SUM(CASE WHEN amount IS NULL THEN 1 ELSE 0 END)",
+}
+
+
 # 指纹进程内 memo：键 = 主库/WAL 文件的 (size, mtime_ns) + data_version。
 # 动机（2026-10-27 实测，生产库 5GB）：6 张表的 COUNT(*) 热态合计 ~5.8s、冷态
 # ~49s。同日第 2~4 个周期 / replay 逐日回放时源表根本没变，不该反复扫全表；
@@ -1486,12 +1495,18 @@ def live_feature_fingerprint(store, data_version: str,
             _conds.append(f"{_col} <= ?")
             _params.append(_asof)
         _where = (" WHERE " + " AND ".join(_conds)) if _conds else ""
+        _extra = _LIVE_FP_EXTRAS.get(_tbl)
+        _sel = f"SELECT COUNT(*) AS n, MAX({_col}) AS mx"
+        _sel += f", {_extra} AS x" if _extra else ""
         try:
             _row = store.query_one(
-                f"SELECT COUNT(*) AS n, MAX({_col}) AS mx FROM {_tbl}{_where}",
+                f"{_sel} FROM {_tbl}{_where}",
                 tuple(_params)) or {}
-            parts.append(f"{_tbl}:{int(_row.get('n') or 0)}:"
-                         f"{_row.get('mx') or ''}")
+            _part = (f"{_tbl}:{int(_row.get('n') or 0)}:"
+                     f"{_row.get('mx') or ''}")
+            if _extra:
+                _part += f":{int(_row.get('x') or 0)}"
+            parts.append(_part)
         except Exception as _e:  # noqa: BLE001
             logger.warning("特征缓存指纹查询失败 %s: %s", _tbl, _e)
             parts.append(f"{_tbl}:err")
