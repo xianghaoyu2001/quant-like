@@ -354,3 +354,26 @@ ret_5/kbar5_body/rel_ret_5；stoch_k/stoch_d/range_pos_20；ret_20/rel_ret_20；
 4. 家族级消融：7 个家族（价格形态、波动率、流动性、估值基本面、行业状态、市场状态、资金情绪、商品）逐族删除重训，确认哪族真正贡献 OOS；
 5. 降低模型容量过拟合：在精简特征上重试 num_leaves/feature_fraction/正则（当前模型可能容量偏大）；
 6. overlay（t4 提案）：不重训，在 top-50 内用今晚验证过的因子做尾部重排——若 171d Δk4 显著为正，可先上线 overlay 而不动模型。
+
+### 14.7 t4 对体检 CSV 的复核与剪枝实验扩展（23:40）
+
+t4 复核 `/tmp/feature_audit_full.csv`（口径 perm = IC_shuffled − IC_original）：
+
+| 判据 | 数量 |
+|---|---|
+| 两窗 perm<0（有用） | 5（f_macd_dif、f_super_large_net、f_macd_hist_slope、f_ksft2、f_lhb_buy） |
+| 两窗均 ≤−0.0002（稳健有用） | **1（仅 f_macd_dif）** |
+| 两窗均 ≥+0.001（稳健有害） | **15** |
+
+「稳健有害」15 个里包含 gain 前三：f_turnover(13.8%)、f_market_cap_log(8.8%)、f_mkt_vol20(8.4%)，以及 f_roe、f_dist_low/high_250、f_ind_mom_60/20、f_rel_ret_60、f_amihud_5、f_pb_mrq 等。
+
+口径边界（t4 提醒，已接受）：置换重要性在相关特征上会失真，只能说明「模型对该特征的使用方式 OOS 无贡献/有害」，不等于特征无 alpha；干净裁决靠删除-重训。
+
+**Lane C 已扩为 4 档实验**：pruneA（删 52 噪声→54 特征）、pruneB（再删 10 冗余/过拟合→44）、pruneH（只删 15 个稳健有害→91）、pruneC（极稀疏：只保留 perm171 最负的 30 个）。
+
+判读矩阵：
+- pruneA/B/H 若 IC 不劣化且 k10 保持 → 106 维里有大量无效/有害维度，应推「特征白名单 + 重训一次」；
+- 若 IC 不劣化且 k10 更好 → 减维即提纯（与"加因子"形成对照）；
+- 若 IC 明显下降 → 那些"有害"特征的 gain 有真实作用（被相关结构掩盖），保留现状。
+
+**Overlay 方向已被 t4 证伪**（top-50 内重排：k10 全部 −1.0~−1.5pp、k4 最好 +0.55pp t 0.30）→ 不再投入 overlay，也不为这些因子重训部署模型。
