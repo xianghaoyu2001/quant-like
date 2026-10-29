@@ -135,3 +135,30 @@ def test_ensure_backfill_purges_live_cache(monkeypatch):
     monkeypatch.setattr(ag, "purge_live_feature_cache", fake_purge)
     ag.ensure_amount_coverage(st, "v1", days=1)
     assert purged["n"] == 1
+
+
+def test_backfill_from_spot_matches_and_updates(monkeypatch):
+    import datetime as _dt
+    import pandas as pd
+    import aiq.data.amount_guard as ag
+    st = FakeStore([], missing={"2026-10-29": ["600000", "000001"]})
+    monkeypatch.setattr("aiq.common.timezone.now",
+                        lambda: _dt.datetime(2026, 10, 29, 16, 0))
+
+    class FakeAk:
+        @staticmethod
+        def stock_zh_a_spot():
+            return pd.DataFrame({"代码": ["sh600000", "sz000001"], "成交额": [123.0, 456.0]})
+
+    monkeypatch.setitem(__import__("sys").modules, "akshare", FakeAk)
+    n = ag.backfill_from_spot(st, "v1", "2026-10-29")
+    assert n == 2
+
+
+def test_backfill_from_spot_skip_non_today(monkeypatch):
+    import datetime as _dt
+    import aiq.data.amount_guard as ag
+    st = FakeStore([], missing={"2026-10-28": ["600000"]})
+    monkeypatch.setattr("aiq.common.timezone.now",
+                        lambda: _dt.datetime(2026, 10, 29, 16, 0))
+    assert ag.backfill_from_spot(st, "v1", "2026-10-28") == 0

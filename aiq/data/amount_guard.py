@@ -117,6 +117,52 @@ def backfill_amount(store, dv: str, dates: list[str]) -> int:
     return total
 
 
+def backfill_from_spot(store, dv: str, date: str) -> int:
+    """用新浪全市场快照补 **当日** amount（收盘后快照含全天成交额）。
+
+    为什么需要：baostock 当日数据要等到晚间才更新（2026-10-29 实测 16:00 时
+    query 10-29 返回空），而 15:30 日更当日就需要 amount 供次日特征。
+    仅当 date == 今天（Asia/Shanghai）时调用；快照字段：代码/成交额。
+    """
+    rows = _missing_symbols(store, dv, date)
+    if not rows:
+        return 0
+    try:
+        import akshare as ak
+        from aiq.common.timezone import now as _tz_now
+    except Exception:  # noqa: BLE001
+        return 0
+    if _tz_now().strftime('%Y-%m-%d') != date:
+        logger.info('amount 快照兜底跳过：%s 不是今天', date)
+        return 0
+    try:
+        df = ak.stock_zh_a_spot()
+    except Exception as e:  # noqa: BLE001
+        logger.warning('amount 快照兜底失败（新浪快照不可用）: %s', e)
+        return 0
+    amt = {}
+    try:
+        for code, v in zip(df['代码'].astype(str), df['成交额']):
+            sym = code[2:] if code[:2] in ('sh', 'sz', 'bj') else code
+            try:
+                a = float(v)
+            except Exception:  # noqa: BLE001
+                continue
+            if a > 0:
+                amt[sym.zfill(6)] = a
+    except Exception as e:  # noqa: BLE001
+        logger.warning('amount 快照解析失败: %s', e)
+        return 0
+    updates = [(amt[s], s) for s in rows if s in amt]
+    if updates:
+        store.executemany(
+            'UPDATE daily_bar SET amount = ? WHERE symbol = ? AND trade_date = ? '
+            "AND data_version = ? AND amount IS NULL",
+            [(a, s, date, dv) for a, s in updates])
+    logger.info('amount 快照兜底 %s：补 %d / %d 只', date, len(updates), len(rows))
+    return len(updates)
+
+
 def ensure_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS,
                            backfill: bool = True) -> dict:
     """检查最近 amount 覆盖率；不足则告警 + 回填。返回（回填后）覆盖率字典。"""
@@ -148,6 +194,18 @@ def ensure_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS,
         logger.warning("amount 回填失败（不阻塞主流程）: %s", e)
         return cov
     cov2 = check_amount_coverage(store, dv, days)
+    # 2026-10-29：baostock 当日数据要等晚间；若当日仍缺，用新浪快照兜底。
+    still_bad = [d for d, v in cov2.items() if not v["ok"]]
+    if still_bad:
+        from aiq.common.timezone import now as _tz_now
+        _today = _tz_now().strftime("%Y-%m-%d")
+        for _d in still_bad:
+            if _d == _today:
+                try:
+                    backfill_from_spot(store, dv, _d)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("amount 快照兜底失败: %s", e)
+        cov2 = check_amount_coverage(store, dv, days)
     if all(v["ok"] for v in cov2.values()):
         try:
             store.execute("DELETE FROM app_state WHERE k = 'amount_stale'")
