@@ -539,3 +539,19 @@ vs REF（171d）：ΔIC −0.0426（−3.09）、Δk4 −0.626pp、Δk10 −1.51
 **减维章最终结论**：减维方向被证否（四档单调变差）；106 维不是过参数化，而是必要冗余；pruneH 尤其说明「置换阳性 ≠ 有害，删除实验才是 ground truth」；pruneA k4 t 3.45 与 pruneC k10 t 7.34 都是"更稳但更低"的偏差-方差表现，不能作为换模型依据。
 
 **至此今晚 12 个模型全部评完**（Lane A 4 + Lane B 5 + Lane C 4，含 twin/flow 各两个切点）。t4 的 `lab/FINAL_SUMMARY_20261030.md` 为一页纸最终版。
+
+## 18. 测试与仓库最终状态（2026-10-30 04:35）
+
+- 全套测试：**783 passed**（含 RL env；此前因 venv 缺 `optree` 导致 torch._dynamo 导入失败，已加入 requirements.txt）；
+- `tests/test_preflight_audit_fixes.py` 期望值已更新为低本金口径（k=4 / pf 0.25 / max_frac≤0.35 / max_positions 4）；
+- `tests/test_config_cache.py` 默认值断言同步更新；
+- `repo config/config.yaml` 与 `config_server.yaml` 已对齐到部署配置（commission 万0.86、初始资金 3 万、k=4）；
+- 新增 `scripts/ab_fair_compare.py`（A/B 公平对比工具）；
+- 全部改动已 commit + push（commit `fb860df` + 后续）。
+
+### 待办（明早）
+
+1. 08:50 最终自检（premarket_check 全绿）→ 合稿 → 交付；
+2. 09:35 首周期验证（k=4 推荐、regime、无 ERROR）；
+3. 09:45 复核首周期；
+4. 15:45 验证新 exe 的 amount 守门自动执行（首日）。

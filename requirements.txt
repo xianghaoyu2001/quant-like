@@ -1,5 +1,7 @@
 # ===== AI 量化交易工具依赖（Python 3.12，Windows）=====
 # torch 单独安装（CPU 版）：pip install torch --index-url https://download.pytorch.org/whl/cpu
+# torch._dynamo polyfill 依赖（RL env 测试 test_rl_env 需要；2026-10-30 补）
+optree
 # 版本已固定（P1-3.6）：便携版/重装环境可复现
 
 # 核心
