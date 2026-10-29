@@ -44,7 +44,8 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list",
-             "margin_bal_ratio", "margin_buy_ratio", "margin_net")
+             "margin_bal_ratio", "margin_buy_ratio", "margin_net",
+             "onin_div5", "flow_strength5", "follow_gap5")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -93,6 +94,21 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_cap_log_rep(features, cfg, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("cap_log_rep 计算失败（跳过该因子）: %s", e)
+    if "onin_div5" in names:
+        try:
+            features = _add_onin_div5(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("onin_div5 计算失败（跳过该因子）: %s", e)
+    if "flow_strength5" in names:
+        try:
+            features = _add_flow_strength5(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("flow_strength5 计算失败（跳过该因子）: %s", e)
+    if "follow_gap5" in names:
+        try:
+            features = _add_follow_gap5(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("follow_gap5 计算失败（跳过该因子）: %s", e)
     return features
 
 
@@ -458,4 +474,159 @@ def _add_margin(features: pd.DataFrame, store, names: tuple[str, ...]) -> pd.Dat
         logger.info("两融因子 %s: 覆盖 %.1f%%  中位 %.4f", c,
                     float(v.notna().mean()) * 100,
                     float(v.median()) if v.notna().any() else float("nan"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2026-10-29：新 alpha 候选（F 阶段第二轮 + 非标准因子），全部**后置**（不进程
+# 特征缓存），用 ml.extra_factors 开关做单变量 A/B。来源：533d/171d 单因子筛选。
+# ---------------------------------------------------------------------------
+
+
+def _bars_open_close(store, lo: str, hi: str):
+    """日线宽表 (close, open)，date × symbol；含 lo 前 45 天以支持 5 日滚动。"""
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT symbol, trade_date, open, close FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return None
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    close = b.pivot(index="trade_date", columns="symbol", values="close").astype("float64")
+    openp = b.pivot(index="trade_date", columns="symbol", values="open").astype("float64")
+    return close, openp
+
+
+def _add_onin_div5(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_onin_div5 = Σ5d 隔夜对数收益 − Σ5d 日内对数收益。
+
+    实证（主板 2024-07~2026-09，533d；171d OOS）：
+      533d IC −0.0437（HAC t −7.05），控制现役 102008 后增量 IC −0.0174（t −4.25）
+      171d IC −0.0444（t −4.17），增量 −0.0169（t −2.83）
+    方向：隔夜强/日内弱 → 未来收益高，故列值直接取 over−intra（正值预测上行）。
+    与已有 f_intraday_5 的区别：新增了「隔夜」分量，两者并非线性重排。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    w = _bars_open_close(store, lo, hi)
+    if w is None:
+        return features
+    close, openp = w
+    over = np.log(openp / close.shift(1).replace(0, np.nan))
+    intra = np.log(close / openp.replace(0, np.nan))
+    feat = (over.rolling(5, min_periods=3).sum()
+            - intra.rolling(5, min_periods=3).sum()).stack()
+    feat = feat.rename("f_onin_div5").reset_index()
+    feat.columns = ["date", "symbol", "f_onin_div5"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    out = features.merge(feat, on=["date", "symbol"], how="left")
+    v = out["f_onin_div5"]
+    logger.info("extra factor f_onin_div5: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
+    return out
+
+
+def _add_flow_strength5(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_flow_strength5 = −(Σ5d 超大单净流入 / Σ5d 成交额)。
+
+    实证：533d IC −0.0382（HAC t −6.18），控制现役后增量 −0.0119（t −2.72）；
+          171d IC −0.0495（t −3.19），增量 −0.0190（t −1.84）。
+    方向：主力净流入越强/越拥挤 → 未来越弱，故取负号让正值预测上行。
+    注：① fund_flow_daily 无 data_version 列；② 其 amount 列大面积缺失，
+        分母统一用 daily_bar.amount；③ 全 0 日（2024-07-16/2026-08-24 无数据）
+        通过 min_periods 自然变 NaN，禁止 0 填充。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT f.trade_date AS trade_date, f.symbol AS symbol, "
+        "       f.super_large_net AS sl, b.amount AS amt "
+        "FROM fund_flow_daily f "
+        "LEFT JOIN daily_bar b ON b.symbol = f.symbol "
+        "  AND b.trade_date = f.trade_date AND b.data_version = ? "
+        "WHERE f.trade_date BETWEEN ? AND ?", (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    sl = b.pivot(index="trade_date", columns="symbol", values="sl").astype("float64")
+    amt = b.pivot(index="trade_date", columns="symbol", values="amt").astype("float64")
+    ratio = (sl.rolling(5, min_periods=3).sum()
+             / amt.rolling(5, min_periods=3).sum().replace(0, np.nan))
+    feat = (-ratio).stack().rename("f_flow_strength5").reset_index()
+    feat.columns = ["date", "symbol", "f_flow_strength5"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    out = features.merge(feat, on=["date", "symbol"], how="left")
+    v = out["f_flow_strength5"]
+    logger.info("extra factor f_flow_strength5: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
+    return out
+
+
+def _add_follow_gap5(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_follow_gap5 = 行业内 z( 龙头(top-3 市值均值) 5 日收益 − 个股 5 日收益 )。
+
+    实证：533d IC +0.0397（HAC t 4.39），控制现役后增量 +0.0226（t 3.05）；
+          171d IC +0.0290（t 1.56），增量 +0.0071（t 0.55）。
+    方向：跟随者跑输龙头（gap 正）→ 补涨空间 → 未来收益更高。
+    龙头定义用行业内市值 top-3 均值（t4 预检：硬取 top-1 在 p10 行业噪声大）。
+    行业均值/标准差在同一 (date, industry) 截面上算（as-of，无未来信息）。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+    brow = store.query(
+        "SELECT symbol, trade_date, close FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(brow)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    close = b.pivot(index="trade_date", columns="symbol", values="close").astype("float64")
+    r5 = (close / close.shift(5) - 1.0).stack().rename("r5").reset_index()
+    r5.columns = ["date", "symbol", "r5"]
+    vrow = store.query(
+        "SELECT symbol, trade_date, market_cap FROM daily_valuation "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    v = pd.DataFrame(vrow)
+    if v.empty:
+        return features
+    v["trade_date"] = v["trade_date"].astype(str)
+    v["symbol"] = v["symbol"].astype(str).str.zfill(6)
+    cap = v.pivot(index="trade_date", columns="symbol", values="market_cap").astype("float64")
+    capl = cap.stack().rename("cap").reset_index()
+    capl.columns = ["date", "symbol", "cap"]
+    irow = store.query("SELECT symbol, industry FROM instrument")
+    im = {str(r["symbol"]).zfill(6): (r.get("industry") or "未知")
+          for r in irow} if irow else {}
+    df = r5.merge(capl, on=["date", "symbol"], how="left")
+    df["industry"] = df["symbol"].map(im)
+    df = df.dropna(subset=["r5", "industry"])
+    df["rk"] = df.groupby(["date", "industry"])["cap"].rank(
+        method="first", ascending=False)
+    lead = (df[df["rk"] <= 3].groupby(["date", "industry"])["r5"].mean()
+            .rename("lead_r5").reset_index())
+    df = df.merge(lead, on=["date", "industry"], how="left")
+    df["gap"] = df["lead_r5"] - df["r5"]
+    g = df.groupby(["date", "industry"])["gap"]
+    df["f_follow_gap5"] = (df["gap"] - g.transform("mean")) / g.transform("std").replace(0, np.nan)
+    out = features.merge(df[["date", "symbol", "f_follow_gap5"]],
+                         on=["date", "symbol"], how="left")
+    vv = out["f_follow_gap5"]
+    logger.info("extra factor f_follow_gap5: 覆盖 %.1f%%（%d 行）",
+                float(vv.notna().mean()) * 100, int(vv.notna().sum()))
     return out

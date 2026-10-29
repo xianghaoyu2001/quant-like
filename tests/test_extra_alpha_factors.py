@@ -1,0 +1,99 @@
+"""2026-10-29：新 alpha 后置因子回归（onin_div5 / flow_strength5 / follow_gap5）。"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+
+DATES = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
+         "2026-01-12", "2026-01-13", "2026-01-14"]
+
+
+class FakeStore:
+    def __init__(self, bars, flow=None, val=None, inst=None):
+        self.bars = bars          # columns: symbol, trade_date, open, close, amount
+        self.flow = flow or []
+        self.val = val or []
+        self.inst = inst or []
+
+    def query(self, sql, params=()):
+        q = " ".join(sql.split())
+        if "FROM fund_flow_daily" in q:
+            return self.flow
+        if "FROM daily_valuation" in q:
+            return self.val
+        if "FROM instrument" in q:
+            return self.inst
+        if "FROM daily_bar" in q:
+            cols = ["symbol", "trade_date"] + (["open", "close"] if "open" in q else ["close"])
+            if "amount" in q:
+                cols.append("amount")
+            out = []
+            for r in self.bars:
+                d = {c: r[c] for c in cols if c in r}
+                if all(c in d for c in cols):
+                    out.append(d)
+            return out
+        return []
+
+
+def _bars_constant(open_=10.0, close_=10.1, amount=1000.0):
+    rows = []
+    for sym in ("600000", "000001"):
+        for d in DATES:
+            rows.append({"symbol": sym, "trade_date": d, "open": open_,
+                         "close": close_, "amount": amount})
+    return rows
+
+
+def _features():
+    return pd.DataFrame({"symbol": ["600000", "000001"],
+                         "date": [DATES[-1], DATES[-1]]})
+
+
+def test_onin_div5_value():
+    from aiq.features.extra_factors import _add_onin_div5
+    out = _add_onin_div5(_features(), FakeStore(_bars_constant()))
+    over = np.log(10.0 / 10.1)
+    intra = np.log(10.1 / 10.0)
+    expect = 5 * over - 5 * intra
+    assert np.allclose(out["f_onin_div5"].values, expect, rtol=1e-9)
+
+
+def test_flow_strength5_value():
+    from aiq.features.extra_factors import _add_flow_strength5
+    flow = [{"trade_date": d, "symbol": "600000", "sl": 100.0, "amt": 1000.0}
+            for d in DATES[-5:]]
+    feats = pd.DataFrame({"symbol": ["600000"], "date": [DATES[-1]]})
+    out = _add_flow_strength5(feats, FakeStore(_bars_constant(), flow=flow))
+    assert np.isclose(out["f_flow_strength5"].iloc[0], -100.0 * 5 / (1000.0 * 5), rtol=1e-9)
+
+
+def test_follow_gap5_basic():
+    from aiq.features.extra_factors import _add_follow_gap5
+    syms = ["600001", "600002", "600003", "600004"]
+    bars, val = [], []
+    for i, sym in enumerate(syms):
+        cap = 100.0 * (i + 1)
+        for j, d in enumerate(DATES):
+            close = 10.0 + 0.1 * i + 0.01 * j * (i + 1)   # 不同斜率 → 不同 5d 收益
+            bars.append({"symbol": sym, "trade_date": d, "open": close, "close": close})
+            val.append({"symbol": sym, "trade_date": d, "market_cap": cap})
+    inst = [{"symbol": s, "industry": "银行"} for s in syms]
+    feats = pd.DataFrame({"symbol": syms, "date": [DATES[-1]] * 4})
+    out = _add_follow_gap5(feats, FakeStore(bars, val=val, inst=inst))
+    assert out["f_follow_gap5"].notna().all()
+    # 同组 z 分数均值应为 0
+    assert abs(float(out["f_follow_gap5"].mean())) < 1e-9
+
+
+def test_dispatcher_gating():
+    from aiq.features.extra_factors import SUPPORTED, add_extra_factors
+    assert {"onin_div5", "flow_strength5", "follow_gap5"} <= set(SUPPORTED)
+    feats = _features()
+    same = add_extra_factors(feats.copy(), {"ml": {}}, FakeStore([]))
+    assert "f_onin_div5" not in same.columns
+    on = add_extra_factors(_features(), {"ml": {"extra_factors": ["onin_div5"]}},
+                           FakeStore(_bars_constant()))
+    assert "f_onin_div5" in on.columns
