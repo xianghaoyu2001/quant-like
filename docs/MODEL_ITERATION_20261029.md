@@ -412,3 +412,16 @@ vs BASE_NEW：ΔIC +0.0058（t 1.56，不降）；Δk10 −0.227pp（不显著�
 - Lane C/C2：pruneH / pruneB / pruneC；
 - t4 已部署 auto-eval watcher（每 2 分钟扫三个 lane 新模型 → 统一评估 → `~/aiq-lab/auto_eval_results.log`）；
 - t4 08:00 前给最终汇总表（筛选 t / 模型级判据 / 结论；剪枝：IC/k10/k4/结论）。
+
+### 14.11 Lane B 四连 + pruneB（02:25）
+
+| 实验 | 关键结果 | 结论 |
+|---|---|---|
+| looo_catchup（Lane B，107 列） | ΔIC 533d −0.0004(0.62?)/171d +0.0008(1.29)；Δk4≈0；Δk10 +0.155pp(t1.58)/+0.262pp(t1.17)；420d +0.126pp | ✗ 未过 |
+| pruneB（Lane C，55 列） | vs REF：ΔIC −0.01985(t−1.62)、Δk10 −0.712pp、Δk4 +0.478pp(t0.33)；vs BASE_NEW 420d Δk10 −0.568pp(t−1.83) | ✗ 比 pruneA 更差 |
+
+Lane B 四连汇总（Δk10 t，533d/171d/420d）：vol_clv 2.09/1.79/1.52；follow 1.85/1.41/0.76；twin 2.11/1.86/1.88；looo_catchup 1.58/1.17/— → **全部 <2.5**。
+
+Lane C 判读：pruneA(65 列) IC −0.0147/k10 −0.81pp、k4 +1.414%(自身 t3.45 vs REF 1.06) 但配对 t 0.32；pruneB(55 列) 更激进但 IC/k10 更差 → **减维未带来 IC 提升**；待 pruneH(91 列，只删 15 稳健有害) 与 pruneC(~30 列)。
+
+剩余由 t4 auto-eval watcher 自动评估（已处理 7 个模型，结果在 ~/aiq-lab/auto_eval_results.log）；t4 07:30 汇总、08:00 前发最终表。
