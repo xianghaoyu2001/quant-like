@@ -302,3 +302,55 @@ t4 查 `model_registry` 证实：`--end` 是**数据截止日**，`train_end_dat
 - 模型：`/home/xianghaoyu/aiq-data2/models/lgb_lgb_20261029_221659_main.joblib`（23:01 落盘，200 棵，extra=[vol_clv]）；
 - 待 t4 按 vs BASE_NEW 双窗评估（533d+171d，双窗 HAC≥2.5+方向一致）；
 - 备注：vol_clv 单因子筛选是全部候选中最强（533d 增量 t −6.66 / 171d −1.82），此轮为修复 dispatch 后的真模型验证。
+
+## 14. 全特征体检（102008 的 106 个特征，2026-10-29 23:30）
+
+方法：① 3-seed gain 重要性；② 逐特征置换重要性（打乱单个特征后 171d/533d 逐日 IC 的下降；正值=打乱反而更好）；③ seed 间重要性排名差；④ |corr|>0.9 冗余聚类。
+
+### 14.1 结论一：52/106 是统计噪声（双窗 |ΔIC|<0.0002）
+典型：价格形态类（f_stoch_k, f_kbar5_body, f_kmid, f_kmid2, f_klow, f_klow2, f_kup, f_kup2, f_klen, f_range_pos_20, f_ret_1/5/10, f_rel_ret_5, f_rsi_14, f_skew_20, f_breakout_20, f_gap, f_gap_up_ratio, f_long_lower_shadow, f_kbar5_lower/upper）、资金类（f_main_net, f_super_large_net, f_large_net, f_ind_flow_5, f_amt_z20, f_lhb_net, f_lhb_buy, f_limit_next）、成交量类（f_volume_ratio_10/20, f_vol_ratio_5, f_vol_roc_5）、其它（f_mkt_regime, f_mom_accel, f_ma5_dist, f_volprice_sync）。
+
+### 14.2 结论二：28/106 疑似过拟合（打乱后 171d IC 上升）
+
+| 特征 | gain share | perm533 | perm171 |
+|---|---|---|---|
+| f_market_cap_log | 8.76% | +0.0417 | +0.0185 |
+| f_turnover | 13.84% | +0.0144 | +0.0124 |
+| f_mkt_vol20 | 8.43% | +0.0180 | +0.0095 |
+| f_pb_mrq | 2.08% | +0.0031 | +0.0058 |
+| f_ind_mom_60 | 4.38% | +0.0111 | +0.0039 |
+| f_logvol_20 | 2.80% | -0.0003 | +0.0030 |
+| f_amihud_5 | 1.94% | +0.0040 | +0.0026 |
+| f_ind_mom_20 | 2.03% | +0.0030 | +0.0026 |
+| f_dist_low_250 / f_dist_high_250 | 4.40% / 1.31% | +0.0048/+0.0019 | +0.0019/+0.0019 |
+| f_roe | 4.47% | +0.0071 | +0.0016 |
+| f_rel_ret_60 | 2.10% | +0.0037 | +0.0017 |
+| f_macd_hist | 1.17% | +0.0022 | +0.0009 |
+| f_volatility_20 / f_volatility_60 | 2.97% / 1.83% | -0.0007/-0.0000 | +0.0006/+0.0003 |
+
+→ 模型把约 40%+ 的 gain 放在了「打乱后 OOS 反而更好」的特征上（市值/换手/市场波动/行业动量/估值/ROE 等）——训练期关系过拟合的强证据。
+
+### 14.3 结论三：14 组高冗余簇（有效维度 ~92）
+
+ret_5/kbar5_body/rel_ret_5；stoch_k/stoch_d/range_pos_20；ret_20/rel_ret_20；ret_60/rel_ret_60；amt_z60/vol_z60；volume_ratio_10/20；rsv_60/rsv_20；macd_dif/macd_dea；boll_up_dist/high_20d_dist；boll_low_dist/low_20d_dist；volatility_20/logvol_20；volatility_60/logvol_60；limit_up_dist/limit_down_dist；main_net/super_large_net。
+
+### 14.4 结论四：唯一双窗稳健重要的特征 = f_macd_dif（perm533 -0.00021 / perm171 -0.00105）
+其余所有特征的 OOS 置换贡献都 <=0.0002 量级——当前模型的高 IC 更多来自「训练期模式 + 特征间互相掩护」，而不是单个因子的稳定预测力。
+
+### 14.5 剪枝实验（已启动 Lane C，data_dir=aiq-data3）
+
+| 实验 | 内容 | 判据 |
+|---|---|---|
+| pruneA | 删 52 个噪声特征 -> 54 特征 | vs BASE_NEW 双窗：IC 不劣化、k10 保持或更好 |
+| pruneB | pruneA + 删 10 个冗余/过拟合次级（rel_ret_20/60、rsv_20、boll_up_dist、logvol_20/60、macd_dea、dist_high_250、ind_newhigh_60、amihud_5）-> 44 特征 | 同上 |
+
+若 pruneA/B 的 OOS 表现不降（甚至更好），则说明 102008 的高 IC 部分来自过拟合特征集，下一轮应以「精简+变换」为主，而不是继续加因子。
+
+### 14.6 排列组合建议（下一轮）
+
+1. 先剪后加：先固定 prune 版本作为新基线，再测新因子（避免新因子在噪声特征集上被稀释）；
+2. 水平值 -> 截面 rank / 比率：f_market_cap_log、f_turnover、f_amihud_5、f_volatility_* 这类非平稳水平值改为截面分位或比率（如 vol20/vol60、turnover 分位、amount 分位），减少 regime 漂移导致的失效；
+3. 冗余簇只留代表：每簇保留 1 个（按 OOS 置换重要性选），其余删除或改造成差值/比率；
+4. 家族级消融：7 个家族（价格形态、波动率、流动性、估值基本面、行业状态、市场状态、资金情绪、商品）逐族删除重训，确认哪族真正贡献 OOS；
+5. 降低模型容量过拟合：在精简特征上重试 num_leaves/feature_fraction/正则（当前模型可能容量偏大）；
+6. overlay（t4 提案）：不重训，在 top-50 内用今晚验证过的因子做尾部重排——若 171d Δk4 显著为正，可先上线 overlay 而不动模型。
