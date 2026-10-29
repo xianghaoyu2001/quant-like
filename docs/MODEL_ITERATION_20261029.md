@@ -576,3 +576,16 @@ vs REF（171d）：ΔIC −0.0426（−3.09）、Δk4 −0.626pp、Δk10 −1.51
 - 次日 15:30 daily_update 会继续用东财快照/兜底补 10-30 当日估值。
 
 **备注**：此问题与 amount 断供同属"日更数据源缺失"家族；已在报告记录，后续应把「valuation 覆盖率」也纳入日更守门（当前只有 amount 守门 + 周日 valuation_backfill）。
+
+### 19.1 valuation 回补完成（2026-10-30 06:10）
+
+- 运行 `fetch_valuation.py --turnover --start 2026-10-28 --end 2026-10-29 --workers 1`（单并发，约 78 分钟）；
+- 结果：**10-28 / 10-29 各 5,190 行**（turnover_rate + market_cap 已写，pe/pb 保持原 ffill 源不动）；
+| 板块 | 10-29 valuation 覆盖 |
+|---|---|
+| 主板 8 前缀（部署universe） | **3,184/3,191 = 99.8%** |
+| 300/301/688（非部署） | 936/936、463/461、611/609 |
+| 920 北交所 | 0/331（数据源结构性不支持） |
+
+→ 30 日 09:35 首周期的 `f_turnover` / `f_market_cap_log` 将使用 **10-29 当日值**（此前会 as-of 回退到 10-27）；
+→ 该问题与 amount 断供同属"日更数据源缺失"家族；建议下一轮把 **valuation 覆盖率**也纳入日更守门（当前仅有 amount 守门 + 周日 valuation_backfill）。
