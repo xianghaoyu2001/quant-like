@@ -106,3 +106,17 @@ def test_dispatcher_gating():
     on = add_extra_factors(_features(), {"ml": {"extra_factors": ["onin_div5"]}},
                            FakeStore(_bars_constant()))
     assert "f_onin_div5" in on.columns
+
+
+def test_dispatch_covers_all_supported():
+    """回归锁（2026-10-29 VOLCLV 空跑事故）：SUPPORTED 里的每个因子都必须在
+    add_extra_factors 的 dispatch 链里有分支，否则静默空操作、模型 cols 缺列。"""
+    import inspect
+    from aiq.features.extra_factors import SUPPORTED, add_extra_factors
+    src = inspect.getsource(add_extra_factors)
+    for name in SUPPORTED:
+        if name.startswith("margin_"):
+            assert "margin_bal_ratio" in src and "_add_margin(" in src
+            continue
+        assert f'"{name}" in names' in src, f"{name} 缺 dispatch 分支"
+        assert f"_add_{name}(" in src, f"{name} 缺 _add_ 调用"

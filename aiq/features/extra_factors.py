@@ -104,6 +104,11 @@ def add_extra_factors(features: pd.DataFrame, cfg: dict, store) -> pd.DataFrame:
             features = _add_flow_strength5(features, store)
         except Exception as e:  # noqa: BLE001
             logger.warning("flow_strength5 计算失败（跳过该因子）: %s", e)
+    if "vol_clv" in names:
+        try:
+            features = _add_vol_clv(features, store)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("vol_clv 计算失败（跳过该因子）: %s", e)
     if "follow_gap5" in names:
         try:
             features = _add_follow_gap5(features, store)
