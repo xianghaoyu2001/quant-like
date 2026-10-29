@@ -563,3 +563,16 @@ vs REF（171d）：ΔIC −0.0426（−3.09）、Δk4 −0.626pp、Δk10 −1.51
   因子/模型比较必须用 **panel harness（rank IC + top-K 配对 HAC）**，生产引擎回放只用于最终 sanity check；
 - 回放未写入生产 DB（aiq.db mtime 保持 19:38）、无残留进程、生产状态正常；
 - 结论：最终交付不做全链路回放；09:35 的首个真实周期即为生产路径的最终验证。
+
+## 19. 早盘前额外数据修复：daily_valuation 10-28/10-29 断供（2026-10-30 05:10）
+
+**发现**（早盘前自检）：`daily_valuation` 最新仅 2026-10-27（5,199 行），**10-28/10-29 整日 0 行**。
+影响：`f_turnover`（main gain 13.8%）、`f_market_cap_log`（8.8%）依赖该表——pipeline 有 as-of 回退（tolerance 7 天），
+所以不会 NaN，但 09:35 首周期会用 **10-27 的 2 天前值**，削弱两个高权重特征。
+
+**处理**：运行 `scripts/fetch_valuation.py --turnover --start 2026-10-28 --end 2026-10-29 --workers 1`（新浪日线，单并发，COALESCE 只补 turnover_rate/market_cap，不擦 pe/pb）；
+- 进度：~3 分钟补到 155 只（两日各 155 行）；预计主板 3,191 只 ~60 分钟完成（~06:20），全市场 ~110 分钟；
+- 完成后校验 10-28/10-29 覆盖率（目标主板 >95%）；
+- 次日 15:30 daily_update 会继续用东财快照/兜底补 10-30 当日估值。
+
+**备注**：此问题与 amount 断供同属"日更数据源缺失"家族；已在报告记录，后续应把「valuation 覆盖率」也纳入日更守门（当前只有 amount 守门 + 周日 valuation_backfill）。
