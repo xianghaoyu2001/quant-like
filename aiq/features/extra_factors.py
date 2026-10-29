@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED = ("float_ratio", "cap_log_rep", "days_since_list",
              "margin_bal_ratio", "margin_buy_ratio", "margin_net",
-             "onin_div5", "flow_strength5", "follow_gap5")
+             "onin_div5", "flow_strength5", "follow_gap5", "vol_clv")
 
 
 def _wanted(cfg: dict) -> list[str]:
@@ -629,4 +629,48 @@ def _add_follow_gap5(features: pd.DataFrame, store) -> pd.DataFrame:
     vv = out["f_follow_gap5"]
     logger.info("extra factor f_follow_gap5: 覆盖 %.1f%%（%d 行）",
                 float(vv.notna().mean()) * 100, int(vv.notna().sum()))
+    return out
+
+
+def _add_vol_clv(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_vol_clv = −( 20 日成交额 z 分数 × 当日收盘位置 CLV )。
+
+    GPT 提案 ASA（异常卖压吸收）的实证拆解产物：ASA 的乘法形式（S·V·CLV）在
+    533d/171d 均无增量（增量 t 0.16/2.20 且方向不稳），但其中「**放量 × 收盘
+    位置**」这一交互单独最强：
+      533d IC −0.0148（HAC t −7.26），控制现役 102008 后增量 −0.0115（t −6.66）
+      171d IC −0.0120（t −2.79），增量 −0.0060（t −1.82）
+    方向：放量且收在高位 → 未来走弱，故取负号（正值预测上行）。
+    CLV = (2C−H−L)/(H−L+eps) ∈ [−1,1]；V = zscore20(log1p(amount))。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT symbol, trade_date, high, low, close, amount FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    for c in ("high", "low", "close", "amount"):
+        b[c] = pd.to_numeric(b[c], errors="coerce")
+    piv = {c: b.pivot(index="trade_date", columns="symbol", values=c).astype("float64")
+           for c in ("high", "low", "close", "amount")}
+    hl = (piv["high"] - piv["low"]).replace(0, np.nan)
+    clv = (2 * piv["close"] - piv["high"] - piv["low"]) / hl
+    logamt = np.log1p(piv["amount"])
+    vz = ((logamt - logamt.rolling(20, min_periods=10).mean())
+          / logamt.rolling(20, min_periods=10).std().replace(0, np.nan))
+    feat = (-(vz * clv)).stack().rename("f_vol_clv").reset_index()
+    feat.columns = ["date", "symbol", "f_vol_clv"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    out = features.merge(feat, on=["date", "symbol"], how="left")
+    v = out["f_vol_clv"]
+    logger.info("extra factor f_vol_clv: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
     return out

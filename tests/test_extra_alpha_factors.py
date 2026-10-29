@@ -26,9 +26,10 @@ class FakeStore:
         if "FROM instrument" in q:
             return self.inst
         if "FROM daily_bar" in q:
-            cols = ["symbol", "trade_date"] + (["open", "close"] if "open" in q else ["close"])
-            if "amount" in q:
-                cols.append("amount")
+            cols = ["symbol", "trade_date"]
+            for c in ("open", "close", "high", "low", "amount"):
+                if c in q:
+                    cols.append(c)
             out = []
             for r in self.bars:
                 d = {c: r[c] for c in cols if c in r}
@@ -43,7 +44,8 @@ def _bars_constant(open_=10.0, close_=10.1, amount=1000.0):
     for sym in ("600000", "000001"):
         for d in DATES:
             rows.append({"symbol": sym, "trade_date": d, "open": open_,
-                         "close": close_, "amount": amount})
+                         "close": close_, "high": close_ + 0.2, "low": open_ - 0.2,
+                         "amount": amount})
     return rows
 
 
@@ -88,9 +90,16 @@ def test_follow_gap5_basic():
     assert abs(float(out["f_follow_gap5"].mean())) < 1e-9
 
 
+def test_vol_clv_value():
+    from aiq.features.extra_factors import _add_vol_clv
+    out = _add_vol_clv(_features(), FakeStore(_bars_constant()))
+    # 成交额恒定 → z 分数恒 0 → 因子恒 0（可验证接线）
+    assert np.allclose(out["f_vol_clv"].dropna().values, 0.0, atol=1e-9)
+
+
 def test_dispatcher_gating():
     from aiq.features.extra_factors import SUPPORTED, add_extra_factors
-    assert {"onin_div5", "flow_strength5", "follow_gap5"} <= set(SUPPORTED)
+    assert {"onin_div5", "flow_strength5", "follow_gap5", "vol_clv"} <= set(SUPPORTED)
     feats = _features()
     same = add_extra_factors(feats.copy(), {"ml": {}}, FakeStore([]))
     assert "f_onin_div5" not in same.columns
