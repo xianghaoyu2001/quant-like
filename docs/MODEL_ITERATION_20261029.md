@@ -296,3 +296,9 @@ t4 查 `model_registry` 证实：`--end` 是**数据截止日**，`train_end_dat
 | follow_gap5 | B | 排队 |
 | twin_gap5 | A/B | 排队 |
 | looo_catchup / looo_corr | B | 排队 |
+
+### 13.3 vol_clv（Lane B，切点 2024-12-31）
+
+- 模型：`/home/xianghaoyu/aiq-data2/models/lgb_lgb_20261029_221659_main.joblib`（23:01 落盘，200 棵，extra=[vol_clv]）；
+- 待 t4 按 vs BASE_NEW 双窗评估（533d+171d，双窗 HAC≥2.5+方向一致）；
+- 备注：vol_clv 单因子筛选是全部候选中最强（533d 增量 t −6.66 / 171d −1.82），此轮为修复 dispatch 后的真模型验证。
