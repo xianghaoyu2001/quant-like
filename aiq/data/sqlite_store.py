@@ -527,7 +527,12 @@ class SqliteStore:
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(symbol, trade_date, data_version) DO UPDATE SET "
             "open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, "
-            "volume=excluded.volume, amount=excluded.amount, "
+            "volume=excluded.volume, "
+            # 2026-10-29（数据修复根因）：sina_raw 不提供 amount，旧实现无条件覆盖
+            # → 每次 15:30 日更把前几日回填/轮转写入的 amount 清零（10-27/28 二次
+            # 变 NULL 实证；10-29 全 NULL）。与 limit_up/suspended 同一语义：
+            # **未知不得覆盖已知**，否则 amount 依赖特征 f_amt_z20/60 永久断供。
+            "amount=COALESCE(excluded.amount, daily_bar.amount), "
             # P（2026-08-16）：涨跌停参考价 NULL=未知——未知不得覆盖已知
             # （增量窗口首根 shift NaN 曾把最新交易日的参考价整体清成 NULL）
             "limit_up=COALESCE(excluded.limit_up, daily_bar.limit_up), "
