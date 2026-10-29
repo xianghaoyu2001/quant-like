@@ -237,3 +237,34 @@ t4 查 `model_registry` 证实：`--end` 是**数据截止日**，`train_end_dat
 
 工程：二者均只在 bars 上计算（无额外数据依赖），可直接做成 extra_factors；
 今晚队列已被 levmain_sc2 + beta_shift_sc2 占满（各 ~70-80 分钟），**这两个联动因子排下一轮**（若 levmain/beta 未过门槛，则它们成为下一轮主候选）。
+
+## 12. 目标更新：今晚所有因子完成模型级 A/B（2026-10-29 22:05）
+
+用户要求『今晚所有因子都要测』→ goal 已更新（③ 扩展为全部候选因子模型级 A/B）。
+
+### 12.1 测试矩阵
+
+| 因子 | 单因子筛选 (533d/171d inc t) | 模型级验证 | 状态 |
+|---|---|---|---|
+| onin_div5 | 4.25 / 2.83 | 已完成，未达 2.5（2.15/1.61） | 不采纳 |
+| flow_strength5 | 2.72 / 2.67 | 同窗口复验：IC 显著更差（−2.53），模型层无效 | 不采纳 |
+| vol_clv | 6.66 / 1.82 | Lane B（cut 2024-12-31） | 训练中 |
+| follow_gap5 | 3.05 / 0.55 | Lane B | 排队 |
+| lev_main_div | 8.05 / 5.88 | Lane A（全窗口 vs 102008） | 训练中 |
+| beta_shift | 5.30 / 2.47 | Lane A | 排队 |
+| twin_gap5 | 4.09 / 1.24 | Lane A + Lane B 双跑 | 排队 |
+| looo_catchup | 3.27 / 0.57 | Lane B | 排队 |
+| looo_corr | 2.96 / 1.29 | Lane B | 排队 |
+
+### 12.2 双 lane 并行方案
+
+- **Lane A**（`/home/xianghaoyu/aiq-data`，0-31 核）：`--end 2026-10-26` 全窗口，评估 vs REF_102008（严格判据：ΔIC≥0 且 Δk10≥+0.3pp 且 HAC≥2.5 且两半程同号）；
+- **Lane B**（`/home/xianghaoyu/aiq-data2` 独立 data_dir/锁，16-31 核，DB+cache 已复制）：`--end 2024-12-31` 快速切点，评估 vs BASE_NEW 双窗（先过双窗 HAC≥2.5+方向一致）；
+- 目标 ~01:50 全部落盘 → t4 批量评估 → 任一通过则连夜重训部署版 + 重建 exe + 部署。
+
+### 12.3 接线事故第三次（twin_gap5）与永久防护
+
+- 根因：新增因子时只 append 了 `_add_*` 函数，SUPPORTED/dispatch 的字符串替换**静默未命中**（前三次 vol_clv / levmain / twin 同型）；
+- 修复：SUPPORTED 15 个 + dispatch 12 分支全覆盖；looo 计算 bug（DataFrame/ndarray 混算）已修；
+- **双向回归锁**：`test_dispatch_and_supported_are_bidirectional`（dispatch 引用名集合 == SUPPORTED 集合）+ `test_new_factors_registered`；
+- 当前 12 项测试通过，服务器 md5 `02f9e3ea...` 与本地一致；t4 已复核 SUPPORTED 15 / dispatch 12。
