@@ -268,3 +268,31 @@ t4 查 `model_registry` 证实：`--end` 是**数据截止日**，`train_end_dat
 - 修复：SUPPORTED 15 个 + dispatch 12 分支全覆盖；looo 计算 bug（DataFrame/ndarray 混算）已修；
 - **双向回归锁**：`test_dispatch_and_supported_are_bidirectional`（dispatch 引用名集合 == SUPPORTED 集合）+ `test_new_factors_registered`；
 - 当前 12 项测试通过，服务器 md5 `02f9e3ea...` 与本地一致；t4 已复核 SUPPORTED 15 / dispatch 12。
+
+## 13. 因子模型级 A/B 结果（2026-10-29 22:20 起）
+
+### 13.1 lev_main_div（杠杆-主力分歧）：**未通过**
+
+| 判据（vs REF_102008，171d，HAC20） | 结果 | 结论 |
+|---|---|---|
+| ΔIC | −0.01555（t −2.60） | ❌ 显著更差 |
+| Δk5 | −0.519pp（t −0.69） | 更差 |
+| Δk10 | +0.229pp（t +0.34） | ❌ 幅度/显著性不足 |
+| **Δk4**（低本金部署口径） | **−0.810pp（t −0.78）** | 更差 |
+| 两半程 Δk10 | 前半 +1.426pp(t 1.52) / 后半 −0.954pp(t −1.86) | ❌ 符号翻转 |
+
+结论：筛选层强（单因子增量 t −8.05/−5.88），**模型层不成立**；与 flow_sc2 同型（k10 尾部略优不显著、k5/k4/IC 全面劣化）。
+根因：与模板已有 `f_main_net / f_margin_buy_ratio` 高度重叠；且仅覆盖 60%（两融标的），非两融靠 fillers。
+若未来复用它：只在两融子样本训练/评估，或做成与 `is_marginable` 的交互项。
+
+→ **不启动部署版重训；今晚部署维持：程序/数据修复 + 102008。**
+
+### 13.2 其余因子（进行中）
+
+| 因子 | lane | 状态 |
+|---|---|---|
+| beta_shift | A | 22:11 开跑，ETA ~23:30 |
+| vol_clv | B | 21:49 开跑（特征 1192s），ETA ~22:45 |
+| follow_gap5 | B | 排队 |
+| twin_gap5 | A/B | 排队 |
+| looo_catchup / looo_corr | B | 排队 |
