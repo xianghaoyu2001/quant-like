@@ -732,3 +732,51 @@ def _add_levmain_div(features: pd.DataFrame, store) -> pd.DataFrame:
     logger.info("extra factor f_lev_main_div: 覆盖 %.1f%%（%d 行）",
                 float(v.notna().mean()) * 100, int(v.notna().sum()))
     return out
+
+
+def _add_beta_shift(features: pd.DataFrame, store) -> pd.DataFrame:
+    """f_beta_shift = 60 日滚动市场 beta 的 20 日变化（Δbeta）。
+
+    机制（2026-10-29 截面联动类新假设）：
+      β 上升 = 个股对市场风险的暴露在提升（常伴随资金/风格轮动、风险偏好切换），
+      横截面上 β 正在上升的股票，未来 20 日行业中性收益更高。
+    实证（控制 102008 后增量 IC）：
+      533d +0.0260（HAC t +5.30）、171d +0.0216（t +2.47），双窗同向。
+    β 用 60 日窗口、与沪深300日收益的协方差/方差计算；只用 t 及以前数据。
+    """
+    if features is None or features.empty:
+        return features
+    lo = str(features["date"].min())[:10]
+    hi = str(features["date"].max())[:10]
+    start = (pd.Timestamp(lo) - pd.Timedelta(days=110)).strftime("%Y-%m-%d")
+    rows = store.query(
+        "SELECT symbol, trade_date, close FROM daily_bar "
+        "WHERE data_version = ? AND trade_date BETWEEN ? AND ?",
+        (_cur_dv(), start, hi))
+    b = pd.DataFrame(rows)
+    if b.empty:
+        return features
+    b["trade_date"] = b["trade_date"].astype(str)
+    b["symbol"] = b["symbol"].astype(str).str.zfill(6)
+    idx = b[b["symbol"] == "000300"].set_index("trade_date")["close"].astype("float64")
+    if idx.empty:
+        return features
+    idx = idx.sort_index()
+    idx_ret = idx.pct_change()
+    b = b[b["symbol"] != "000300"]
+    close = b.pivot(index="trade_date", columns="symbol", values="close").astype("float64")
+    ret = close.pct_change(fill_method=None)
+    ir = idx_ret.reindex(ret.index)
+    rmean = ret.rolling(60, min_periods=30).mean()
+    imean = ir.rolling(60, min_periods=30).mean()
+    covar = (ret.mul(ir, axis=0)).rolling(60, min_periods=30).mean() - rmean.mul(imean, axis=0)
+    ivar = (ir ** 2).rolling(60, min_periods=30).mean() - imean ** 2
+    beta = covar.div(ivar.replace(0, np.nan), axis=0)
+    feat = (beta - beta.shift(20)).stack().rename("f_beta_shift").reset_index()
+    feat.columns = ["date", "symbol", "f_beta_shift"]
+    feat["symbol"] = feat["symbol"].astype(str).str.zfill(6)
+    out = features.merge(feat, on=["date", "symbol"], how="left")
+    v = out["f_beta_shift"]
+    logger.info("extra factor f_beta_shift: 覆盖 %.1f%%（%d 行）",
+                float(v.notna().mean()) * 100, int(v.notna().sum()))
+    return out

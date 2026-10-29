@@ -11,15 +11,18 @@ DATES = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09",
 
 
 class FakeStore:
-    def __init__(self, bars, flow=None, val=None, inst=None, levmain=None):
+    def __init__(self, bars, flow=None, val=None, inst=None, levmain=None, index_rows=None):
         self.bars = bars          # columns: symbol, trade_date, open, close, amount
         self.flow = flow or []
         self.val = val or []
         self.inst = inst or []
         self.levmain = levmain or []
+        self.index_rows = index_rows or []
 
     def query(self, sql, params=()):
         q = " ".join(sql.split())
+        if "symbol = '000300'" in q:
+            return self.index_rows
         if "FROM margin_daily" in q:
             return self.levmain
         if "FROM fund_flow_daily" in q:
@@ -34,7 +37,7 @@ class FakeStore:
                 if c in q:
                     cols.append(c)
             out = []
-            for r in self.bars:
+            for r in list(self.bars) + list(self.index_rows):
                 d = {c: r[c] for c in cols if c in r}
                 if all(c in d for c in cols):
                     out.append(d)
@@ -139,3 +142,13 @@ def test_lev_main_div_value():
     # factor_B = 0.5 - 1.0 = -0.5
     assert abs(got["600000"] - 0.5) < 1e-9, got
     assert abs(got["000001"] + 0.5) < 1e-9, got
+
+
+def test_beta_shift_basic():
+    from aiq.features.extra_factors import _add_beta_shift
+    rows = [{"symbol": "000300", "trade_date": d, "close": 100.0 + i}
+            for i, d in enumerate(DATES)]
+    feats = pd.DataFrame({"symbol": ["600000"], "date": [DATES[-1]]})
+    out = _add_beta_shift(feats, FakeStore(_bars_constant(), index_rows=rows))
+    # 数据太短（<30 行）→ 结果允许 NaN，但列必须存在且不报错
+    assert "f_beta_shift" in out.columns
