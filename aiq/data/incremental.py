@@ -331,6 +331,36 @@ def update_valuation_snapshot(store: SqliteStore, data_version: str,
                      f"{tz_now().isoformat()}|{type(e).__name__}:{str(e)[:180]}"))
             except Exception:  # noqa: BLE001
                 pass
+            # 2026-10-30 修复：东财被墙时先走 provider 实时快照（新浪/腾讯兜底，
+            # 字段 symbol/turnover_rate(百分数)/market_cap/pe/pb）。
+            try:
+                from aiq.data.provider import DataProvider
+                _snap = DataProvider().spot_snapshot()
+                if _snap is not None and not _snap.empty:
+                    _rows = []
+                    for _, _r in _snap.iterrows():
+                        _sym = str(_r.get("symbol", "")).zfill(6)
+                        if not _sym:
+                            continue
+                        try:
+                            _tr = float(_r.get("turnover_rate"))
+                            _tr = _tr / 100.0 if _tr > 0 else None   # 腾讯/新浪为百分数
+                        except Exception:  # noqa: BLE001
+                            _tr = None
+                        _mc = _r.get("market_cap")
+                        if _mc is None or (isinstance(_mc, float) and _mc != _mc):
+                            _mc = _r.get("float_cap")
+                        _pe = _r.get("pe")
+                        _rows.append({"symbol": _sym, "trade_date": today,
+                                      "pe_ttm": _pe if (_pe is not None and float(_pe) > 0) else None,
+                                      "pb_mrq": _r.get("pb"), "ps_ttm": None,
+                                      "turnover_rate": _tr, "market_cap": _mc})
+                    if _rows:
+                        store.upsert_valuation(_rows, data_version)
+                        logger.info("估值快照增量（provider 兜底）%d 行（%s，换手/市值）", len(_rows), today)
+                        return len(_rows)
+            except Exception as _pe2:  # noqa: BLE001
+                logger.warning("provider 估值兜底失败: %s", str(_pe2)[:120])
             logger.warning("东财快照失败 → 尝试 baostock 兜底")
             try:
                 _n = backfill_valuation_baostock(store, data_version, today)
