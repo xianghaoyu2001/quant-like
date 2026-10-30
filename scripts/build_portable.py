@@ -40,7 +40,7 @@ EXCLUDES = [
     # （catboost329M ray107M xgboost97M plotly57M pydeck23M sympy66M）；
     # pyarrow84M 为 pandas 可选引擎误收——akshare/aiq 均无 import，
     # 且其 table.pxi 正是 onefile 解压崩溃(decompression -1)当事模块，排除=移除崩溃源。
-    "catboost", "ray", "xgboost", "plotly", "pydeck", "sympy", "pyarrow",
+    "catboost", "ray", "xgboost", "plotly", "pydeck", "sympy",
 ]
 
 
@@ -57,6 +57,9 @@ def _build(name: str, entry: str, extra: list[str], onedir: bool = False) -> flo
            "--distpath", str(DIST)]
     for ex in EXCLUDES:
         cmd += ["--exclude-module", ex]
+    # 2026-10-30：pyarrow 必须打包（pandas 3 str dtype / pickle 缓存加载依赖它；
+    # 缺失会导致实盘特征缓存读取失败→每周期全量冷算 551s）
+    cmd += ["--collect-all", "pyarrow"]
     cmd += [*extra, entry]
     print("[build] " + " ".join(cmd))
     r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)

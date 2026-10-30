@@ -212,8 +212,16 @@ def _spawn_cli_subprocess(*args: str) -> None:
         _cwd = str(_P(__file__).resolve().parents[2])
     _env = dict(os.environ)
     _env["PYTHONIOENCODING"] = "utf-8"
+    # 2026-10-30 用户反馈：每个周期都会闪出一个 cmd/终端窗口（弹完即退）。
+    # 原因：调度器自身无控制台（hidden/服务方式启动），子进程 Popen 未指定
+    # creationflags → Windows 为每个周期/daily_update 新建一个控制台窗口。
+    # 修复：CREATE_NO_WINDOW（Windows）；POSIX 保持 0。
+    _flags = 0
+    if os.name == "nt":
+        _flags = getattr(_sp, "CREATE_NO_WINDOW", 0x08000000)
     _sp.Popen(_cmd, cwd=_cwd, env=_env,
-              stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+              stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+              creationflags=_flags)
 
 
 def build_simple_jobs(cfg: dict) -> list[Job]:
