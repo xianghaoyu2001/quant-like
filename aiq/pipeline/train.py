@@ -451,7 +451,12 @@ def _run_training_impl(cfg: dict | None, start: str | None, end: str | None,
     start = start or (pd.Timestamp(end) - pd.Timedelta(days=365 * years + 30)).strftime("%Y-%m-%d")
 
     # universe：取库内 instrument（无则用快照代码）
-    symbols = [r["symbol"] for r in store.query("SELECT symbol FROM instrument WHERE status='active'")]
+    # 2026-10-30 根治 P0：训练 universe 必须包含**退市股**（按 list_date/delist_date
+    # 动态生效），否则训练/验证/回测全部存在幸存者偏差（生产 DB 曾 0 只退市）。
+    # 特征按 bars 自然截止到退市日；make_labels 对缺未来 bar 的样本置 NaN（下轮再
+    # 加"退市收益"假设）。实盘 universe 仍只取 active（见 stages/universe.py）。
+    symbols = [r["symbol"] for r in store.query(
+        "SELECT symbol FROM instrument WHERE status IN ('active','delisted')")]
     if not symbols:
         try:
             provider = DataProvider()
