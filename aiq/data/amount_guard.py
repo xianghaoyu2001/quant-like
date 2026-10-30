@@ -128,30 +128,43 @@ def backfill_from_spot(store, dv: str, date: str) -> int:
     if not rows:
         return 0
     try:
-        import akshare as ak
         from aiq.common.timezone import now as _tz_now
     except Exception:  # noqa: BLE001
         return 0
     if _tz_now().strftime('%Y-%m-%d') != date:
         logger.info('amount 快照兜底跳过：%s 不是今天', date)
         return 0
-    try:
-        df = ak.stock_zh_a_spot()
-    except Exception as e:  # noqa: BLE001
-        logger.warning('amount 快照兜底失败（新浪快照不可用）: %s', e)
-        return 0
     amt = {}
+    # 2026-10-30 修复：优先 provider 快照（新浪/腾讯兜底，实测可用）；
+    # akshare 东财入口在本网络被墙，仅作最后兜底。
     try:
-        for code, v in zip(df['代码'].astype(str), df['成交额']):
-            sym = code[2:] if code[:2] in ('sh', 'sz', 'bj') else code
-            try:
-                a = float(v)
-            except Exception:  # noqa: BLE001
-                continue
-            if a > 0:
-                amt[sym.zfill(6)] = a
+        from aiq.data.provider import DataProvider
+        _df = DataProvider().spot_snapshot()
+        if _df is not None and not _df.empty and 'amount' in _df.columns:
+            for _sym, _a in zip(_df['symbol'].astype(str), _df['amount']):
+                try:
+                    _v = float(_a)
+                except Exception:  # noqa: BLE001
+                    continue
+                if _v > 0:
+                    amt[_sym.zfill(6)] = _v
     except Exception as e:  # noqa: BLE001
-        logger.warning('amount 快照解析失败: %s', e)
+        logger.warning('amount 快照兜底（provider）失败: %s', e)
+    if not amt:
+        try:
+            import akshare as ak
+            df = ak.stock_zh_a_spot()
+            for code, v in zip(df['代码'].astype(str), df['成交额']):
+                sym = code[2:] if code[:2] in ('sh', 'sz', 'bj') else code
+                try:
+                    a = float(v)
+                except Exception:  # noqa: BLE001
+                    continue
+                if a > 0:
+                    amt[sym.zfill(6)] = a
+        except Exception as e:  # noqa: BLE001
+            logger.warning('amount 快照兜底（akshare）失败: %s', e)
+    if not amt:
         return 0
     updates = [(amt[s], s) for s in rows if s in amt]
     if updates:
@@ -187,12 +200,24 @@ def ensure_amount_coverage(store, dv: str, days: int = LOOKBACK_DAYS,
         return cov
     # amount 内容变化不会改变实盘缓存指纹 → 先清缓存，避免下个周期命中陈旧特征
     purge_live_feature_cache()
-    try:
-        n = backfill_amount(store, dv, sorted(bad))
-        logger.info("amount 回填完成：更新 %d 行", n)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("amount 回填失败（不阻塞主流程）: %s", e)
-        return cov
+    # 2026-10-30 修复顺序：**当日**先走快照兜底（秒级）；其它缺失日再走
+    # baostock 逐只回填（慢，且当日 15:30 时 baostock 通常尚无数据）。
+    from aiq.common.timezone import now as _tz_now0
+    _today0 = _tz_now0().strftime('%Y-%m-%d')
+    _slow = [d for d in sorted(bad) if d != _today0]
+    if _today0 in bad:
+        try:
+            backfill_from_spot(store, dv, _today0)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("amount 当日快照兜底失败: %s", e)
+    if _slow:
+        try:
+            n = backfill_amount(store, dv, _slow)
+            logger.info("amount 回填完成：更新 %d 行", n)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("amount 回填失败（不阻塞主流程）: %s", e)
+    else:
+        logger.info("amount 回填：当日已用快照兜底，无需 baostock 逐只回填")
     cov2 = check_amount_coverage(store, dv, days)
     # 2026-10-29：baostock 当日数据要等晚间；若当日仍缺，用新浪快照兜底。
     still_bad = [d for d, v in cov2.items() if not v["ok"]]
