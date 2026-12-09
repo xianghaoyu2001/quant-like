@@ -26,6 +26,14 @@
 - **防未来函数**：as-of 数据视图 + 单一特征管线 + Purged 切分 + 独立测试套件
   `tests/anti_leakage/`（含 walk-forward 分段、RL 环境观测无未来数据等 108 项测试）
 
+## 前端预览
+
+当前 AIQ Terminal（本地 `http://localhost:8600`）的智能体辩论面板：
+
+![AIQ Terminal 智能体辩论](assets/screenshots/aiq-terminal-debate.png)
+
+> 截图包含 K 线、统计指标与 DeepSeek 五角色辩论（最终裁定 + 金融分析师 / 研究员 / 交易员 / 风控）。
+
 ## 环境
 
 - Windows 11，Python 3.12 venv：`D:\ai-quant-data\venv`
