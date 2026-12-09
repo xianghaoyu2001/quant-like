@@ -28,11 +28,18 @@
 
 ## 前端预览
 
-当前 AIQ Terminal（本地 `http://localhost:8600`）的智能体辩论面板：
+React + Vite 新版（frontend/）总览：
 
-![AIQ Terminal 智能体辩论](assets/screenshots/aiq-terminal-debate.png)
+![AIQ Terminal v2](assets/screenshots/aiq-terminal-v2.png)
 
-> 截图包含 K 线、统计指标与 DeepSeek 五角色辩论（最终裁定 + 金融分析师 / 研究员 / 交易员 / 风控）。
+- 启动：cd frontend && pnpm install && pnpm dev（默认 http://127.0.0.1:5173）
+- 数据：Vite 将 /api 与 /static 代理到现有 AIQ Terminal（127.0.0.1:8600）
+- 页面：总览 / 信号 / 持仓 / 智能体 / 系统；点击任意标的打开右侧详情与五角色辩论
+
+旧版单文件终端（仅保留作对照）：
+
+![AIQ Terminal 旧版](assets/screenshots/aiq-terminal-debate.png)
+
 
 ## 环境
 
