@@ -1,6 +1,7 @@
 paths:
   data_dir: D:/ai-quant-data
   db_file: aiq.db
+  data_version: v1
 universe:
   boards:
   - '600'
