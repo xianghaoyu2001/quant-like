@@ -27,10 +27,11 @@
 
 - aiq/data, aiq/features, aiq/ml, aiq/signals, aiq/backtest, aiq/paper：主链路；
 - aiq/llm：仅保留智能体辩论展示，不参与选股决策；
-- aiq/rl：已停用，仅在归档/兼容测试中保留；
+- aiq/rl：已删除（停用模块，git 历史可查）；
 - frontend：React + Vite 只读操作台（http://127.0.0.1:5173，代理到 8600）；
 - scripts/preflight_data_integrity.py：数据版本与配置完整性只读预检；
 - docs/RESET_20261214.md：本轮重置诊断与路线；
+- docs/EXPERIMENT_20261214.md：648 factor_blend 拆年 alpha 实验；
 - docs/PREREGISTRATION_PROTOCOL.md：实验预登记门槛；
 - docs/frontend-redesign.md：前端设计规范。
 
