@@ -149,6 +149,23 @@ dist\aiq.exe run        # exe 同目录放 config/ 与 .env 即可
   `scripts/backfill_suspension.py` 可对历史库全量回填；标签生成带除权跳变守卫
   （T+1 开盘 gap 超 ±21% 的样本剔除）
 
+## 数据版本纪律（2026-12-14）
+
+- daily_bar 里 v1（东财/新浪原始）与 v2（baostock 前复权）**共存**，二者按
+  (symbol, trade_date) 天然重叠；任何不写 data_version 的查询都会把同一天算两遍。
+- 配置已显式固定 paths.data_version: v1；研究/回测脚本必须显式传版本。
+- 动数前先跑只读检查：
+
+  ```bash
+  python scripts/preflight_data_integrity.py
+  ```
+
+  它检查：未知配置键、data_version 是否显式、各版本行数与版本内重复。
+- 当前已知：5 个配置键（ml.rank_target_col / rank_group_cols / train_universe /
+  exec_min_amount、signals.filter_unbuyable）在仓库 schema 中尚不存在，会被静默忽略；
+  在这些键同步前，不要把当前生产 config 当作已生效的 ranker/exec 配置。
+- 重量级训练/回测统一放 fox-c03，本地只做预检、前端与轻量分析。
+
 ## 防未来函数（lookahead bias）
 
 1. `PointInTimeView(up_to)` 是唯一数据读取入口：日线 `trade_date<=T`（盘中不含当日）、
