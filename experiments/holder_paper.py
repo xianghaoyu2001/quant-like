@@ -23,7 +23,7 @@ def load_recent(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--date', default=None)
-    ap.add_argument('--recent', default=os.path.join(os.path.dirname(__file__), '..', 'data', 'shareholder_recent.parquet'))
+    ap.add_argument('--recent', default=os.path.join(os.path.dirname(__file__), 'data', 'shareholder_recent.parquet'))
     ap.add_argument('--db', default=os.environ.get('AIQ_DB', r'E:\aiq-portable\data\aiq.db'))
     a = ap.parse_args()
     con = sqlite3.connect(a.db, timeout=60)
