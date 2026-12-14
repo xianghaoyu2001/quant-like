@@ -78,10 +78,10 @@ daily_bar 同时存有 v1（东财/新浪原始）与 v2（baostock 前复权）
 ## 本轮清理
 
 - 删除 research/_audit_B 的 92MB pkl 审计数据；
-- 研究审计目录移入 research/archive/audits_2026/；
-- 旧文档移入 docs/archive/2026/；
+- 删除旧 research/、docs/archive/、dashboard/、aiq/rl/ 与旧 HANDOFF；历史仍在 git 中；
 - 旧 README 保留为 docs/README_LEGACY_20261030.md；
-- 目标：活跃文件 < 150，活跃文档只保留本 README + RESET + 协议 + 前端规范。
+- 活跃文件从 694 降到 369；活跃文档只保留本 README + RESET + 协议 + 前端规范。
+- 下一步目标：活跃文件 < 200（继续收敛 scripts/ 与旧审计测试）。
 
 ## 风险提示
 
