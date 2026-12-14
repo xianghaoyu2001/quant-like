@@ -32,7 +32,12 @@
 - frontend：React + Vite 只读操作台（http://127.0.0.1:5173，代理到 8600）；
 - scripts/preflight_data_integrity.py：数据版本与配置完整性只读预检；
 - docs/RESET_20261214.md：本轮重置诊断与路线；
-- docs/EXPERIMENT_20261214.md：648 factor_blend 拆年 alpha 实验；
+- docs/EXPERIMENT_20261214.md：648 / 涨停 ML 实验；
+- docs/BASELINE_20261214.md：旧模型基线（17 天，无效）；
+- docs/SURVIVORSHIP_20261214.md：退市股审计与初步补齐；
+- docs/HOLDER_ALPHA_20261214.md：股东增持候选；
+- docs/HOLDER_PREREG_20261215.md：冻结规则；
+- docs/HOLDER_PAPER_20261215.md：20k/1M 纸面启动（12-14 仅 1 个信号，20k 买不起 1 手）；
 - docs/PREREGISTRATION_PROTOCOL.md：实验预登记门槛；
 - docs/frontend-redesign.md：前端设计规范。
 
