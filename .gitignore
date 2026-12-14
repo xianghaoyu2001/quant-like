@@ -27,3 +27,5 @@ htmlcov/
 vendor/
 build/
 dist/
+# 数据产物
+*.pkl
