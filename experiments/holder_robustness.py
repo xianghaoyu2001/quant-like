@@ -37,6 +37,6 @@ def bt(ev, capital=20000, maxpos=5, topk=3, cost=0.0015, minfee=5.0, lot=100):
 def st(res,l):
  eq=res.equity; r=eq.pct_change().dropna(); yrs=len(r)/252; ann=(eq.iloc[-1]/eq.iloc[0])**(1/yrs)-1; vol=r.std()*np.sqrt(252); mdd=(eq/eq.cummax()-1).min(); yr=' '.join('%d:%+.1f%%'%(y,((1+g).prod()-1)*100) for y,g in r.groupby(r.index.year)); print('%-22s ann %+5.1f%% sharpe %.2f mdd %5.1f%% | %s'%(l,ann*100,ann/vol,mdd*100,yr))
 for th in [0,0.005,0.01,0.02,0.05]:
- st(bt(sh[sh.ratio>=th]),'ratio>=%.1f%%'%(th*100))
+ st(bt(sh[sh.ratio>=th]),'ratio>=%g%%'%th)
 for cost in [0.001,0.0015,0.002,0.003]:
- st(bt(sh[sh.ratio>=0.02],cost=cost),'ratio2%% cost%.1f%%'%(cost*100))
+ st(bt(sh[sh.ratio>=0.02],cost=cost),'ratio0.02%% cost%.1f%%'%(cost*100))

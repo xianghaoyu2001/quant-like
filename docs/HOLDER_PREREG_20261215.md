@@ -1,5 +1,8 @@
 # 预登记：股东增持 20 日事件候选（冻结于 2026-12-15）
 
+> 单位更正（2026-12-18）：ratio 是百分数，阈值 ratio>=0.02 表示 **0.02%**（不是 2%）。
+> 代码与冻结值 0.02 一致；此前“2.0%”是文档标签错误。
+
 > 这是 paper_candidate 的冻结规则，不是已验证的实盘策略。
 > 冻结后不允许根据纸面结果调参数；若失败就淘汰，不再加参数救。
 
@@ -8,7 +11,7 @@
 - 数据：daily_bar data_version=v1；shareholder_action direction=增持；
 - 同一 symbol + announce_date 多条增持合并：shares 求和、ratio 求和；
 - 信号日 T：announce_date 对应的下一个交易日（周末/节假日映射到下一交易日）；
-- 入选：合并 ratio >= 2.0%；
+- 入选：合并 ratio >= 0.02%；
 - 排除：ST（instrument/name）、T+1 开盘涨停（next_open >= next_limit_up * 0.995）、
   无 T+1 开盘价或无 20 日后收盘价。
 
@@ -36,12 +39,12 @@
 ## 4. 已知风险（必须在纸面期间继续核查）
 
 - 历史样本 survivor-only：已补 344 只退市股的 THS 增减持；541 条退市增持可买，但剔除 ST 后
-  只有 104 条；ratio>=2% 只有 4 条。初步重跑 alpha 仍正，但退市样本不完整；
+  只有 104 条；ratio>=0.02% 只有 4 条。初步重跑 alpha 仍正，但退市样本不完整；
 - 公告时点：shareholder_action 的 announce_date 尚未与交易所公告逐条核对；
 - 当前数据最后一条增持公告是 2026-11-18，正式纸面开始前需要刷新数据源；
 - 20k 资金 + 5 仓 + 100 股手数约束下，实际可买数量可能少于 5 只。
 
 ## 5. 冻结参数
 
-ratio>=2.0%; TopN=3; max_positions=5; hold_days=20; capital=20000;
+ratio>=0.02%; TopN=3; max_positions=5; hold_days=20; capital=20000;
 cost_buy=0.15% (min 5); cost_sell=0.15% (min 5) + stamp 0.05%; lot=100.

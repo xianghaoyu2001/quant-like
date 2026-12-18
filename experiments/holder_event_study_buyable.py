@@ -25,7 +25,7 @@ def evret(df):
   ret=exit_/entry-1; vals.append(ret); ex.append(ret-mkt.iloc[i+1:i+1+H].sum()); yrs.append(dates[i].year)
  return pd.Series(vals),pd.Series(ex),pd.Series(yrs)
 print('usable events',len(sh))
-for label,df in [('all',sh),('ratio>2%',sh[sh.ratio>=0.02])]:
+for label,df in [('all',sh),('ratio>0.02%',sh[sh.ratio>=0.02])]:
  v,e,y=evret(df); print('\n',label,'buyable n',len(v),'ret %+6.2f%% excess %+6.2f%% win %4.1f%%'%(v.mean()*100,e.mean()*100,(v>0).mean()*100))
  for yr in [2024,2025,2026]:
   m=(y==yr); print(' ',yr,'n',int(m.sum()),'ret %+6.2f%% excess %+6.2f%% win %4.1f%%'%(v[m].mean()*100,e[m].mean()*100,(v[m]>0).mean()*100))

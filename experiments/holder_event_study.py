@@ -11,7 +11,7 @@ bars['next_open']=g['open'].shift(-1); bars['next_limit_up']=g['limit_up'].shift
 O=bars.pivot(index='trade_date',columns='symbol',values='open'); C=bars.pivot(index='trade_date',columns='symbol',values='close'); NO=bars.pivot(index='trade_date',columns='symbol',values='next_open'); NL=bars.pivot(index='trade_date',columns='symbol',values='next_limit_up')
 dates=O.index; dmap={d:i for i,d in enumerate(dates)}; mkt=C.pct_change().mean(axis=1); sh['announce_date']=pd.to_datetime(sh['announce_date']); sh['i']=sh['announce_date'].map(dmap); sh=sh.dropna(subset=['i']); sh['i']=sh['i'].astype(int); sh=sh[sh.i+22<len(dates)]
 H=20
-for label,df in [('all',sh),('ratio>=2%',sh[sh.ratio>=0.02])]:
+for label,df in [('all',sh),('ratio>=0.02%',sh[sh.ratio>=0.02])]:
  vals=[]; ex=[]; yrs=[]
  for _,r in df.iterrows():
   i=r.i; sym=r.symbol

@@ -41,7 +41,7 @@ def main():
     out = []
     for _, r in g.iterrows():
         lot_cost = r.price * 100
-        out.append({'symbol': r.symbol, 'name': r['name'], 'income': round(r.ratio*100,2),
+        out.append({'symbol': r.symbol, 'name': r['name'], 'income': round(r.ratio,4),
                     'holders': int(r.n), 'price_ref': round(r.price,2), 'lot_cost': round(lot_cost,0),
                     '20k_target': round(20000/5,0), '20k_buyable': bool(lot_cost <= 20000/5),
                     '1m_target': round(1000000/20,0), '1m_buyable': bool(lot_cost <= 1000000/20)})

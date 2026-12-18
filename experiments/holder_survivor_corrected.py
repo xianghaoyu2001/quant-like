@@ -82,7 +82,7 @@ def run(events, use_delisted):
  return pd.Series(vals),pd.Series(ex),pd.Series(yrs),pd.Series(src)
 for use in [False,True]:
  print('\n========== use_delisted',use,'==========')
- for label,df in [('all',ev),('ratio>=2%',ev[ev.ratio>=0.02])]:
+ for label,df in [('all',ev),('ratio>=0.02%',ev[ev.ratio>=0.02])]:
   v,e,y,s=run(df,use); print('\n',label,'n',len(v),'ret %+6.2f%% excess %+6.2f%% win %4.1f%%'%(v.mean()*100,e.mean()*100,(v>0).mean()*100))
   for yr in [2020,2021,2022,2023,2024,2025,2026]:
    m=y==yr; print(' ',yr,'n',int(m.sum()),'ret %+6.2f%% excess %+6.2f%% win %4.1f%%'%(v[m].mean()*100,e[m].mean()*100,(v[m]>0).mean()*100))
