@@ -40,6 +40,9 @@
 - docs/HOLDER_PAPER_20261215.md：20k/1M 纸面启动（12-14 仅 1 个信号，20k 买不起 1 手）；
 - docs/HOLDER_PAPER_20261218.md：纸面跟踪至 12-18（20k -4.35%，1M -0.93%）；
 - docs/MULTIFACTOR_20261218.md：增持 + 质量/低波/反转多因子尝试；
+- docs/QUALITY_FILTER_20261218.md：增持 + ROE/净利/营收质量硬过滤（2026 转正）；
+- docs/HOLDER_QUALITY_PREREG_20261221.md：v2 质量过滤预登记；
+- docs/HOLDER_QUALITY_PAPER_20261221.md：v2 纸面启动（12-21）；
 - docs/PREREGISTRATION_PROTOCOL.md：实验预登记门槛；
 - docs/frontend-redesign.md：前端设计规范。
 
