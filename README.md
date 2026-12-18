@@ -38,6 +38,8 @@
 - docs/HOLDER_ALPHA_20261214.md：股东增持候选；
 - docs/HOLDER_PREREG_20261215.md：冻结规则；
 - docs/HOLDER_PAPER_20261215.md：20k/1M 纸面启动（12-14 仅 1 个信号，20k 买不起 1 手）；
+- docs/HOLDER_PAPER_20261218.md：纸面跟踪至 12-18（20k -4.35%，1M -0.93%）；
+- docs/MULTIFACTOR_20261218.md：增持 + 质量/低波/反转多因子尝试；
 - docs/PREREGISTRATION_PROTOCOL.md：实验预登记门槛；
 - docs/frontend-redesign.md：前端设计规范。
 
