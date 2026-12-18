@@ -47,4 +47,30 @@ shareholder_action.ratio 是**百分数**（0.0611 = 0.0611%），不是小数�
 - PB 只有 26% 覆盖（daily_valuation 缺失严重），暂未纳入；
 - 下一步应该做 2020-2023 设计 / 2024-2026 验证的严格切分；在多因子验证前，pre-reg 冻结的 ratio-only 候选仍按原规则纸面。
 
+## 4. 严格时间切分：2020-2023 设计 / 2024-2026 验证
+
+| 打分 | design 2020-23 | val 2024-26 | 2026 |
+|---|---:|---:|---:|
+| ratio only | +3.65% | +2.08% | -1.05% |
+| ratio+quality | +3.67% | **+2.53%** | +0.28% |
+| ratio+quality+lowvol | +3.47% | +2.32% | +0.15% |
+| ratio+quality+lowvol+reversal | +3.58% | +2.52% | +0.36% |
+| ratio+quality2+lowvol+reversal | +3.74% | +2.52% | +0.26% |
+| quality only（不含 ratio） | +3.56% | +2.46% | +0.29% |
+| ratio+quality+lowturn | +3.35% | +2.30% | +0.32% |
+| ratio+quality+pb | +3.03% | +2.38% | -0.27% |
+| ratio+quality+pe | +3.01% | +2.47% | -0.42% |
+| ratio+quality+lowvol+momentum | +3.63% | +2.17% | -0.02% |
+
+- **ratio+quality 是唯一在 design 基本不降、val 明显改善（2.08→2.53）、2026 转正（-1.05→+0.28）的组合**；
+- 但 2026 仍只有 +0.28%/20 日，远不是强 alpha；
+- pb/pe 覆盖率低，加入后 2026 变负；momentum 也不加分；
+- 用 LightGBM 做同一套特征的多因子排序（2020-23 训练，2024-26 测试）：val Top3 平均 +2.43%，2026 -0.76%，**不如线性 ratio+quality**。
+
+## 5. 结论
+
+多因子只带来**小幅改进**：ratio+quality 把 2026 从 -1.05% 拉到 +0.28%，validation +2.08→+2.53%。
+离稳定、可放大、实盘的 alpha 还差得远；在没有新的正交数据（逐笔/公告文本/机构持仓）前，
+继续在同一份数据上调权重只会过拟合。
+
 代码：experiments/holder_multifactor_prep.py、experiments/holder_multifactor_score.py
